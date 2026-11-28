@@ -1012,4 +1012,110 @@ mod tests {
         let via = via_servers(room_id!("!r:other.org"), Some(user_id!("@a:example.org")));
         assert_eq!(via.len(), 2);
     }
+
+    // ── End to end, against a mock homeserver ────────────────────────────────
+
+    use std::time::Instant;
+
+    use matrix_sdk::ruma::{events::AnyStrippedStateEvent, serde::Raw, OwnedRoomId};
+    use serde_json::json;
+
+    use crate::testing::{
+        sdk_test::InvitedRoomBuilder,
+        wiremock::{
+            matchers::{method, path_regex},
+            Mock, ResponseTemplate,
+        },
+        MatrixMockServer,
+    };
+
+    const ROOM: &str = "!room:example.org";
+    const ALICE: &str = "@alice:example.org";
+
+    fn stripped_invite(bot: &UserId, from: &str, direct: bool) -> Raw<AnyStrippedStateEvent> {
+        Raw::new(&json!({
+            "type": "m.room.member",
+            "state_key": bot,
+            "sender": from,
+            "content": {"membership": "invite", "is_direct": direct},
+        }))
+        .unwrap()
+        .cast_unchecked()
+    }
+
+    /// A bot client with the invite handler installed, and the server that answers joins.
+    async fn invited_bot(policy: InvitePolicy) -> (MatrixMockServer, Client) {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/v3/join/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"room_id": ROOM})))
+            .mount(server.server())
+            .await;
+        server
+            .mock_room_leave()
+            .ok(room_id!("!room:example.org"))
+            .mount()
+            .await;
+        install_invite_handler(&client, policy);
+        (server, client)
+    }
+
+    async fn invite(server: &MatrixMockServer, client: &Client, from: &str, direct: bool) {
+        let bot = client.user_id().unwrap().to_owned();
+        server
+            .mock_sync()
+            .ok_and_run(client, |builder| {
+                builder.add_invited_room(
+                    InvitedRoomBuilder::new(room_id!("!room:example.org"))
+                        .add_state_event(stripped_invite(&bot, from, direct)),
+                );
+            })
+            .await;
+    }
+
+    /// The requests of `verb` whose path contains `part`.
+    async fn requests(server: &MatrixMockServer, verb: &str, part: &str) -> usize {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == verb && r.url.path().contains(part))
+            .count()
+    }
+
+    /// Wait until `part` was asked `n` times (the handler runs in a task of its own).
+    async fn wait_for(server: &MatrixMockServer, verb: &str, part: &str, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while requests(server, verb, part).await < n {
+            assert!(Instant::now() < deadline, "no {verb} {part}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn only_alice_into_the_room() -> InvitePolicy {
+        policy(
+            UserAllowList::Only(HashSet::from([user_id!("@alice:example.org").to_owned()])),
+            RoomAllowList::Only(HashSet::from([OwnedRoomId::try_from(ROOM).unwrap()])),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_allowed_invite_is_joined() {
+        let (server, client) = invited_bot(only_alice_into_the_room()).await;
+        invite(&server, &client, ALICE, false).await;
+        wait_for(&server, "POST", "/join/", 1).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(requests(&server, "POST", "/leave").await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_invite_from_someone_else_is_rejected() {
+        let (server, client) = invited_bot(only_alice_into_the_room()).await;
+        invite(&server, &client, "@mallory:example.org", false).await;
+        wait_for(&server, "POST", "/leave", 1).await;
+        assert_eq!(requests(&server, "POST", "/join/").await, 0);
+    }
 }

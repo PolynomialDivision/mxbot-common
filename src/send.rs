@@ -184,13 +184,32 @@ where
 async fn retry_send_limited<T, F, Fut>(
     room: &Room,
     limit: Limit,
+    attempt_send: F,
+) -> Result<T, matrix_sdk::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, matrix_sdk::Error>>,
+{
+    retry_with_backoff(
+        room,
+        limit,
+        Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF),
+        attempt_send,
+    )
+    .await
+}
+
+/// [`retry_send_limited`] with the backoff given.
+async fn retry_with_backoff<T, F, Fut>(
+    room: &Room,
+    limit: Limit,
+    mut backoff: Backoff,
     mut attempt_send: F,
 ) -> Result<T, matrix_sdk::Error>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, matrix_sdk::Error>>,
 {
-    let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
     let mut attempt = 1;
     let mut accepted = false;
     loop {
@@ -272,5 +291,157 @@ mod tests {
         let soon = Instant::now() + Duration::from_secs(10);
         assert!(Limit::Until(soon).allows(99, Duration::from_secs(1)));
         assert!(!Limit::Until(soon).allows(1, Duration::from_secs(30)));
+    }
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use matrix_sdk::{
+        config::RequestConfig,
+        ruma::{event_id, room_id, user_id},
+    };
+    use matrix_sdk_crypto::{OlmError, SessionRecipientCollectionError};
+    use serde_json::json;
+
+    use crate::testing::{matrix_error, wiremock::ResponseTemplate, MatrixMockServer};
+
+    /// A joined, unencrypted room on a mock server, with a client that does not retry by itself:
+    /// what is retried here is this module's doing.
+    async fn joined_room(server: &MatrixMockServer, timeout: Option<Duration>) -> Room {
+        let mut config = RequestConfig::new().disable_retry();
+        if let Some(timeout) = timeout {
+            config = config.timeout(timeout);
+        }
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.request_config(config))
+            .build()
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        server
+            .sync_joined_room(&client, room_id!("!room:example.org"))
+            .await
+    }
+
+    /// The paths of the message sends the server received.
+    async fn sends(server: &MatrixMockServer) -> Vec<String> {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .filter(|path| path.contains("/send/m.room.message/"))
+            .collect()
+    }
+
+    fn text() -> RoomMessageEventContent {
+        RoomMessageEventContent::text_plain("hello")
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_send_waits_and_succeeds_with_the_same_transaction_id() {
+        let server = MatrixMockServer::new().await;
+        let room = joined_room(&server, None).await;
+        server
+            .mock_room_send()
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "Too many requests",
+                "retry_after_ms": 20,
+            })))
+            .up_to_n_times(1)
+            .mount()
+            .await;
+        server
+            .mock_room_send()
+            .ok(event_id!("$sent:example.org"))
+            .mount()
+            .await;
+
+        let txn = txn_for("rate limited");
+        let event = send_with_retry_txn(&room, text(), &txn).await.unwrap();
+        assert_eq!(event, event_id!("$sent:example.org"));
+        let sends = sends(&server).await;
+        assert_eq!(sends.len(), 2, "{sends:?}");
+        assert!(
+            sends.iter().all(|path| path.ends_with(txn.as_str())),
+            "one transaction ID: {sends:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_is_not_retried() {
+        let server = MatrixMockServer::new().await;
+        let room = joined_room(&server, None).await;
+        server
+            .mock_room_send()
+            .respond_with(matrix_error(403, "M_FORBIDDEN"))
+            .mount()
+            .await;
+
+        let error = send_with_retry(&room, text()).await.unwrap_err();
+        assert_eq!(
+            error.as_client_api_error().map(|e| e.status_code.as_u16()),
+            Some(403),
+            "{error}"
+        );
+        assert_eq!(sends(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_network_error_is_retried_until_the_attempts_are_used_up() {
+        let server = MatrixMockServer::new().await;
+        let room = joined_room(&server, Some(Duration::from_millis(200))).await;
+        // no answer in time: the client gives up on each request (a network error)
+        server
+            .mock_room_send()
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount()
+            .await;
+
+        let txn = txn_for("network down");
+        let fast = Backoff::new(Duration::from_millis(10), Duration::from_millis(20));
+        let error = retry_with_backoff(&room, Limit::Attempts(MAX_ATTEMPTS), fast, || async {
+            room.send(text())
+                .with_transaction_id(txn.clone())
+                .await
+                .map(|response| response.response.event_id)
+        })
+        .await
+        .unwrap_err();
+        assert!(error.as_client_api_error().is_none(), "{error}");
+        let sends = sends(&server).await;
+        assert_eq!(sends.len(), MAX_ATTEMPTS as usize, "{sends:?}");
+        assert!(sends.iter().all(|path| path.ends_with(txn.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_changed_identity_nobody_can_accept_ends_the_send() {
+        // The identity-change path: the error names someone whose identity the bot knows no
+        // violation of (here: no identity at all), so there is nothing to accept and the send
+        // is not repeated. (Accepting a real changed identity needs two cross-signed clients.)
+        let server = MatrixMockServer::new().await;
+        let room = joined_room(&server, None).await;
+        let attempts = AtomicU32::new(0);
+        let error = retry_with_backoff(
+            &room,
+            Limit::Attempts(MAX_ATTEMPTS),
+            Backoff::new(Duration::from_millis(10), Duration::from_millis(20)),
+            || async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err::<OwnedEventId, _>(matrix_sdk::Error::from(
+                    OlmError::SessionRecipientCollectionError(
+                        SessionRecipientCollectionError::VerifiedUserChangedIdentity(vec![
+                            user_id!("@someone:example.org").to_owned(),
+                        ]),
+                    ),
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(crate::trust::changed_identities(&error).is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

@@ -49,8 +49,40 @@ pub fn stopping() -> bool {
 
 /// Resolves once the bot was asked to stop.
 pub async fn stop_requested() {
-    let mut rx = stop_flag().subscribe();
-    let _ = rx.wait_for(|stop| *stop).await;
+    Stop::bot().wait().await;
+}
+
+/// What ends the loops here: the bot's stop ([`listen_for_stop`]), or a test's own.
+#[derive(Clone)]
+pub(crate) struct Stop(watch::Receiver<bool>);
+
+impl Stop {
+    /// The bot's stop: SIGTERM or SIGINT.
+    pub(crate) fn bot() -> Self {
+        Self(stop_flag().subscribe())
+    }
+
+    /// A stop of its own, set through the sender (tests).
+    #[cfg(test)]
+    pub(crate) fn own() -> (watch::Sender<bool>, Self) {
+        let (sender, receiver) = watch::channel(false);
+        (sender, Self(receiver))
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once the stop is set.
+    pub(crate) async fn wait(&self) {
+        let mut rx = self.0.clone();
+        let _ = rx.wait_for(|stop| *stop).await;
+    }
+}
+
+/// The backoff of the first sync and of reconnects.
+pub(crate) fn reconnect_backoff() -> Backoff {
+    Backoff::new(RETRY_INITIAL, RETRY_MAX)
 }
 
 /// Sync settings with lazy-loaded members, used by all bots.
@@ -68,6 +100,11 @@ pub fn sync_settings() -> SyncSettings {
 /// room's recent history along: [`crate::events::is_replayed`] marks those
 /// events, so old commands are not run again.
 pub async fn initial_sync(client: &Client) {
+    initial_sync_until(client, &Stop::bot(), reconnect_backoff()).await;
+}
+
+/// [`initial_sync`] with the stop and backoff given.
+pub(crate) async fn initial_sync_until(client: &Client, stop: &Stop, mut backoff: Backoff) {
     let empty_store = matches!(
         client
             .state_store()
@@ -79,7 +116,6 @@ pub async fn initial_sync(client: &Client) {
         crate::events::starting_from_empty_store(SystemTime::now());
         info!("Starting from an empty store: messages sent before now are history, not commands");
     }
-    let mut backoff = Backoff::new(RETRY_INITIAL, RETRY_MAX);
     let mut attempt = 1u32;
     loop {
         match client.sync_once(sync_settings()).await {
@@ -95,7 +131,7 @@ pub async fn initial_sync(client: &Client) {
                 warn!(attempt, retry_in_secs = delay.as_secs(), %error, "Initial Matrix sync failed");
                 tokio::select! {
                     () = sleep(delay) => {}
-                    () = stop_requested() => return,
+                    () = stop.wait() => return,
                 }
                 attempt += 1;
             }
@@ -145,22 +181,31 @@ pub async fn sync_forever_with(client: &Client, mut on_reconnect: impl FnMut()) 
 /// event handlers run, so an event whose handler is cut off is never
 /// delivered again. A batch being handled finishes first (the next one is
 /// not started); see [`crate::Bot::run_with`] for the time limit.
-pub async fn sync_until_stopped(client: &Client, mut on_reconnect: impl FnMut()) {
-    let mut backoff = Backoff::new(RETRY_INITIAL, RETRY_MAX);
-    while !stopping() {
+pub async fn sync_until_stopped(client: &Client, on_reconnect: impl FnMut()) {
+    sync_until(client, &Stop::bot(), reconnect_backoff(), on_reconnect).await;
+}
+
+/// [`sync_until_stopped`] with the stop and backoff given.
+pub(crate) async fn sync_until(
+    client: &Client,
+    stop: &Stop,
+    mut backoff: Backoff,
+    mut on_reconnect: impl FnMut(),
+) {
+    while !stop.is_set() {
         let started = Instant::now();
         let result = client
             .sync_with_callback(sync_settings(), |_| async {
                 crate::status::sync_ok();
                 crate::heartbeat::beat().await;
-                if stopping() {
+                if stop.is_set() {
                     LoopCtrl::Break
                 } else {
                     LoopCtrl::Continue
                 }
             })
             .await;
-        if stopping() {
+        if stop.is_set() {
             return;
         }
         crate::status::sync_failed();
@@ -179,7 +224,7 @@ pub async fn sync_until_stopped(client: &Client, mut on_reconnect: impl FnMut())
         );
         tokio::select! {
             () = sleep(delay) => {}
-            () = stop_requested() => return,
+            () = stop.wait() => return,
         }
     }
 }
@@ -231,5 +276,116 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), stop_requested())
             .await
             .expect("already stopping");
+    }
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::testing::{wiremock::ResponseTemplate, MatrixMockServer};
+
+    fn fast_backoff() -> Backoff {
+        Backoff::new(Duration::from_millis(10), Duration::from_millis(50))
+    }
+
+    async fn sync_requests(server: &MatrixMockServer) -> usize {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/sync"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn the_sync_loop_reconnects_after_a_failure_and_ends_at_the_stop() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        server
+            .mock_sync()
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount()
+            .await;
+        server.mock_sync().ok(|_| {}).mount().await;
+
+        let (stop_tx, stop) = Stop::own();
+        let reconnects = AtomicU32::new(0);
+        let syncing = sync_until(&client, &stop, fast_backoff(), || {
+            reconnects.fetch_add(1, Ordering::SeqCst);
+        });
+        let driver = async {
+            // the failed request, then two batches of the restarted loop
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while sync_requests(&server).await < 3 {
+                assert!(Instant::now() < deadline, "the loop did not sync again");
+                sleep(Duration::from_millis(20)).await;
+            }
+            stop_tx.send_replace(true);
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(syncing, driver)
+        })
+        .await
+        .expect("the loop ends between two batches");
+        assert_eq!(reconnects.load(Ordering::SeqCst), 1, "one reconnect");
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_before_a_reconnect() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        server
+            .mock_sync()
+            .respond_with(ResponseTemplate::new(500))
+            .mount()
+            .await;
+
+        let (stop_tx, stop) = Stop::own();
+        let slow = Backoff::new(Duration::from_secs(300), Duration::from_secs(300));
+        let syncing = sync_until(&client, &stop, slow, || {});
+        let driver = async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while sync_requests(&server).await < 1 {
+                assert!(Instant::now() < deadline, "no sync request");
+                sleep(Duration::from_millis(20)).await;
+            }
+            sleep(Duration::from_millis(100)).await;
+            stop_tx.send_replace(true);
+        };
+        tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(syncing, driver)
+        })
+        .await
+        .expect("not after the 300 s backoff");
+        assert_eq!(
+            sync_requests(&server).await,
+            1,
+            "no reconnect after the stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_sync_is_retried_until_it_succeeds() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        // a store with a sync position: an empty one would mark history as replayed for every
+        // test of this binary (`events`)
+        server.mock_sync().ok_and_run(&client, |_| {}).await;
+        server
+            .mock_sync()
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(2)
+            .mount()
+            .await;
+        server.mock_sync().ok(|_| {}).mount().await;
+        let (_stop_tx, stop) = Stop::own();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            initial_sync_until(&client, &stop, fast_backoff()),
+        )
+        .await
+        .expect("done after the third attempt");
+        assert_eq!(sync_requests(&server).await, 1 + 3);
     }
 }

@@ -1,0 +1,58 @@
+//! `Bot::start` and the first sync against a mock homeserver (`mxbot_common::testing`).
+//!
+//! A test binary of its own: a first sync from an empty store marks history as replayed for
+//! the whole process (`events`), which the library's unit tests must not see.
+
+use mxbot_common::testing::{security, Homeserver, BOT_DEVICE, BOT_USER};
+
+#[tokio::test]
+async fn a_bot_starts_with_its_session_and_a_restart_resumes_the_sync() {
+    let server = Homeserver::new().await;
+    let store = tempfile::tempdir().unwrap();
+
+    let bot = server
+        .start_bot(store.path(), &security(""))
+        .await
+        .expect("the start");
+    assert_eq!(bot.user_id.as_str(), BOT_USER);
+    assert_eq!(bot.client.device_id().unwrap().as_str(), BOT_DEVICE);
+    bot.initial_sync().await;
+    let first = server.requests_to("/sync").await;
+    assert_eq!(first.len(), 1);
+    assert!(
+        !first[0].url.query().unwrap_or_default().contains("since="),
+        "an empty store syncs from the start"
+    );
+    drop(bot);
+
+    // the same store: the session and the sync position are restored
+    let bot = server
+        .start_bot(store.path(), &security(""))
+        .await
+        .expect("the restart");
+    bot.initial_sync().await;
+    let syncs = server.requests_to("/sync").await;
+    assert_eq!(syncs.len(), 2);
+    assert!(
+        syncs[1]
+            .url
+            .query()
+            .unwrap_or_default()
+            .contains("since=batch-0"),
+        "the restart goes on from the stored position: {:?}",
+        syncs[1].url
+    );
+}
+
+#[tokio::test]
+async fn a_start_refuses_a_security_section_without_allow_lists() {
+    let server = Homeserver::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let mut open = security("");
+    open.allowed_inviters = Default::default();
+    let error = server.start_bot(store.path(), &open).await.err().unwrap();
+    assert!(
+        error.to_string().contains("allowed_inviters is not set"),
+        "{error:#}"
+    );
+}

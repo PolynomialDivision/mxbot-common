@@ -2344,6 +2344,7 @@ dependencies = [
  "http",
  "matrix-sdk",
  "matrix-sdk-crypto",
+ "matrix-sdk-test",
  "mime",
  "pulldown-cmark",
  "reqwest",

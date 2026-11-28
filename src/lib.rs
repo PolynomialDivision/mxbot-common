@@ -29,6 +29,7 @@
 //!   posts with stable transaction IDs.
 //! * `sqlite` (feature `sqlite`): a bot's SQLite store, numbered migrations, a database from a
 //!   newer image refused.
+//! * `testing` (feature `testing`): a mock homeserver a bot starts against, for tests.
 //! * `web` (feature `web`): who asks a bot's website through the house's forward auth
 //!   (proxy secret, login, groups, Matrix accounts) and the language of its pages.
 
@@ -68,6 +69,8 @@ pub mod sqlite;
 pub mod status;
 pub mod supervise;
 pub mod sync;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod trust;
 pub mod verify;
 #[cfg(feature = "web")]

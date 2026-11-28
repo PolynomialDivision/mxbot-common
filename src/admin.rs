@@ -888,4 +888,149 @@ mod tests {
             ])
         );
     }
+
+    // ── The console against a mock homeserver ────────────────────────────────
+
+    use matrix_sdk::ruma::{event_id, room_id, RoomId};
+    use serde_json::{json, Value};
+
+    use crate::{
+        config::{UserAllowList, VerificationConfig},
+        testing::{sdk_test::JoinedRoomBuilder, MatrixMockServer},
+    };
+
+    const ADMIN: &str = "@admin:example.org";
+
+    fn member(user: &str) -> Value {
+        json!({
+            "type": "m.room.member", "state_key": user, "sender": user,
+            "event_id": format!("$join-{}", user.trim_start_matches('@')),
+            "origin_server_ts": 1, "content": {"membership": "join"},
+        })
+    }
+
+    /// A console whose admin may use it without encryption (the mock server cannot encrypt),
+    /// the bot joined to `room` with `members`; with `direct`, the room is the bot's direct
+    /// chat with the admin (`m.direct`).
+    async fn console_in(
+        room_id: &RoomId,
+        members: &[&str],
+        direct: bool,
+    ) -> (MatrixMockServer, AdminConsole, Room) {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let bot = client.user_id().unwrap().to_string();
+        let mut state: Vec<Value> = vec![member(&bot)];
+        state.extend(members.iter().map(|m| member(m)));
+        let count = state.len() as u32;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                let mut room = JoinedRoomBuilder::new(room_id).set_joined_members_count(count);
+                for event in state {
+                    room = room.add_state_event(
+                        matrix_sdk::ruma::serde::Raw::new(&event)
+                            .unwrap()
+                            .cast_unchecked(),
+                    );
+                }
+                builder.add_joined_room(room);
+                if direct {
+                    builder.add_custom_global_account_data(json!({
+                        "type": "m.direct",
+                        "content": {ADMIN: [room_id]},
+                    }));
+                }
+            })
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        server
+            .mock_room_send()
+            .ok(event_id!("$reply:example.org"))
+            .mount()
+            .await;
+        let admins = HashSet::from([user_id!("@admin:example.org").to_owned()]);
+        let verification = VerificationService::from_config(
+            client.clone(),
+            &VerificationConfig::default(),
+            &UserAllowList::Only(HashSet::new()),
+            &admins,
+        );
+        let console = AdminConsole::new(
+            client.clone(),
+            "test-bot".to_owned(),
+            "1.2.3".to_owned(),
+            Admins::new(admins),
+            AdminDmConfig {
+                require_encryption: false,
+                ..AdminDmConfig::default()
+            },
+            Trust::Verified,
+            verification,
+            None,
+            None,
+        );
+        let room = client.get_room(room_id).expect("the synced room");
+        (server, console, room)
+    }
+
+    fn command(body: &str) -> OriginalSyncRoomMessageEvent {
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        serde_json::from_value(json!({
+            "type": "m.room.message", "event_id": "$command:example.org", "sender": ADMIN,
+            "origin_server_ts": now, "content": {"msgtype": "m.text", "body": body},
+        }))
+        .unwrap()
+    }
+
+    /// The bodies of the messages the bot sent.
+    async fn replies(server: &MatrixMockServer) -> Vec<Value> {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().contains("/send/m.room.message/"))
+            .map(|r| r.body_json::<Value>().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_console_answers_its_admin_in_their_direct_chat() {
+        let (server, console, room) = console_in(room_id!("!dm:example.org"), &[ADMIN], true).await;
+        let dispatch = console.handle(&room, &command("!admin status"), None).await;
+        assert!(matches!(dispatch, Dispatch::Handled));
+        let sent = replies(&server).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["msgtype"], "m.notice");
+        let body = sent[0]["body"].as_str().unwrap();
+        assert!(body.starts_with("🤖 test-bot 1.2.3\n"), "{body}");
+
+        // a bot command the console does not know goes to the bot, unanswered here
+        let dispatch = console.handle(&room, &command("!plan"), None).await;
+        assert!(matches!(dispatch, Dispatch::AdminDm));
+        assert_eq!(replies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_console_refuses_admin_commands_in_a_shared_room() {
+        let (server, console, room) = console_in(
+            room_id!("!shared:example.org"),
+            &[ADMIN, "@resident:example.org"],
+            false,
+        )
+        .await;
+        let dispatch = console.handle(&room, &command("!admin status"), None).await;
+        assert!(matches!(dispatch, Dispatch::Handled));
+        let replies = replies(&server).await;
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(
+            replies[0]["body"],
+            "🔒 Admin commands only work in a direct chat with me."
+        );
+    }
 }
