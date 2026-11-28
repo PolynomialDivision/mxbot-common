@@ -240,7 +240,7 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
     newlines, only in `Text::markup` / `trusted_markup`), `plain`, `html` (made by the bot),
     `markdown` / `markdown_with_breaks` (feature `markdown`; the values escaped in the HTML,
     as they are in the body), `content` (an event the bot built), `file` (an `Attachment`);
-    `.notice()`, `.mention(user)`, `.mention_room()`, `.quiet()`, `.reply_to`, `.thread_reply`,
+    `.notice()`, `.mention(user)`, `.mention_room()`, `.quiet()`, `.notify_only(users)`, `.reply_to`, `.thread_reply`,
     `.thread_fallback`, `.thread`, `.answer_in_thread(event)` (never a relation child as the
     root), `.edit(target, Notify::…)`, `.field(key, value)`. `m.mentions` is always set:
     nobody is notified who is not named explicitly.

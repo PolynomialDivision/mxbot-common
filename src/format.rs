@@ -729,6 +729,7 @@ pub struct Message {
     body: Body,
     notice: bool,
     quiet: bool,
+    only: Option<BTreeSet<OwnedUserId>>,
     mentions: BTreeSet<OwnedUserId>,
     room: bool,
     relation: Option<Rel>,
@@ -741,6 +742,7 @@ impl Message {
             body,
             notice: false,
             quiet: false,
+            only: None,
             mentions: BTreeSet::new(),
             room: false,
             relation: None,
@@ -808,6 +810,14 @@ impl Message {
     /// Notify nobody, whatever the text names (pills stay pills): `m.mentions` empty.
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
+        self
+    }
+
+    /// Notify exactly `users` (and `@room` with [`Message::mention_room`]), whoever the text
+    /// names: the pills of the text stay pills. For a text whose names are shown, of whom only
+    /// some are meant.
+    pub fn notify_only(mut self, users: impl IntoIterator<Item = OwnedUserId>) -> Self {
+        self.only = Some(users.into_iter().collect());
         self
     }
 
@@ -960,7 +970,7 @@ impl Message {
     ) -> RoomMessageEventContent {
         let mut mentions = Mentions::new();
         if !self.quiet {
-            mentions.user_ids = users;
+            mentions.user_ids = self.only.clone().unwrap_or(users);
             mentions.room = room || self.room;
         }
         content.mentions = Some(mentions);
@@ -1212,6 +1222,20 @@ mod tests {
                        "formatted_body": "<b>a</b>", "m.mentions": {}})
             );
             assert_eq!(json(&Message::text("hi").notice())["msgtype"], "m.notice");
+            let only = json(
+                &Message::text(
+                    Text::new()
+                        .trusted_markup("@a:x.org and @b:x.org")
+                        .mention(user_id!("@c:x.org"), "C"),
+                )
+                .notify_only([owned_user_id!("@b:x.org")]),
+            );
+            assert_eq!(only["m.mentions"], json!({"user_ids": ["@b:x.org"]}));
+            let pills = only["formatted_body"]
+                .as_str()
+                .unwrap()
+                .matches("matrix.to");
+            assert_eq!(pills.count(), 3);
             let quiet = json(
                 &Message::text(Text::new().mention(user_id!("@a:x.org"), "A"))
                     .mention_room()
