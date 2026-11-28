@@ -81,6 +81,7 @@ impl BotBuilder {
         crate::status::start(self.name.clone());
         let mut matrix = matrix.clone();
         matrix.apply_env_overrides();
+        crate::send::set_cleartext_mentions(crate::send::CleartextMentions::of(&matrix));
 
         tokio::fs::create_dir_all(&self.store_path)
             .await

@@ -41,15 +41,19 @@ mime               = "0.3"
 http               = { version = "1", optional = true }
 pulldown-cmark     = { version = "0.13", default-features = false, features = ["html"], optional = true }
 # The one place the fleet's Matrix SDK is defined: matrix-sdk 0.20.0 with one downstream,
-# non-standard commit on the fork, which copies `m.mentions` into the cleartext of encrypted
-# events so the homeserver's mention push rules fire in encrypted rooms. The spec (MSC3952)
-# keeps them encrypted; the copy tells every server in the room who is mentioned. Bots use
-# `mxbot_common::matrix_sdk` instead of declaring (and patching) the SDK themselves.
+# non-standard commit on the fork: a send can put fields into the cleartext of its encrypted
+# event (`with_cleartext_content`). The port asks for the message's `m.mentions` there
+# (`[matrix] cleartext_mentions`, `send::CleartextMentions`) so the homeserver's mention push
+# rules fire in encrypted rooms. The spec (MSC3952) keeps them encrypted; the copy tells every
+# server in the room who is mentioned. Bots use `mxbot_common::matrix_sdk` instead of
+# declaring (and patching) the SDK themselves.
 #
-# The branch is `cleartext-mentions-0.20.0` (matrix-sdk 0.20.0 and that one commit), pushed
-# to the fork; the lock pins its commit. A local SDK worktree can still be built against with
-# house-infra's `SDK_PATH=<worktree> tools/bots/bot-local.sh`; the next fork update switches
-# these branch names and the lock (`tools/bots/update-sdk-fork.sh --push`).
+# That commit is on the fork branch `cleartext-content-0.20.0`. Until it is pushed, these
+# names stay at the pushed `cleartext-mentions-0.20.0` (the earlier commit, which copied
+# unconditionally and has no `with_cleartext_content`): this crate then builds only against a
+# local worktree of the new branch, house-infra's `SDK_PATH=<worktree>
+# tools/bots/bot-local.sh`. The fork update switches these branch names and the lock
+# (`tools/bots/update-sdk-fork.sh --push`).
 # automatic-room-key-forwarding is a default of the SDK and stays on.
 matrix-sdk         = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0", features = ["e2e-encryption", "sqlite"] }
 matrix-sdk-crypto  = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0" }

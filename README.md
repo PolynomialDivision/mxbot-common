@@ -13,12 +13,16 @@ mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common" }
 ## Matrix SDK
 
 This crate is the single place the fleet's Matrix SDK is declared: matrix-sdk 0.20.0
-on a fork with one downstream commit (branch `cleartext-mentions-0.20.0`). It copies
-`m.mentions` into the cleartext of encrypted events so the homeserver's mention push
-rules work in encrypted rooms. That is not standard Matrix (MSC3952 keeps mentions
-encrypted) and tells every server in the room who is mentioned. Until that branch is
-pushed, `Cargo.toml` still names the 0.19 branch and builds go through a local
-worktree (see the comment there). The event cache is off (`session.rs`).
+on a fork with one downstream commit. The commit lets a send put fields into the cleartext
+of its encrypted event (`with_cleartext_content`); the port asks for the message's
+`m.mentions` there (`[matrix] cleartext_mentions`, on by default; `send::CleartextMentions`)
+so the homeserver's mention push rules work in encrypted rooms. That is not standard Matrix
+(MSC3952 keeps mentions encrypted) and tells every server in the room who is mentioned; a
+room can be left out (`cleartext_mentions_except`). The commit is on the fork branch
+`cleartext-content-0.20.0`; until that branch is pushed, `Cargo.toml` still names the pushed
+`cleartext-mentions-0.20.0` (the earlier commit, which copied unconditionally) and this crate
+builds only against a local worktree of the new branch (`SDK_PATH`, see the comment there).
+The event cache is off (`session.rs`).
 
 Bots do **not** depend on `matrix-sdk` themselves and need
 no `[patch.crates-io]` section; they use the re-export:
@@ -75,6 +79,8 @@ Broadcasting bots post to `bot.broadcast_rooms()`: joined rooms allowed by
 
 | Key | Meaning |
 | --- | --- |
+| `matrix.cleartext_mentions` | Default `true`: a message's `m.mentions` (when they name someone or `@room`) also go into the cleartext of its encrypted event, so mention push rules fire. Every server in the room then learns who is mentioned. `false`: nowhere. |
+| `matrix.cleartext_mentions_except` | Room IDs where that copy is off even with `cleartext_mentions = true`. Default `[]`. |
 | `matrix.access_token`, `matrix.recovery_key` | May instead be set via `MATRIX_ACCESS_TOKEN` / `MATRIX_RECOVERY_KEY`. |
 | `matrix.recovery_key` | Optional passphrase. With it the bot keeps its cross-signing identity in its account's secret storage (with a room key backup) and takes it back when it starts from an empty store, so a lost store does not leave the account with an identity nobody holds (`recovery`). A lost store needs a new device ID: clients refuse new keys under an ID they know. `tests/recovery_homeserver.rs` runs this against a real homeserver (ignored by default). |
 | `security.allowed_inviters` | **Required.** `"all"` or a list of user IDs; `[]` allows nobody. Omitted = the bot refuses to start. |

@@ -127,6 +127,8 @@ impl Homeserver {
             access_token: ACCESS_TOKEN.to_owned(),
             device_id: BOT_DEVICE.to_owned(),
             recovery_key: None,
+            cleartext_mentions: true,
+            cleartext_mentions_except: Vec::new(),
         }
     }
 

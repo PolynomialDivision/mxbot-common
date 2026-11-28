@@ -83,6 +83,8 @@ impl Homeserver {
             access_token,
             device_id,
             recovery_key: None,
+            cleartext_mentions: true,
+            cleartext_mentions_except: Vec::new(),
         };
         Bot::builder("start-test-bot", "0.0.0")
             .store_path(store)

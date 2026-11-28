@@ -35,6 +35,15 @@ pub struct MatrixConfig {
     /// key of an existing secret storage works too. Unset: the identity lives in the store
     /// only.
     pub recovery_key: Option<String>,
+    /// Put a message's `m.mentions` also into the cleartext of its encrypted event, so the
+    /// homeserver's mention push rule wakes a phone in an encrypted room set to mentions only
+    /// (downstream, non-standard; see [`crate::send::CleartextMentions`]). Every server in
+    /// the room then learns who is mentioned. Default on.
+    #[serde(default = "default_true")]
+    pub cleartext_mentions: bool,
+    /// Rooms (IDs) where that copy is off even with `cleartext_mentions` on.
+    #[serde(default)]
+    pub cleartext_mentions_except: Vec<OwnedRoomId>,
 }
 
 impl MatrixConfig {
@@ -518,6 +527,8 @@ mod tests {
             access_token: "token".into(),
             device_id: "DEVICE".into(),
             recovery_key: None,
+            cleartext_mentions: true,
+            cleartext_mentions_except: Vec::new(),
         };
         assert_eq!(matrix.recovery_passphrase(), None);
         matrix.recovery_key = Some("  ".into());
@@ -549,6 +560,40 @@ mod tests {
                 .unwrap();
         assert!(conf.security.own && conf.security.inner.allowed == ["a"]);
         assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    #[test]
+    fn cleartext_mentions_are_on_unless_switched_off_or_excepted() {
+        #[derive(serde::Deserialize)]
+        struct Conf {
+            matrix: super::MatrixConfig,
+        }
+        let table = "[matrix]\nhomeserver = \"http://localhost\"\nuser_id = \"@bot:localhost\"\n\
+                     device_id = \"DEVICE\"\n";
+        let (conf, unknown) = super::parse_toml::<Conf>(table).unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        let setting = crate::send::CleartextMentions::of(&conf.matrix);
+        assert!(setting.on && setting.except.is_empty());
+
+        let (conf, unknown) = super::parse_toml::<Conf>(&format!(
+            "{table}cleartext_mentions = true\ncleartext_mentions_except = [\"!shared:example.org\"]\n"
+        ))
+        .unwrap();
+        assert!(unknown.is_empty(), "known keys: {unknown:?}");
+        let setting = crate::send::CleartextMentions::of(&conf.matrix);
+        assert!(setting.applies_in(matrix_sdk::ruma::room_id!("!house:example.org")));
+        assert!(!setting.applies_in(matrix_sdk::ruma::room_id!("!shared:example.org")));
+
+        let (conf, _) =
+            super::parse_toml::<Conf>(&format!("{table}cleartext_mentions = false\n")).unwrap();
+        assert!(!crate::send::CleartextMentions::of(&conf.matrix)
+            .applies_in(matrix_sdk::ruma::room_id!("!house:example.org")));
+
+        // A room is a room ID: anything else is refused.
+        assert!(super::parse_toml::<Conf>(&format!(
+            "{table}cleartext_mentions_except = [\"#shared:example.org\"]\n"
+        ))
+        .is_err());
     }
 
     #[test]

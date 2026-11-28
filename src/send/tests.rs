@@ -870,3 +870,286 @@ async fn a_scheduled_message_keeps_the_transaction_ids_of_scheduled_posts() {
     let sends = sends(&server).await;
     assert!(sends[0].ends_with(txn_for(&format!("{key}:{ROOM}")).as_str()));
 }
+
+// ── Cleartext mentions ──────────────────────────────────────────────────────
+
+/// The setting is the process's: the tests that change it take turns.
+static SETTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const BOB: &str = "@bob:example.org";
+const E2E: &str = "!e2e:example.org";
+const EXCEPT: &str = "!except:example.org";
+
+/// Two encrypted rooms on a mock server with crypto, the bot alone in them.
+async fn encrypted_rooms(server: &MatrixMockServer) -> (Room, Room) {
+    use matrix_sdk::ruma::{RoomVersionId, UserId};
+    use matrix_sdk_test::{event_factory::EventFactory, TestDevice, User};
+    server.mock_crypto_endpoints_preset().await;
+    server
+        .mock_room_state_encryption()
+        .encrypted()
+        .mount()
+        .await;
+    let alice: &UserId = User::Alice.into();
+    let client = server
+        .client_builder_for_crypto_end_to_end(alice, TestDevice::Default.into())
+        .on_builder(|builder| builder.request_config(RequestConfig::new().disable_retry()))
+        .build()
+        .await;
+    let mut rooms = Vec::new();
+    for id in [E2E, EXCEPT] {
+        let room_id = matrix_sdk::ruma::RoomId::parse(id).unwrap();
+        let f = EventFactory::new().sender(alice).room(&room_id);
+        rooms.push(
+            server
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(&room_id)
+                        .add_state_event(f.create(alice, RoomVersionId::V1))
+                        .add_state_event(f.room_encryption()),
+                )
+                .await,
+        );
+    }
+    server
+        .mock_get_members()
+        .ok(vec![EventFactory::new()
+            .sender(alice)
+            .room(room_id!("!e2e:example.org"))
+            .member(alice)
+            .into_raw()])
+        .mount()
+        .await;
+    server.mock_room_send().ok(event_id!("$sent")).mount().await;
+    let except = rooms.pop().unwrap();
+    (rooms.pop().unwrap(), except)
+}
+
+/// What the server received as sends since the last call, as (event type, room, body).
+async fn sent_bodies(server: &MatrixMockServer, seen: &mut usize) -> Vec<(String, String, Value)> {
+    let all = requests(server, "/send/").await;
+    let new = all[*seen..]
+        .iter()
+        .map(|r| {
+            let parts: Vec<&str> = r.url.path().split('/').collect();
+            let at = parts.iter().position(|p| *p == "send").unwrap();
+            let room = urlencoding_decode(parts[at - 1]);
+            (
+                parts[at + 1].to_owned(),
+                room,
+                serde_json::from_slice(&r.body).unwrap(),
+            )
+        })
+        .collect();
+    *seen = all.len();
+    new
+}
+
+fn urlencoding_decode(part: &str) -> String {
+    part.replace("%21", "!").replace("%3A", ":")
+}
+
+/// The cleartext `m.mentions` of the one encrypted send in `sent`.
+fn cleartext(sent: &[(String, String, Value)]) -> Option<Value> {
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let (kind, _, body) = &sent[0];
+    assert_eq!(kind, "m.room.encrypted", "{body}");
+    assert!(body["ciphertext"].is_string(), "{body}");
+    body.get("m.mentions").cloned()
+}
+
+fn to_bob() -> Message {
+    Message::text(
+        Text::new()
+            .markup("hi ")
+            .mention(user_id!("@bob:example.org"), "Bob"),
+    )
+}
+
+#[tokio::test]
+async fn mentions_go_into_the_cleartext_of_encrypted_events_where_the_setting_says() {
+    let _turn = SETTING.lock().await;
+    let server = MatrixMockServer::new().await;
+    let (room, except) = encrypted_rooms(&server).await;
+    let key = || SendKey::fresh();
+    let mut seen = 0;
+    let bob = json!({ "user_ids": [BOB] });
+    set_cleartext_mentions(CleartextMentions {
+        on: true,
+        except: HashSet::from([except.room_id().to_owned()]),
+    });
+
+    // a message naming someone: copied; one naming nobody (`{}`): not
+    post(&room, &to_bob(), &key()).await.unwrap();
+    assert_eq!(
+        cleartext(&sent_bodies(&server, &mut seen).await),
+        Some(bob.clone())
+    );
+    post(&room, &Message::plain("hi all"), &key())
+        .await
+        .unwrap();
+    assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+    post(&room, &Message::plain("hi all").mention_room(), &key())
+        .await
+        .unwrap();
+    assert_eq!(
+        cleartext(&sent_bodies(&server, &mut seen).await),
+        Some(json!({ "room": true }))
+    );
+    // a room excepted: never
+    post(&except, &to_bob(), &key()).await.unwrap();
+    assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+
+    // edits: the edit's own mentions (who it notifies), none for a quiet one
+    let target = event_id!("$plan:example.org");
+    post(&room, &to_bob().edit(target, Notify::Everyone), &key())
+        .await
+        .unwrap();
+    assert_eq!(
+        cleartext(&sent_bodies(&server, &mut seen).await),
+        Some(bob.clone())
+    );
+    post(&room, &to_bob().edit(target, Notify::Nobody), &key())
+        .await
+        .unwrap();
+    assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+    post(
+        &room,
+        &to_bob().edit(
+            target,
+            Notify::only_new([user_id!("@bob:example.org").to_owned()]),
+        ),
+        &key(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+
+    // a file: its mentions like a message's
+    server
+        .mock_authenticated_media_config()
+        .ok_default()
+        .mount()
+        .await;
+    server
+        .mock_upload()
+        .ok(matrix_sdk::ruma::mxc_uri!("mxc://example.org/file"))
+        .mount()
+        .await;
+    let file = Arc::new(Attachment::new(
+        "plan.pdf",
+        mime::APPLICATION_PDF,
+        b"%PDF".to_vec(),
+    ));
+    post(
+        &room,
+        &Message::file(file.clone()).mention(user_id!("@bob:example.org")),
+        &key(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cleartext(&sent_bodies(&server, &mut seen).await),
+        Some(bob.clone())
+    );
+    post(&room, &Message::file(file.clone()), &key())
+        .await
+        .unwrap();
+    assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+
+    // a reaction goes out unencrypted and carries none
+    crate::reaction::react(&room, target, "✅", &key())
+        .await
+        .unwrap();
+    let sent = sent_bodies(&server, &mut seen).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "m.reaction");
+    assert!(sent[0].2.get("m.mentions").is_none(), "{:?}", sent[0].2);
+
+    // the old wrappers go the same way
+    #[allow(deprecated)]
+    {
+        let content = RoomMessageEventContent::text_plain("hi bob").add_mentions(
+            matrix_sdk::ruma::events::Mentions::with_user_ids([
+                user_id!("@bob:example.org").to_owned()
+            ]),
+        );
+        send_with_retry(&room, content.clone()).await.unwrap();
+        assert_eq!(
+            cleartext(&sent_bodies(&server, &mut seen).await),
+            Some(bob.clone())
+        );
+        send_with_retry(&except, content).await.unwrap();
+        assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+        send_raw_with_retry_txn(
+            &room,
+            "m.room.message",
+            to_bob().to_json(None),
+            &TransactionId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cleartext(&sent_bodies(&server, &mut seen).await),
+            Some(bob.clone())
+        );
+        crate::media::send(&room, &file).await.unwrap();
+        assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+    }
+
+    // switched off: nowhere
+    set_cleartext_mentions(CleartextMentions {
+        on: false,
+        except: HashSet::new(),
+    });
+    post(&room, &to_bob(), &key()).await.unwrap();
+    assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+    post(&room, &to_bob().edit(target, Notify::Everyone), &key())
+        .await
+        .unwrap();
+    assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
+    set_cleartext_mentions(CleartextMentions::default());
+}
+
+#[tokio::test]
+async fn an_unencrypted_room_gets_the_message_as_it_is_whatever_the_setting() {
+    let _turn = SETTING.lock().await;
+    let server = MatrixMockServer::new().await;
+    let room = joined_room(&server, None).await;
+    server.mock_room_send().ok(event_id!("$sent")).mount().await;
+    let mut seen = 0;
+    for on in [true, false] {
+        set_cleartext_mentions(CleartextMentions {
+            on,
+            except: HashSet::new(),
+        });
+        post(&room, &to_bob(), &SendKey::fresh()).await.unwrap();
+        let sent = sent_bodies(&server, &mut seen).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "m.room.message");
+        assert_eq!(sent[0].2, to_bob().to_json(None));
+    }
+    set_cleartext_mentions(CleartextMentions::default());
+}
+
+#[tokio::test]
+async fn the_bot_takes_the_setting_from_its_matrix_table() {
+    let _turn = SETTING.lock().await;
+    let homeserver = crate::testing::Homeserver::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let mut matrix = homeserver.matrix_config();
+    matrix.cleartext_mentions_except = vec![room_id!("!quiet:example.org").to_owned()];
+    set_cleartext_mentions(CleartextMentions {
+        on: false,
+        except: HashSet::new(),
+    });
+    let _bot = crate::Bot::builder("test-bot", "0.0.0")
+        .store_path(store.path())
+        .start(&matrix, &crate::testing::security(""))
+        .await
+        .unwrap();
+    let setting = cleartext_mentions();
+    assert!(setting.applies_in(room_id!("!room:example.org")));
+    assert!(!setting.applies_in(room_id!("!quiet:example.org")));
+    set_cleartext_mentions(CleartextMentions::default());
+}

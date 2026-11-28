@@ -21,6 +21,7 @@ use std::{
     collections::HashSet,
     fmt,
     future::Future,
+    sync::{LazyLock, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -385,8 +386,91 @@ async fn accepted_changed_identity(room: &Room, error: &matrix_sdk::Error) -> bo
     }
 }
 
+// ── Cleartext mentions ──────────────────────────────────────────────────────
+
+/// Whether a message's `m.mentions` also goes into the cleartext content of its
+/// `m.room.encrypted` event (`[matrix] cleartext_mentions`, `cleartext_mentions_except`).
+///
+/// Downstream and not standard Matrix (MSC3952 keeps `m.mentions` inside the ciphertext): the
+/// homeserver's mention push rule then matches the event, so a mention wakes a phone in an
+/// encrypted room set to mentions only, and every server in the room learns who is mentioned.
+/// The fork of matrix-rust-sdk adds the copy only when asked (`with_cleartext_content`), and
+/// only to an event it encrypts: nothing changes in an unencrypted room, and reactions go out
+/// unencrypted anyway. Only mentions that name someone (or `@room`) are copied, never `{}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleartextMentions {
+    /// The copy is made (default).
+    pub on: bool,
+    /// Rooms where it is not, even when on.
+    pub except: HashSet<OwnedRoomId>,
+}
+
+impl Default for CleartextMentions {
+    fn default() -> Self {
+        Self {
+            on: true,
+            except: HashSet::new(),
+        }
+    }
+}
+
+impl CleartextMentions {
+    /// The setting of a `[matrix]` table.
+    pub fn of(matrix: &crate::config::MatrixConfig) -> Self {
+        Self {
+            on: matrix.cleartext_mentions,
+            except: matrix.cleartext_mentions_except.iter().cloned().collect(),
+        }
+    }
+
+    /// Whether the copy is made in `room`.
+    pub fn applies_in(&self, room: &RoomId) -> bool {
+        self.on && !self.except.contains(room)
+    }
+
+    /// The cleartext fields to ask for when `content` is sent into `room`: its `m.mentions`,
+    /// if they name someone or the room and the copy applies there.
+    fn fields_for(
+        &self,
+        room: &RoomId,
+        content: &serde_json::Value,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let mentions = content.get("m.mentions")?;
+        let names_someone = mentions
+            .get("user_ids")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|users| !users.is_empty())
+            || mentions.get("room") == Some(&serde_json::Value::Bool(true));
+        (names_someone && self.applies_in(room)).then(|| {
+            let mut fields = serde_json::Map::new();
+            fields.insert("m.mentions".to_owned(), mentions.clone());
+            fields
+        })
+    }
+}
+
+/// The process's setting: set by [`crate::Bot::start`] from the `[matrix]` table, the default
+/// (on everywhere) until then.
+static CLEARTEXT_MENTIONS: LazyLock<RwLock<CleartextMentions>> = LazyLock::new(Default::default);
+
+/// Set whether and where a message's `m.mentions` go into the cleartext ([`CleartextMentions`]).
+pub fn set_cleartext_mentions(setting: CleartextMentions) {
+    *CLEARTEXT_MENTIONS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = setting;
+}
+
+/// The setting now.
+pub fn cleartext_mentions() -> CleartextMentions {
+    CLEARTEXT_MENTIONS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
 /// Send `content` of `event_type` with `txn`: the SDK repeats the same request on transient
-/// failures, at most `retry`'s attempts, all within its deadline.
+/// failures, at most `retry`'s attempts, all within its deadline. Its `m.mentions` go into the
+/// cleartext too where [`CleartextMentions`] says so.
 pub(crate) async fn send_json(
     room: &Room,
     event_type: &str,
@@ -396,14 +480,18 @@ pub(crate) async fn send_json(
 ) -> Result<OwnedEventId, matrix_sdk::Error> {
     let (attempts, at) = retry.plan();
     let config = request_config(&room.client(), attempts);
+    let cleartext = cleartext_mentions().fields_for(room.room_id(), content);
     within(at, async {
         let mut accepted = false;
         loop {
-            let sent = room
+            let mut send = room
                 .send_raw(event_type, content.clone())
                 .with_transaction_id(txn)
-                .with_request_config(config)
-                .await;
+                .with_request_config(config);
+            if let Some(fields) = cleartext.clone() {
+                send = send.with_cleartext_content(fields);
+            }
+            let sent = send.await;
             match sent {
                 Ok(sent) => return Ok(sent.response.event_id),
                 Err(error) => {
