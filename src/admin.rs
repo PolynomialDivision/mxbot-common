@@ -304,6 +304,29 @@ impl AdminConsole {
         self.access(room, sender, encryption).await == Access::Granted
     }
 
+    /// [`AdminConsole::is_console`] for a reaction (a keycap, a ✅ on the bot's question).
+    ///
+    /// Clients send reactions in the clear, also in encrypted rooms (the spec has no encrypted
+    /// reactions): one counts like an encrypted message when it comes from the admin in their
+    /// direct chat and that chat is encrypted. It carries no device the bot could check, so
+    /// with `require_verified_device` only an encrypted one counts.
+    pub async fn is_console_reaction(
+        &self,
+        room: &Room,
+        sender: &UserId,
+        encryption: Option<&EncryptionInfo>,
+    ) -> bool {
+        if encryption.is_some() {
+            return self.is_console(room, sender, encryption).await;
+        }
+        let policy = &self.inner.policy;
+        policy.enabled
+            && !policy.require_verified_device
+            && self.is_admin(sender)
+            && admin_dm_partner(room, &self.admins()).as_deref() == Some(sender)
+            && (!policy.require_encryption || room.encryption_state().is_encrypted())
+    }
+
     async fn access(
         &self,
         room: &Room,
@@ -918,12 +941,34 @@ mod tests {
         members: &[&str],
         direct: bool,
     ) -> (MatrixMockServer, AdminConsole, Room) {
+        let policy = AdminDmConfig {
+            require_encryption: false,
+            ..AdminDmConfig::default()
+        };
+        console_with(room_id, members, direct, false, policy).await
+    }
+
+    /// [`console_in`] with the room's encryption and the console's policy given.
+    async fn console_with(
+        room_id: &RoomId,
+        members: &[&str],
+        direct: bool,
+        encrypted: bool,
+        policy: AdminDmConfig,
+    ) -> (MatrixMockServer, AdminConsole, Room) {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let bot = client.user_id().unwrap().to_string();
         let mut state: Vec<Value> = vec![member(&bot)];
         state.extend(members.iter().map(|m| member(m)));
-        let count = state.len() as u32;
+        if encrypted {
+            state.push(json!({
+                "type": "m.room.encryption", "state_key": "", "sender": bot,
+                "event_id": "$encryption", "origin_server_ts": 1,
+                "content": {"algorithm": "m.megolm.v1.aes-sha2"},
+            }));
+        }
+        let count = members.len() as u32 + 1;
         server
             .mock_sync()
             .ok_and_run(&client, |builder| {
@@ -944,7 +989,15 @@ mod tests {
                 }
             })
             .await;
-        server.mock_room_state_encryption().plain().mount().await;
+        if encrypted {
+            server
+                .mock_room_state_encryption()
+                .encrypted()
+                .mount()
+                .await;
+        } else {
+            server.mock_room_state_encryption().plain().mount().await;
+        }
         server
             .mock_room_send()
             .ok(event_id!("$reply:example.org"))
@@ -962,10 +1015,7 @@ mod tests {
             "test-bot".to_owned(),
             "1.2.3".to_owned(),
             Admins::new(admins),
-            AdminDmConfig {
-                require_encryption: false,
-                ..AdminDmConfig::default()
-            },
+            policy,
             Trust::Verified,
             verification,
             None,
@@ -1032,6 +1082,50 @@ mod tests {
         assert_eq!(
             replies[0]["body"],
             "🔒 Admin commands only work in a direct chat with me."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admins_cleartext_reaction_counts_in_their_encrypted_direct_chat() {
+        let admin = user_id!("@admin:example.org");
+        let dm = room_id!("!dm:example.org");
+        // Clients send reactions in the clear, also in encrypted rooms (as the spec has it).
+        let (_server, console, room) =
+            console_with(dm, &[ADMIN], true, true, AdminDmConfig::default()).await;
+        assert!(room.encryption_state().is_encrypted());
+        assert!(
+            !console.is_console(&room, admin, None).await,
+            "a message must be encrypted"
+        );
+        assert!(console.is_console_reaction(&room, admin, None).await);
+
+        // not in a room that is not encrypted, when the console wants encryption
+        let (_server, console, room) =
+            console_with(dm, &[ADMIN], true, false, AdminDmConfig::default()).await;
+        assert!(!console.is_console_reaction(&room, admin, None).await);
+
+        // not when the console wants a verified device: a cleartext reaction names none
+        let verified = AdminDmConfig {
+            require_verified_device: true,
+            ..AdminDmConfig::default()
+        };
+        let (_server, console, room) = console_with(dm, &[ADMIN], true, true, verified).await;
+        assert!(!console.is_console_reaction(&room, admin, None).await);
+
+        // not from someone else, nor outside the admin's direct chat
+        let (_server, console, room) = console_with(
+            room_id!("!shared:example.org"),
+            &[ADMIN, "@resident:example.org"],
+            false,
+            true,
+            AdminDmConfig::default(),
+        )
+        .await;
+        assert!(!console.is_console_reaction(&room, admin, None).await);
+        assert!(
+            !console
+                .is_console_reaction(&room, user_id!("@resident:example.org"), None)
+                .await
         );
     }
 }
