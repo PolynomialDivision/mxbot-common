@@ -107,3 +107,7 @@ required-features = ["testing"]
 [[test]]
 name = "start_homeserver"
 required-features = ["testing", "sqlite"]
+
+[[test]]
+name = "unsigned_device"
+required-features = ["testing"]

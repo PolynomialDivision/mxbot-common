@@ -269,6 +269,59 @@ async fn check_once(
     }
 }
 
+/// With `encryption_strategy = "identity_based"`, a device the account's cross-signing identity
+/// has not signed cannot send into encrypted rooms (the SDK refuses with "your device is not
+/// verified"): after a lost store under a new device ID without a recovery key, say. Says so
+/// once, after the first sync: one error in the log and the status gauge `own_device_signed`
+/// (1 or 0). The bot goes on (unencrypted rooms work, and someone may verify the device). An
+/// account without an identity says nothing: no gauge.
+pub(crate) async fn report_own_device(client: &Client) {
+    let Some(signed) = own_device_signed(client).await else {
+        return;
+    };
+    crate::status::gauge("own_device_signed").set(if signed { 1.0 } else { 0.0 });
+    if !signed {
+        let device = client
+            .device_id()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        error!(
+            "This device ({device}) is not signed by the account's cross-signing identity: with \
+             encryption_strategy = \"identity_based\" the bot cannot send into encrypted rooms \
+             (unencrypted ones work). Either give it the recovery key ([matrix] recovery_key) \
+             to take the identity back at its next start, or verify this device from a session \
+             that holds the identity"
+        );
+    }
+}
+
+/// Whether this device carries the signature of the account's identity, as the server has it
+/// now; `None` when the server has no identity for the account (keys made in this store but
+/// never uploaded do not count), or when that cannot be asked.
+async fn own_device_signed(client: &Client) -> Option<bool> {
+    let user_id = client.user_id()?.to_owned();
+    let mut request = get_keys::v3::Request::new();
+    request.device_keys = BTreeMap::from([(user_id.clone(), Vec::new())]);
+    let on_server = match client.send(request).await {
+        Ok(response) => response.master_keys.contains_key(&user_id),
+        Err(error) => {
+            warn!(%error, "Could not ask for the account's cross-signing identity");
+            return None;
+        }
+    };
+    if !on_server {
+        return None;
+    }
+    let encryption = client.encryption();
+    // the store learns the server's identity, which the device's signature is checked against
+    if let Err(error) = encryption.request_user_identity(&user_id).await {
+        warn!(%error, "Could not ask for the account's cross-signing identity");
+        return None;
+    }
+    let device = encryption.get_own_device().await.ok()??;
+    Some(device.is_cross_signed_by_owner())
+}
+
 /// From now on, stop the bot once the homeserver rejects its access token (`M_UNKNOWN_TOKEN`
 /// on any request): the reason goes into the log and the status file, the bot is asked to stop
 /// ([`crate::Bot::run`] then returns the error), and if the process is still there after the

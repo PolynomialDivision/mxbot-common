@@ -63,6 +63,19 @@ impl Homeserver {
     }
 
     async fn start(&self, session: usize, store: &Path) -> anyhow::Result<Bot> {
+        // The account's identity is the recovery test's (it runs first); this device is not
+        // signed by it, and `identity_based` refuses to send from an unsigned device of an
+        // account that has one (SendingFromUnverifiedDevice). Not what this test is about.
+        self.start_with(session, store, "encryption_strategy = \"all_devices\"")
+            .await
+    }
+
+    async fn start_with(
+        &self,
+        session: usize,
+        store: &Path,
+        security_toml: &str,
+    ) -> anyhow::Result<Bot> {
         let (device_id, access_token) = self.sessions[session].clone();
         let config = MatrixConfig {
             homeserver: self.url.clone(),
@@ -71,12 +84,9 @@ impl Homeserver {
             device_id,
             recovery_key: None,
         };
-        // The account's identity is the recovery test's (it runs first); this device is not
-        // signed by it, and `identity_based` refuses to send from an unsigned device of an
-        // account that has one (SendingFromUnverifiedDevice). Not what this test is about.
         Bot::builder("start-test-bot", "0.0.0")
             .store_path(store)
-            .start(&config, &security("encryption_strategy = \"all_devices\""))
+            .start(&config, &security(security_toml))
             .await
     }
 }
@@ -178,12 +188,20 @@ async fn the_session_check_as_the_homeserver_answers_it() {
         .expect("the old store still starts");
     drop(bot);
 
-    // (c) an empty store under a new device ID: it starts
+    // (c) an empty store under a new device ID: it starts. The account's identity (the
+    // recovery test's) did not sign it: with `identity_based` (the default) the bot says so.
     let bot = server
-        .start(1, &stores.path().join("new device"))
+        .start_with(1, &stores.path().join("new device"), "")
         .await
         .expect("a new device ID with an empty store starts");
     tokio::time::timeout(Duration::from_secs(60), bot.initial_sync())
         .await
         .expect("its first sync");
+    let signed = mxbot_common::status::document("start-test-bot", std::time::SystemTime::now())
+        .gauges
+        .into_iter()
+        .find(|gauge| gauge.name == "own_device_signed")
+        .map(|gauge| gauge.value);
+    println!("own_device_signed after (c): {signed:?}");
+    assert_eq!(signed, Some(0.0), "the unsigned device is named");
 }

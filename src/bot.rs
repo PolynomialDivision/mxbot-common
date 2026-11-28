@@ -173,6 +173,10 @@ impl BotBuilder {
             client,
             user_id,
             recovery_key: matrix.recovery_passphrase().map(str::to_owned),
+            identity_based: matches!(
+                security.encryption_strategy,
+                crate::config::EncryptionStrategy::IdentityBased
+            ),
             verification,
             admin,
             invites,
@@ -198,6 +202,8 @@ pub struct Bot {
     pub verification: VerificationService,
     pub admin: AdminConsole,
     recovery_key: Option<String>,
+    /// `encryption_strategy = "identity_based"`: only a signed device may send encrypted.
+    identity_based: bool,
     invites: InvitePolicy,
     admin_dms_receive_broadcasts: bool,
 }
@@ -229,7 +235,8 @@ impl Bot {
     /// First sync (retried until it succeeds), then pending invites. With
     /// `trust = "cross_signed"`, identities that changed meanwhile are
     /// accepted before anything is sent. With `recovery_key`, the bot's own identity is
-    /// stored or recovered first ([`crate::recovery`]).
+    /// stored or recovered first ([`crate::recovery`]). With `identity_based`, a device the
+    /// account's identity has not signed is named (it cannot send encrypted).
     pub async fn initial_sync(&self) {
         sync::initial_sync(&self.client).await;
         if sync::stopping() {
@@ -238,6 +245,9 @@ impl Bot {
         }
         if let Some(passphrase) = &self.recovery_key {
             crate::recovery::ensure(&self.client, passphrase).await;
+        }
+        if self.identity_based {
+            session::report_own_device(&self.client).await;
         }
         if crate::trust::follows_new_identities() {
             crate::trust::accept_changed_in_rooms(&self.client).await;
