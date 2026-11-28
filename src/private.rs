@@ -130,24 +130,58 @@ pub fn is_private_state(events: &[Value], bot: &str, user: &str) -> bool {
         })
 }
 
-/// [`is_private_state`] for `room_id`, from the server's current state.
-/// `false` on any error.
-pub async fn is_private_dm(client: &Client, room_id: &RoomId, user: &UserId) -> bool {
+/// What the server says about a chat that should be private ([`private_dm_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Privacy {
+    /// Exactly the bot and the user, both joined, encrypted.
+    Private,
+    /// The server answered, and it is not (or refused to show its state).
+    NotPrivate,
+    /// No answer the server could not get over (no answer at all, 5xx, 429): ask again later.
+    Unknown,
+}
+
+/// [`is_private_state`] for `room_id`, from the server's current state, telling "not
+/// private" apart from "the server did not answer".
+pub async fn private_dm_state(client: &Client, room_id: &RoomId, user: &UserId) -> Privacy {
     let Some(bot) = client.user_id() else {
-        return false;
+        return Privacy::Unknown;
     };
-    let Ok(response) = client
+    let response = match client
         .send(get_state_events::v3::Request::new(room_id.to_owned()))
         .await
-    else {
-        return false;
+    {
+        Ok(response) => response,
+        Err(error) if no_answer(&error) => return Privacy::Unknown,
+        Err(_) => return Privacy::NotPrivate,
     };
     let events: Vec<Value> = response
         .room_state
         .iter()
         .filter_map(|e| e.deserialize_as::<Value>().ok())
         .collect();
-    is_private_state(&events, bot.as_str(), user.as_str())
+    if is_private_state(&events, bot.as_str(), user.as_str()) {
+        Privacy::Private
+    } else {
+        Privacy::NotPrivate
+    }
+}
+
+/// No answer a client can act on: a network error, a timeout, 5xx or 429.
+fn no_answer(error: &matrix_sdk::HttpError) -> bool {
+    match error.as_client_api_error() {
+        None => true,
+        Some(api_error) => {
+            let status = api_error.status_code.as_u16();
+            status == 429 || status >= 500
+        }
+    }
+}
+
+/// [`is_private_state`] for `room_id`, from the server's current state.
+/// `false` on any error (fail closed: for deciding what to answer there).
+pub async fn is_private_dm(client: &Client, room_id: &RoomId, user: &UserId) -> bool {
+    private_dm_state(client, room_id, user).await == Privacy::Private
 }
 
 /// Whether `chat_room` may be used as `user`'s private chat with the bot

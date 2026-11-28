@@ -293,21 +293,41 @@ impl InvitePolicy {
 
 /// Returns true for Matrix join errors that will not resolve with a retry.
 pub fn is_join_terminal(error: &matrix_sdk::Error) -> bool {
-    is_terminal_join_message(&error.to_string())
+    join_failure(error) != JoinFailure::Transient
 }
 
-/// "Not an active room on this server": the room is gone, or no server of it is left (an old
-/// invite); retrying only delays the start (and the heartbeat) by minutes.
-fn is_terminal_join_message(message: &str) -> bool {
-    is_gone_room_message(message)
-        || message.contains("M_FORBIDDEN")
-        || message.contains("M_UNKNOWN_TOKEN")
-        || message.contains("M_GUEST_ACCESS_FORBIDDEN")
+/// What a failed join means, from the server's status and error code (never its text, which
+/// a gateway or another server may word as it likes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinFailure {
+    /// 404: no server knows the room any more (an old invite to a room that is gone, "No
+    /// known servers", "Not an active room on this server"); retrying only delays the start
+    /// (and the heartbeat) by minutes.
+    Gone,
+    /// Refused: forbidden, the token rejected, no guest access.
+    Refused,
+    /// Anything else (no answer, 5xx, 429, another error): it may work later.
+    Transient,
 }
 
-/// No server knows the room any more: an invite to it can never be accepted.
-fn is_gone_room_message(message: &str) -> bool {
-    message.contains("No known servers") || message.contains("Not an active room on this server")
+fn join_failure(error: &matrix_sdk::Error) -> JoinFailure {
+    use matrix_sdk::ruma::api::error::ErrorCode;
+    let Some(api_error) = error.as_client_api_error() else {
+        return JoinFailure::Transient;
+    };
+    let refused = api_error.error_kind().is_some_and(|kind| {
+        matches!(
+            kind.errcode(),
+            ErrorCode::Forbidden | ErrorCode::UnknownToken | ErrorCode::GuestAccessForbidden
+        )
+    });
+    if refused {
+        JoinFailure::Refused
+    } else if api_error.status_code.as_u16() == 404 {
+        JoinFailure::Gone
+    } else {
+        JoinFailure::Transient
+    }
 }
 
 /// How a join ended.
@@ -353,7 +373,7 @@ pub async fn join_room(client: &Client, room_id: &RoomId, inviter: Option<&UserI
                 info!(room_id = %room_id, "Joined room");
                 return JoinOutcome::Joined;
             }
-            Err(ref error) if is_gone_room_message(&error.to_string()) => {
+            Err(ref error) if join_failure(error) == JoinFailure::Gone => {
                 warn!(room_id = %room_id, %error, "Join failed: no server knows the room any more");
                 return JoinOutcome::Gone;
             }
@@ -394,15 +414,26 @@ pub async fn member_of_any(client: &Client, rooms: &[OwnedRoomId], user: &UserId
 }
 
 /// Join a direct chat from `user`, then make sure it is really just the two of them,
-/// encrypted; otherwise leave again.
+/// encrypted; otherwise leave again. Only a definite "not private" makes the bot leave: when
+/// the server cannot answer (5xx right after the join, say), it stays, and whoever serves the
+/// chat asks again when it is used ([`crate::private::is_private_dm`]).
 async fn accept_private_dm(client: &Client, room: &Room, user: &UserId) {
+    use crate::private::Privacy;
     let room_id = room.room_id();
-    if join_with_retry(client, room_id, Some(user)).await
-        && !crate::private::is_private_dm(client, room_id, user).await
-    {
-        warn!(room_id = %room_id, inviter = %user, "Direct chat is not private; leaving");
-        if let Err(error) = room.leave().await {
-            warn!(room_id = %room_id, %error, "Failed to leave a non-private chat");
+    if !join_with_retry(client, room_id, Some(user)).await {
+        return;
+    }
+    match crate::private::private_dm_state(client, room_id, user).await {
+        Privacy::Private => {}
+        Privacy::NotPrivate => {
+            warn!(room_id = %room_id, inviter = %user, "Direct chat is not private; leaving");
+            if let Err(error) = room.leave().await {
+                warn!(room_id = %room_id, %error, "Failed to leave a non-private chat");
+            }
+        }
+        Privacy::Unknown => {
+            warn!(room_id = %room_id, inviter = %user,
+                "Could not ask the server whether a direct chat is private; staying");
         }
     }
 }
@@ -618,24 +649,6 @@ mod tests {
             dm_rooms: Arc::default(),
             dm_accounts: DmAccounts::default(),
         }
-    }
-
-    #[test]
-    fn a_room_no_server_knows_is_not_retried() {
-        // kummerkasten-bot's old invite, as matrix.org answered it on 2026-11-26.
-        assert!(is_terminal_join_message(
-            "the server returned an error: [404 / M_NOT_FOUND] Answer from matrix.org: \
-             [404 / M_NOT_FOUND] Not an active room on this server"
-        ));
-        assert!(!is_terminal_join_message(
-            "the server returned an error: [502] Bad Gateway"
-        ));
-        assert!(is_gone_room_message(
-            "[404 / M_NOT_FOUND] Not an active room on this server"
-        ));
-        assert!(!is_gone_room_message(
-            "[403 / M_FORBIDDEN] You are not invited"
-        ));
     }
 
     #[test]
@@ -1018,7 +1031,7 @@ mod tests {
     use std::time::Instant;
 
     use matrix_sdk::ruma::{events::AnyStrippedStateEvent, serde::Raw, OwnedRoomId};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use crate::testing::{
         sdk_test::InvitedRoomBuilder,
@@ -1117,5 +1130,151 @@ mod tests {
         invite(&server, &client, "@mallory:example.org", false).await;
         wait_for(&server, "POST", "/leave", 1).await;
         assert_eq!(requests(&server, "POST", "/join/").await, 0);
+    }
+
+    // ── How a join ends, by the server's answer ──────────────────────────────
+
+    /// Join with a client that does not retry by itself, against `answers` in order (the last
+    /// one for good): the outcome and the join requests made.
+    async fn join_answered(answers: Vec<ResponseTemplate>) -> (JoinOutcome, usize) {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let last = answers.len() - 1;
+        for (i, answer) in answers.into_iter().enumerate() {
+            let mock = Mock::given(method("POST"))
+                .and(path_regex(r"^/_matrix/client/v3/join/"))
+                .respond_with(answer);
+            let mock = if i < last {
+                mock.up_to_n_times(1)
+            } else {
+                mock
+            };
+            mock.mount(server.server()).await;
+        }
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            join_room(&client, room_id!("!room:example.org"), None),
+        )
+        .await
+        .expect("no long retries");
+        (outcome, requests(&server, "POST", "/join/").await)
+    }
+
+    fn answer(status: u16, errcode: &str, message: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status).set_body_json(json!({"errcode": errcode, "error": message}))
+    }
+
+    fn joined() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({"room_id": ROOM}))
+    }
+
+    #[tokio::test]
+    async fn a_room_no_server_knows_ends_the_join_whatever_the_server_says() {
+        for gone in [
+            // as matrix.org answered an old invite on 2026-11-26, through the bot's server
+            answer(404, "M_NOT_FOUND", "Not an active room on this server"),
+            answer(404, "M_UNKNOWN", "No known servers"),
+            answer(404, "M_NOT_FOUND", "Room not found"),
+        ] {
+            assert_eq!(join_answered(vec![gone]).await, (JoinOutcome::Gone, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_join_is_not_retried() {
+        for refused in [
+            answer(403, "M_FORBIDDEN", "You are not invited to this room"),
+            answer(401, "M_UNKNOWN_TOKEN", "Unknown access token"),
+            answer(403, "M_GUEST_ACCESS_FORBIDDEN", "Guests may not join"),
+        ] {
+            assert_eq!(join_answered(vec![refused]).await, (JoinOutcome::Failed, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_join_the_server_may_get_over_is_retried_whatever_its_text_says() {
+        // an overloaded gateway whose text names what a terminal answer would
+        let busy = answer(
+            502,
+            "M_UNKNOWN",
+            "No known servers answered in time (M_FORBIDDEN)",
+        );
+        assert_eq!(
+            join_answered(vec![busy, joined()]).await,
+            (JoinOutcome::Joined, 2)
+        );
+    }
+
+    // ── A direct chat that turns out not to be private ───────────────────────
+
+    /// The bot, invited to a direct chat by an account it knows, and the server's answer to
+    /// the room's `/state` after the join.
+    async fn direct_chat_with_state(state: ResponseTemplate) -> MatrixMockServer {
+        let p = policy(
+            UserAllowList::Only(HashSet::new()),
+            RoomAllowList::Only(HashSet::new()),
+        );
+        p.dm_accounts.set_known(
+            HashSet::from([user_id!("@alice:example.org").to_owned()]),
+            SystemTime::now() + Duration::from_secs(3600),
+        );
+        let (server, client) = invited_bot(p).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/.*/state$"))
+            .respond_with(state)
+            .mount(server.server())
+            .await;
+        // what the SDK does after joining a direct chat: its members, `m.direct`
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/.*/members$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": []})))
+            .mount(server.server())
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/account_data/m\.direct$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(server.server())
+            .await;
+        invite(&server, &client, ALICE, true).await;
+        wait_for(&server, "GET", "/state", 1).await;
+        sleep(Duration::from_millis(200)).await;
+        server
+    }
+
+    fn state_event(kind: &str, key: &str, content: Value) -> Value {
+        json!({"type": kind, "state_key": key, "sender": ALICE, "event_id": format!("${kind}{key}"),
+               "origin_server_ts": 1, "content": content})
+    }
+
+    #[tokio::test]
+    async fn a_direct_chat_stays_when_the_server_cannot_say_whether_it_is_private() {
+        let server = direct_chat_with_state(ResponseTemplate::new(500)).await;
+        assert_eq!(requests(&server, "POST", "/join/").await, 1);
+        assert_eq!(
+            requests(&server, "POST", "/leave").await,
+            0,
+            "a 5xx is no answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_direct_chat_with_someone_else_in_it_is_left() {
+        let bot = "@example:localhost";
+        let state = json!([
+            state_event("m.room.member", bot, json!({"membership": "join"})),
+            state_event("m.room.member", ALICE, json!({"membership": "join"})),
+            state_event(
+                "m.room.member",
+                "@mallory:example.org",
+                json!({"membership": "join"})
+            ),
+            state_event(
+                "m.room.encryption",
+                "",
+                json!({"algorithm": "m.megolm.v1.aes-sha2"})
+            ),
+        ]);
+        let server = direct_chat_with_state(ResponseTemplate::new(200).set_body_json(state)).await;
+        wait_for(&server, "POST", "/leave", 1).await;
     }
 }

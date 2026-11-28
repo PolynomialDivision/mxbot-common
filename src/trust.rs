@@ -84,14 +84,21 @@ pub async fn accept_new_identities<'a>(
 
 /// Everyone in the bot's rooms whose identity changed while it was away.
 pub(crate) async fn accept_changed_in_rooms(client: &Client) {
+    let users = joined_members(client).await;
+    accept_new_identities(client, &users).await;
+}
+
+/// The joined members of the bot's rooms. Asked of the server where the store has not got
+/// them all yet: the sync loads members lazily, so the store knows only those who spoke.
+async fn joined_members(client: &Client) -> BTreeSet<OwnedUserId> {
     let mut users = BTreeSet::new();
     for room in client.joined_rooms() {
-        match room.members_no_sync(RoomMemberships::JOIN).await {
+        match room.members(RoomMemberships::JOIN).await {
             Ok(members) => users.extend(members.iter().map(|m| m.user_id().to_owned())),
             Err(error) => warn!(room_id = %room.room_id(), %error, "Could not list members"),
         }
     }
-    accept_new_identities(client, &users).await;
+    users
 }
 
 /// From now on, accept a changed identity as soon as the bot learns of it.
@@ -104,7 +111,9 @@ pub(crate) async fn watch(client: Client) {
         }
     };
     info!("Following identity changes (trust = cross_signed)");
-    tokio::spawn(async move {
+    // supervised: should the stream ever end, the bot restarts instead of following no more
+    // changes without a word
+    crate::supervise::supervise("identity watcher", async move {
         let mut updates = Box::pin(updates);
         while let Some(update) = updates.next().await {
             let changed: Vec<OwnedUserId> = update
@@ -137,5 +146,46 @@ mod tests {
             SessionRecipientCollectionError::CrossSigningNotSetup,
         ));
         assert_eq!(changed_identities(&other), None);
+    }
+
+    use serde_json::json;
+
+    use crate::testing::{
+        wiremock::{
+            matchers::{method, path_regex},
+            Mock, ResponseTemplate,
+        },
+        MatrixMockServer,
+    };
+
+    #[tokio::test]
+    async fn the_members_of_a_lazily_loaded_room_are_asked_of_the_server() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        // a sync with lazy-loaded members brings none of them along
+        server
+            .sync_joined_room(&client, matrix_sdk::ruma::room_id!("!room:example.org"))
+            .await;
+        let alice = user_id!("@alice:example.org");
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/.*/members$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": [{
+                "type": "m.room.member", "state_key": alice, "sender": alice,
+                "room_id": "!room:example.org", "event_id": "$alice", "origin_server_ts": 1,
+                "content": {"membership": "join"},
+            }]})))
+            .mount(server.server())
+            .await;
+        assert!(joined_members(&client).await.contains(alice));
+    }
+
+    #[tokio::test]
+    async fn the_identity_watcher_is_supervised() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        watch(client).await;
+        assert!(crate::supervise::snapshot()
+            .iter()
+            .any(|task| task.name == "identity watcher"));
     }
 }
