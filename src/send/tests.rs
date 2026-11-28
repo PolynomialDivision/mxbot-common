@@ -128,6 +128,56 @@ fn a_send_key_names_job_occurrence_and_room() {
     assert_eq!(stored.part(2).txn_in(two).as_str(), "deals-outbox-17-2");
 }
 
+/// The SDK's waits between `attempts` attempts (`http_client/native.rs`: doubling from
+/// 0.5 s, no jitter, each capped by `max_retry_time`, here [`MAX_DELAY`]).
+fn sdk_waits(attempts: usize) -> Vec<Duration> {
+    let mut wait = Duration::from_millis(500);
+    let mut waits = Vec::new();
+    for _ in 1..attempts {
+        waits.push(wait.min(MAX_DELAY));
+        wait = (wait * 2).min(MAX_DELAY);
+    }
+    waits
+}
+
+#[test]
+fn the_default_attempts_wait_through_most_of_the_deadline() {
+    let waits = sdk_waits(ATTEMPTS);
+    let secs: Vec<f32> = waits.iter().map(Duration::as_secs_f32).collect();
+    assert_eq!(secs, vec![0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]);
+    let total: Duration = waits.iter().sum();
+    assert_eq!(total, Duration::from_millis(91_500));
+    // most of the deadline, and room left for the requests themselves
+    assert!(total >= DEADLINE * 3 / 4 && total + Duration::from_secs(20) <= DEADLINE);
+}
+
+#[tokio::test]
+async fn the_sdk_waits_as_the_model_says() {
+    let server = MatrixMockServer::new().await;
+    let room = joined_room(&server, None).await;
+    server
+        .mock_room_send()
+        .respond_with(ResponseTemplate::new(500))
+        .mount()
+        .await;
+    let started = Instant::now();
+    post_with(
+        &room,
+        &Message::plain("x"),
+        &SendKey::fresh(),
+        Retry::default().attempts(4),
+    )
+    .await
+    .unwrap_err();
+    let took = started.elapsed();
+    let model: Duration = sdk_waits(4).iter().sum();
+    assert_eq!(sends(&server).await.len(), 4);
+    assert!(
+        took >= model && took < model + Duration::from_secs(2),
+        "{took:?} against {model:?}"
+    );
+}
+
 #[test]
 fn a_deadline_that_has_passed_leaves_one_attempt() {
     assert_eq!(Retry::default().limit(), ATTEMPTS);

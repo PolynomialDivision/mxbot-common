@@ -44,9 +44,10 @@ use matrix_sdk::{
 
 use crate::{admin::Admins, format::Message, pins::PinOutcome, pins::Pins};
 
-/// Attempts of a send by default: the first and five more, 0.5 s, 1 s, 2 s, 4 s and 8 s
-/// apart (the SDK's backoff), about as long as the earlier four attempts took.
-pub const ATTEMPTS: usize = 6;
+/// Attempts of a send by default: the first and eight more. The SDK waits 0.5 s, 1 s, 2 s,
+/// 4 s, 8 s, 16 s, then 30 s twice between them (doubling from 0.5 s, no jitter, capped at
+/// [`MAX_DELAY`]): about 92 s in all, so a homeserver restart inside [`DEADLINE`] is ridden out.
+pub const ATTEMPTS: usize = 9;
 /// How long a send may take by default, waits included: a `Retry-After` the server gives
 /// replaces the SDK's backoff without a cap, and a hung request takes its full timeout.
 pub const DEADLINE: Duration = Duration::from_secs(120);

@@ -249,7 +249,7 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
     string of text; `fresh()` for a one-off answer, `stored(txn)` for an ID the bot keeps,
     `part(..)` for what belongs to a send (its buttons, its edit).
   * One retry layer, the SDK's: the same request (one transaction ID) at most `Retry`'s
-    attempts (default 6), inside a deadline (default 2 minutes; `Retry::until(instant)` for
+    attempts (default 9: about 92 s of waits), inside a deadline (default 2 minutes; `Retry::until(instant)` for
     scheduled posts), and once more after accepting a changed identity
     (`trust = "cross_signed"`). `classify_error` counts a passed deadline as transient.
   * Operations, each with the event ID: `send::post`, `reaction::react` / `unreact` /

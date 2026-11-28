@@ -46,10 +46,10 @@ pulldown-cmark     = { version = "0.13", default-features = false, features = ["
 # keeps them encrypted; the copy tells every server in the room who is mentioned. Bots use
 # `mxbot_common::matrix_sdk` instead of declaring (and patching) the SDK themselves.
 #
-# The code needs 0.20.0, the fork's branch `cleartext-mentions-0.20.0`. Until that branch is
-# pushed, the branch below is the 0.19 one (cargo must be able to fetch it) and builds use the
-# local worktree: house-infra's `SDK_PATH=<worktree> tools/bots/bot-local.sh`. Pushing the
-# fork switches these branch names and the lock (`tools/bots/update-sdk-fork.sh --push`).
+# The branch is `cleartext-mentions-0.20.0` (matrix-sdk 0.20.0 and that one commit), pushed
+# to the fork; the lock pins its commit. A local SDK worktree can still be built against with
+# house-infra's `SDK_PATH=<worktree> tools/bots/bot-local.sh`; the next fork update switches
+# these branch names and the lock (`tools/bots/update-sdk-fork.sh --push`).
 # automatic-room-key-forwarding is a default of the SDK and stays on.
 matrix-sdk         = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0", features = ["e2e-encryption", "sqlite"] }
 matrix-sdk-crypto  = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0" }
