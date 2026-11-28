@@ -103,3 +103,7 @@ required-features = ["testing", "sqlite"]
 [[test]]
 name = "store_upgrade"
 required-features = ["testing"]
+
+[[test]]
+name = "start_homeserver"
+required-features = ["testing", "sqlite"]
