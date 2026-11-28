@@ -146,8 +146,10 @@ pub(crate) async fn initial_sync_until(client: &Client, stop: &Stop, mut backoff
 
 /// Sync forever, reconnecting with backoff that resets after a healthy run.
 ///
-/// `client.sync()` already retries transient errors internally; returning
-/// means it gave up (e.g. an extended homeserver outage).
+/// The SDK tries a failed sync request a few times itself (the client's
+/// `retry_limit`, [`crate::session`]) before the sync returns its error, so a
+/// homeserver restart is enough to end it here: the loop then reconnects with
+/// its own backoff.
 ///
 /// `on_reconnect` is called each time the loop restarts. Every successful
 /// sync response refreshes the optional [`crate::heartbeat`] file and the

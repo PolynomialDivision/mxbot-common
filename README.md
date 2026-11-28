@@ -23,7 +23,9 @@ use mxbot_common::matrix_sdk::{ruma::OwnedUserId, Room};
 ```
 
 Tests that need the SDK's mock client enable the `testing` feature in
-`[dev-dependencies]`.
+`[dev-dependencies]`. It also brings `mxbot_common::testing`: a mock homeserver
+with what a bot's start asks already answered (`Homeserver::start_bot`), and the
+SDK's sync and event builders (`testing::sdk_test`).
 
 ## Starting a bot
 
@@ -41,6 +43,12 @@ bot.client.add_event_handler(/* bot handlers, see below */);
 bot.initial_sync().await;                  // retried; also joins pending invites
 bot.run().await                            // sync until SIGTERM/SIGINT (finishes the batch in hand)
 ```
+
+`start` checks the session before it sends anything with it: a token the homeserver rejects,
+a token of another account or device, and a new store under a device ID the server holds other
+keys for each end the start with an error naming why (also in the status file,
+`matrix.fatal_reason`). A homeserver that does not answer is asked again. Once the token is
+rejected while the bot runs, `run` returns that error.
 
 A message handler starts with the admin console:
 
@@ -104,7 +112,8 @@ counts under `security.trust`: verified with the bot, or (`cross_signed`)
 signed by the admin's own current identity. Bot-specific commands (e.g.
 `!startquiz`) are passed back to the bot as `Dispatch::AdminDm` and
 answered in the direct chat.
-`!reset-trust` / `!verify-device` keep working silently in shared rooms.
+Elsewhere every console command is refused, `!reset-trust` / `!verify-device`
+included; an admin is told to use the direct chat.
 
 ## Runtime settings
 

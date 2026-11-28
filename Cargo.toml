@@ -9,7 +9,7 @@ default = []
 # A mock homeserver for tests (src/testing.rs): matrix-sdk's test helpers and the harness
 # that starts a bot against them.
 testing = ["matrix-sdk/testing", "dep:matrix-sdk-test", "dep:wiremock"]
-# iCalendar and CalDAV (src/calendar): calendar-bot, plenum-bot.
+# iCalendar and CalDAV (src/calendar): calendar-bot, plenum-bot, cleaning-bot, kummerkasten-bot.
 calendar = ["dep:calcard", "dep:chrono", "dep:chrono-tz", "dep:reqwest", "dep:rrule"]
 # The house's directory (src/directory.rs), link codes (src/link.rs) and rooms that follow it
 # (src/membership.rs): plenum-bot, cleaning-bot.
@@ -18,7 +18,8 @@ directory = ["dep:chrono", "dep:reqwest"]
 markdown = ["dep:pulldown-cmark"]
 # Time zone and DST rule (src/clock.rs), scheduled jobs (src/schedule.rs): calendar-bot, radar-bot.
 schedule = ["dep:chrono", "dep:chrono-tz"]
-# SQLite stores with numbered migrations (src/sqlite.rs): kummerkasten-bot, schnaeppchenjaeger-bot.
+# SQLite stores with numbered migrations (src/sqlite.rs): kummerkasten-bot, radar-bot,
+# schnaeppchenjaeger-bot.
 sqlite = ["dep:rusqlite"]
 # Forward-auth identity and the page language of the bots' websites (src/web.rs):
 # cleaning-bot, schnaeppchenjaeger-bot.

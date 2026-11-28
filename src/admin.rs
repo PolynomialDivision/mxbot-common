@@ -19,8 +19,9 @@
 //! end-to-end encrypted (unless `require_encryption = false`); and, if
 //! `require_verified_device = true`: it was sent from a device the bot has
 //! verified (from an unverified device only `!admin verify` runs, so the
-//! admin can get verified). `!reset-trust` / `!verify-device` keep working
-//! silently in shared rooms for compatibility.
+//! admin can get verified). Anywhere else, every console command is refused,
+//! `!reset-trust` and `!verify-device` included: an admin is told the commands
+//! only work in a direct chat with the bot, anyone else gets no answer.
 //!
 //! Bot-specific commands sent by an admin in such a chat are reported as
 //! [`Dispatch::AdminDm`] so the bot can run them and answer privately.
