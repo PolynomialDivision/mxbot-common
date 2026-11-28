@@ -90,9 +90,13 @@ pub(crate) fn reconnect_backoff() -> Backoff {
     Backoff::new(RETRY_INITIAL, RETRY_MAX)
 }
 
-/// Sync settings with lazy-loaded members, used by all bots.
+/// Sync settings with lazy-loaded members, used by all bots. The sync loop does not wait a
+/// second between two answers (the SDK's default throttle): a tap or a command that arrives
+/// while the bot handles the previous batch is picked up at once.
 pub fn sync_settings() -> SyncSettings {
-    SyncSettings::default().filter(FilterDefinition::with_lazy_loading().into())
+    SyncSettings::default()
+        .filter(FilterDefinition::with_lazy_loading().into())
+        .throttle_sync_loop(false)
 }
 
 /// Run the first sync, retrying with backoff until it succeeds.

@@ -23,9 +23,9 @@ const MAX_ATTEMPTS: u32 = 4;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Classify a failed request as retryable (5xx, 429 / `M_LIMIT_EXCEEDED`,
-/// network), with any server-suggested delay (`retry_after`). Also for
-/// requests other than sends: creating a room, inviting.
+/// Classify a failed request as retryable (408, 429 / `M_LIMIT_EXCEEDED`, 500, 502, 503, 504,
+/// 507, 520, network), with any server-suggested delay (`retry_after`). Also for requests
+/// other than sends: creating a room, inviting.
 pub fn classify_error(error: &matrix_sdk::Error) -> (bool, Option<Duration>) {
     classify_send_error(error)
 }
@@ -48,11 +48,19 @@ fn classify_send_error(error: &matrix_sdk::Error) -> (bool, Option<Duration>) {
         }),
         _ => None,
     });
-    let status = api_error.status_code.as_u16();
-    (status == 429 || status >= 500, retry_after)
+    (
+        is_transient_status(api_error.status_code.as_u16()),
+        retry_after,
+    )
 }
 
-/// Send `content`, retrying transient failures (5xx, 429, network).
+/// The statuses a server may get over, as the SDK counts them: a timeout, a rate limit, and
+/// the 5xx of an overload or a restart. Any other status is an answer that stays.
+pub(crate) fn is_transient_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 507 | 520)
+}
+
+/// Send `content`, retrying transient failures ([`classify_error`]).
 ///
 /// Every attempt reuses one transaction ID: `PUT /send/{type}/{txnId}` is
 /// idempotent, so a retry after a lost *response* returns the original event
@@ -443,5 +451,35 @@ mod tests {
         .unwrap_err();
         assert!(crate::trust::changed_identities(&error).is_some());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_statuses_a_server_gets_over_are_retried() {
+        for (status, sent) in [(408, 2), (520, 2), (501, 1), (505, 1)] {
+            let server = MatrixMockServer::new().await;
+            let room = joined_room(&server, None).await;
+            server
+                .mock_room_send()
+                .respond_with(ResponseTemplate::new(status))
+                .up_to_n_times(1)
+                .mount()
+                .await;
+            server
+                .mock_room_send()
+                .ok(event_id!("$sent:example.org"))
+                .mount()
+                .await;
+            let fast = Backoff::new(Duration::from_millis(10), Duration::from_millis(20));
+            let txn = txn_for("status");
+            let result = retry_with_backoff(&room, Limit::Attempts(MAX_ATTEMPTS), fast, || async {
+                room.send(text())
+                    .with_transaction_id(txn.clone())
+                    .await
+                    .map(|response| response.response.event_id)
+            })
+            .await;
+            assert_eq!(sends(&server).await.len(), sent, "status {status}");
+            assert_eq!(result.is_ok(), sent == 2, "status {status}");
+        }
     }
 }

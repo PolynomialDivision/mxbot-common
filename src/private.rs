@@ -6,6 +6,8 @@
 //! extra member, a pending invite or a missing encryption event all mean
 //! "not private" / "not a member".
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use matrix_sdk::{
     ruma::{
@@ -98,10 +100,58 @@ pub async fn create_private_dm(
         }
     };
     tracing::info!(version = ?version.as_ref().map(|v| v.as_str()), "Creating a private chat");
-    client
-        .create_room(private_dm_request(user, version))
-        .await
-        .context("Creating a private chat")
+    create_room_rate_limited(
+        client,
+        || private_dm_request(user, version.clone()),
+        RATE_LIMIT_WAIT,
+    )
+    .await
+    .context("Creating a private chat")
+}
+
+/// The first wait after a rate limit that names none; doubled for each further one.
+const RATE_LIMIT_WAIT: Duration = Duration::from_secs(2);
+/// The longest wait for a rate limit, whatever the server says.
+const RATE_LIMIT_MAX: Duration = Duration::from_secs(30);
+const CREATE_ATTEMPTS: u32 = 4;
+
+/// Create a room, again after a rate limit (`M_LIMIT_EXCEEDED`: the server created nothing)
+/// and only then. Any other failure may have left a room behind on the server (a timeout, a
+/// 5xx after the room was made), so a second request could make a second room.
+async fn create_room_rate_limited(
+    client: &Client,
+    request: impl Fn() -> create_room::v3::Request,
+    first_wait: Duration,
+) -> matrix_sdk::Result<Room> {
+    use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
+    let mut backoff = crate::retry::Backoff::new(first_wait, RATE_LIMIT_MAX);
+    let mut attempt = 1;
+    loop {
+        let error = match client.create_room(request()).await {
+            Ok(room) => return Ok(room),
+            Err(error) => error,
+        };
+        let Some(ErrorKind::LimitExceeded(limit)) = error.client_api_error_kind() else {
+            return Err(error);
+        };
+        if attempt >= CREATE_ATTEMPTS {
+            return Err(error);
+        }
+        let wait = match &limit.retry_after {
+            Some(RetryAfter::Delay(delay)) => *delay,
+            Some(RetryAfter::DateTime(at)) => at
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default(),
+            None => backoff.next_delay(),
+        }
+        .min(RATE_LIMIT_MAX);
+        tracing::warn!(
+            attempt,
+            "Creating a room was rate limited; again in {wait:?}"
+        );
+        tokio::time::sleep(wait).await;
+        attempt += 1;
+    }
 }
 
 /// Whether the room state `events` (as served by `/state`) describe a
@@ -137,7 +187,7 @@ pub enum Privacy {
     Private,
     /// The server answered, and it is not (or refused to show its state).
     NotPrivate,
-    /// No answer the server could not get over (no answer at all, 5xx, 429): ask again later.
+    /// No answer it could not get over (none at all, 429, a 5xx of an overload): ask again later.
     Unknown,
 }
 
@@ -167,14 +217,12 @@ pub async fn private_dm_state(client: &Client, room_id: &RoomId, user: &UserId) 
     }
 }
 
-/// No answer a client can act on: a network error, a timeout, 5xx or 429.
+/// No answer a client can act on: a network error, or a status the server may get over
+/// ([`crate::send::classify_error`]).
 fn no_answer(error: &matrix_sdk::HttpError) -> bool {
     match error.as_client_api_error() {
         None => true,
-        Some(api_error) => {
-            let status = api_error.status_code.as_u16();
-            status == 429 || status >= 500
-        }
+        Some(api_error) => crate::send::is_transient_status(api_error.status_code.as_u16()),
     }
 }
 
@@ -322,5 +370,71 @@ mod tests {
         assert_eq!(levels["state_default"], 100);
         assert_eq!(levels["users_default"], 0);
         assert!(levels.get("users").is_none());
+    }
+
+    // ── Creating the room against a mock homeserver ──────────────────────────
+
+    use crate::testing::{
+        matrix_error,
+        wiremock::{
+            matchers::{method, path_regex},
+            Mock, ResponseTemplate,
+        },
+        MatrixMockServer,
+    };
+
+    async fn create_with(answers: Vec<ResponseTemplate>) -> (matrix_sdk::Result<Room>, usize) {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let last = answers.len() - 1;
+        for (i, answer) in answers.into_iter().enumerate() {
+            let mock = Mock::given(method("POST"))
+                .and(path_regex(r"/createRoom$"))
+                .respond_with(answer);
+            let mock = if i < last {
+                mock.up_to_n_times(1)
+            } else {
+                mock
+            };
+            mock.mount(server.server()).await;
+        }
+        let result = create_room_rate_limited(
+            &client,
+            || private_dm_request(user_id!("@a:example.org"), None),
+            Duration::from_millis(10),
+        )
+        .await;
+        let requests = server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/createRoom"))
+            .count();
+        (result, requests)
+    }
+
+    fn created() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({"room_id": "!new:example.org"}))
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_room_creation_is_asked_again() {
+        let limited = ResponseTemplate::new(429).set_body_json(json!({
+            "errcode": "M_LIMIT_EXCEEDED", "error": "Too many requests", "retry_after_ms": 20,
+        }));
+        let (result, requests) = create_with(vec![limited, created()]).await;
+        assert_eq!(result.unwrap().room_id(), "!new:example.org");
+        assert_eq!(requests, 2);
+    }
+
+    #[tokio::test]
+    async fn a_room_creation_that_may_have_worked_is_not_repeated() {
+        for answer in [ResponseTemplate::new(502), matrix_error(500, "M_UNKNOWN")] {
+            let (result, requests) = create_with(vec![answer, created()]).await;
+            assert!(result.is_err());
+            assert_eq!(requests, 1, "no second room");
+        }
     }
 }

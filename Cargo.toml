@@ -40,11 +40,18 @@ mime               = "0.3"
 # Request headers of the websites (web); axum's HeaderMap is this one.
 http               = { version = "1", optional = true }
 pulldown-cmark     = { version = "0.13", default-features = false, features = ["html"], optional = true }
-# The one place the fleet's Matrix SDK is defined. The fork copies `m.mentions`
-# into the cleartext wrapper of encrypted events (MSC3952) so that mention
-# push rules fire in encrypted rooms. Bots use `mxbot_common::matrix_sdk`
-# instead of declaring (and patching) the SDK themselves.
-matrix-sdk         = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "msc3952-mentions-encrypted-0.19", features = ["e2e-encryption", "sqlite", "automatic-room-key-forwarding"] }
+# The one place the fleet's Matrix SDK is defined: matrix-sdk 0.20.0 with one downstream,
+# non-standard commit on the fork, which copies `m.mentions` into the cleartext of encrypted
+# events so the homeserver's mention push rules fire in encrypted rooms. The spec (MSC3952)
+# keeps them encrypted; the copy tells every server in the room who is mentioned. Bots use
+# `mxbot_common::matrix_sdk` instead of declaring (and patching) the SDK themselves.
+#
+# The code needs 0.20.0, the fork's branch `cleartext-mentions-0.20.0`. Until that branch is
+# pushed, the branch below is the 0.19 one (cargo must be able to fetch it) and builds use the
+# local worktree: house-infra's `SDK_PATH=<worktree> tools/bots/bot-local.sh`. Pushing the
+# fork switches these branch names and the lock (`tools/bots/update-sdk-fork.sh --push`).
+# automatic-room-key-forwarding is a default of the SDK and stays on.
+matrix-sdk         = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "msc3952-mentions-encrypted-0.19", features = ["e2e-encryption", "sqlite"] }
 matrix-sdk-crypto  = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "msc3952-mentions-encrypted-0.19" }
 # Sync responses and events for the mock homeserver (testing).
 matrix-sdk-test    = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "msc3952-mentions-encrypted-0.19", optional = true }
@@ -87,4 +94,12 @@ required-features = ["testing"]
 
 [[test]]
 name = "bot_session_lost"
+required-features = ["testing"]
+
+[[test]]
+name = "event_cache"
+required-features = ["testing", "sqlite"]
+
+[[test]]
+name = "store_upgrade"
 required-features = ["testing"]

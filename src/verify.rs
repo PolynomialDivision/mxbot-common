@@ -136,6 +136,16 @@ pub struct VerificationService {
     inner: Arc<VerificationInner>,
 }
 
+/// Whether `event` is an in-room verification request someone sent to `me`.
+fn is_in_room_request_for(event: &OriginalSyncRoomMessageEvent, me: Option<&UserId>) -> bool {
+    match &event.content.msgtype {
+        MessageType::VerificationRequest(request) => {
+            me.is_some_and(|me| request.to == me && event.sender != me)
+        }
+        _ => false,
+    }
+}
+
 impl VerificationService {
     pub fn new(
         client: Client,
@@ -232,11 +242,10 @@ impl VerificationService {
             move |event: OriginalSyncRoomMessageEvent, client: Client| {
                 let service = service.clone();
                 async move {
-                    if !matches!(event.content.msgtype, MessageType::VerificationRequest(_))
-                        || client.user_id() == Some(event.sender.as_ref())
-                    {
-                        // Requests the bot sent itself are already being
-                        // driven by the task that sent them.
+                    // Requests the bot sent itself are already being driven by the task that
+                    // sent them; one between other people is none of its business (and the
+                    // crypto store does not keep it).
+                    if !is_in_room_request_for(&event, client.user_id()) {
                         return;
                     }
                     let Some(request) = client
@@ -776,6 +785,40 @@ mod tests {
         assert!(authorization_requires_grant(
             true,
             ExistingTrust::VerificationViolation
+        ));
+    }
+
+    #[test]
+    fn only_in_room_requests_to_the_bot_are_taken_up() {
+        let event = |sender: &str, to: &str| -> OriginalSyncRoomMessageEvent {
+            serde_json::from_value(serde_json::json!({
+                "type": "m.room.message", "event_id": "$request", "sender": sender,
+                "origin_server_ts": 1,
+                "content": {
+                    "msgtype": "m.key.verification.request", "body": "verify?",
+                    "from_device": "DEVICE", "methods": ["m.sas.v1"], "to": to,
+                },
+            }))
+            .unwrap()
+        };
+        let bot = user_id!("@bot:example.org");
+        assert!(is_in_room_request_for(
+            &event("@alice:example.org", "@bot:example.org"),
+            Some(bot)
+        ));
+        // between two other people in a room the bot is in
+        assert!(!is_in_room_request_for(
+            &event("@alice:example.org", "@carol:example.org"),
+            Some(bot)
+        ));
+        // the bot's own request
+        assert!(!is_in_room_request_for(
+            &event("@bot:example.org", "@alice:example.org"),
+            Some(bot)
+        ));
+        assert!(!is_in_room_request_for(
+            &event("@alice:example.org", "@bot:example.org"),
+            None
         ));
     }
 }

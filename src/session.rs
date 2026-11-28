@@ -69,13 +69,17 @@ pub(crate) async fn build_client(
 
     let client = Client::builder()
         .homeserver_url(&cfg.homeserver)
+        // `max_retry_time` would only cap a single delay, and the SDK's default is the same
         .request_config(
             RequestConfig::new()
                 .timeout(Duration::from_secs(30))
-                .retry_limit(3)
-                .max_retry_time(Duration::from_secs(60)),
+                .retry_limit(3),
         )
         .sqlite_store(store_path, None)
+        // No event cache: it would keep every timeline event of every room on disk, decrypted
+        // and without expiry, and an error of its own would make the sync skip a batch. Bots
+        // read events from the sync and ask the server for older ones.
+        .with_event_cache(false)
         .with_room_key_recipient_strategy(encryption)
         // after a recovery the room keys of the backup are fetched once; nothing otherwise
         .with_encryption_settings(EncryptionSettings {
@@ -207,7 +211,7 @@ impl From<HttpError> for Failure {
         match error.as_client_api_error().map(|e| e.status_code.as_u16()) {
             // no Matrix answer at all (a network error, a timeout), an overload or a restart
             None => Failure::Transient(error),
-            Some(status) if status == 429 || status >= 500 => Failure::Transient(error),
+            Some(status) if crate::send::is_transient_status(status) => Failure::Transient(error),
             Some(_) => Failure::Refused(Refused::Other(error.to_string())),
         }
     }

@@ -12,10 +12,15 @@ mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common" }
 
 ## Matrix SDK
 
-This crate is the single place the fleet's Matrix SDK is declared. It uses
-the `msc3952-mentions-encrypted-0.19` fork, which copies `m.mentions` into
-the cleartext wrapper of encrypted events so mention notifications work in
-encrypted rooms. Bots do **not** depend on `matrix-sdk` themselves and need
+This crate is the single place the fleet's Matrix SDK is declared: matrix-sdk 0.20.0
+on a fork with one downstream commit (branch `cleartext-mentions-0.20.0`). It copies
+`m.mentions` into the cleartext of encrypted events so the homeserver's mention push
+rules work in encrypted rooms. That is not standard Matrix (MSC3952 keeps mentions
+encrypted) and tells every server in the room who is mentioned. Until that branch is
+pushed, `Cargo.toml` still names the 0.19 branch and builds go through a local
+worktree (see the comment there). The event cache is off (`session.rs`).
+
+Bots do **not** depend on `matrix-sdk` themselves and need
 no `[patch.crates-io]` section; they use the re-export:
 
 ```rust
