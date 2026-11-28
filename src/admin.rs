@@ -40,6 +40,7 @@ use std::{
 
 use matrix_sdk::{
     deserialized_responses::{EncryptionInfo, VerificationLevel, VerificationState},
+    encryption::recovery::RecoveryState,
     ruma::{
         events::room::message::{
             MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
@@ -549,6 +550,13 @@ impl AdminConsole {
             Ok(Some(device)) => device.is_cross_signed_by_owner(),
             _ => false,
         };
+        // the identity survives a lost store only when it is in secret storage (recovery.rs)
+        let recovery = match client.encryption().recovery().state() {
+            RecoveryState::Enabled => "holds the identity",
+            RecoveryState::Incomplete => "incomplete",
+            RecoveryState::Disabled => "none (a lost store loses the identity)",
+            RecoveryState::Unknown => "unknown",
+        };
         format!(
             "🤖 {} {}\n\
              👤 {}\n\
@@ -556,6 +564,7 @@ impl AdminConsole {
              ⏱️ Uptime: {}h {:02}m\n\
              🏠 Joined rooms: {}\n\
              ✍️ Cross-signing: {cross_signing}, this device {}\n\
+             🗝️ Secret storage: {recovery}\n\
              🔐 You: {}\n\
              👑 Admins: {}\n\
              🔒 Admin chats: encryption {}, trusted device {}\n\

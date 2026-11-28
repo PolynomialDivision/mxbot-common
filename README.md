@@ -63,6 +63,7 @@ Broadcasting bots post to `bot.broadcast_rooms()`: joined rooms allowed by
 | Key | Meaning |
 | --- | --- |
 | `matrix.access_token`, `matrix.recovery_key` | May instead be set via `MATRIX_ACCESS_TOKEN` / `MATRIX_RECOVERY_KEY`. |
+| `matrix.recovery_key` | Optional passphrase. With it the bot keeps its cross-signing identity in its account's secret storage (with a room key backup) and takes it back when it starts from an empty store, so a lost store does not leave the account with an identity nobody holds (`recovery`). A lost store needs a new device ID: clients refuse new keys under an ID they know. `tests/recovery_homeserver.rs` runs this against a real homeserver (ignored by default). |
 | `security.allowed_inviters` | **Required.** `"all"` or a list of user IDs; `[]` allows nobody. Omitted = the bot refuses to start. |
 | `security.allowed_rooms` | **Required.** `"all"` or a list of room IDs the bot may join and post to; `[]` for none. Omitted = the bot refuses to start. |
 | `security.dm_rooms` | Rooms whose current members may open a private chat with the bot (direct invite; the bot leaves unless it is just the two of them, encrypted). Bots check such chats with `bot.is_member_dm(&room, &user)`. |

@@ -30,12 +30,22 @@ pub struct MatrixConfig {
     #[serde(default)]
     pub access_token: String,
     pub device_id: String,
-    /// Recovery key from Element's "Set up Secure Backup".
-    /// Used once at startup to restore cross-signing keys.
+    /// The passphrase of the account's secret storage ([`crate::recovery`]): the bot keeps
+    /// its cross-signing identity there and takes it back after a lost store. A recovery
+    /// key of an existing secret storage works too. Unset: the identity lives in the store
+    /// only.
     pub recovery_key: Option<String>,
 }
 
 impl MatrixConfig {
+    /// `recovery_key`, unless it is unset or empty.
+    pub fn recovery_passphrase(&self) -> Option<&str> {
+        self.recovery_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+    }
+
     /// Apply `MATRIX_ACCESS_TOKEN` / `MATRIX_RECOVERY_KEY` overrides.
     ///
     /// Only applies to the bot's primary account; secondary accounts (e.g.
@@ -500,6 +510,22 @@ pub fn parse_hh_mm(value: &str) -> Result<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_empty_recovery_key_is_none() {
+        let mut matrix = super::MatrixConfig {
+            homeserver: "http://localhost".into(),
+            user_id: "@bot:localhost".into(),
+            access_token: "token".into(),
+            device_id: "DEVICE".into(),
+            recovery_key: None,
+        };
+        assert_eq!(matrix.recovery_passphrase(), None);
+        matrix.recovery_key = Some("  ".into());
+        assert_eq!(matrix.recovery_passphrase(), None);
+        matrix.recovery_key = Some(" a passphrase\n".into());
+        assert_eq!(matrix.recovery_passphrase(), Some("a passphrase"));
+    }
+
     /// A section with `#[serde(flatten)]` hands its leftovers to the flattened part, so its
     /// unknown keys go unnoticed: no false alarm, but no warning either.
     #[test]

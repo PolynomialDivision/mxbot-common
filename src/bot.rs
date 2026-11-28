@@ -147,6 +147,7 @@ impl BotBuilder {
         Ok(Bot {
             client,
             user_id,
+            recovery_key: matrix.recovery_passphrase().map(str::to_owned),
             verification,
             admin,
             invites,
@@ -162,6 +163,7 @@ pub struct Bot {
     pub user_id: OwnedUserId,
     pub verification: VerificationService,
     pub admin: AdminConsole,
+    recovery_key: Option<String>,
     invites: InvitePolicy,
     admin_dms_receive_broadcasts: bool,
 }
@@ -192,9 +194,13 @@ impl Bot {
 
     /// First sync (retried until it succeeds), then pending invites. With
     /// `trust = "cross_signed"`, identities that changed meanwhile are
-    /// accepted before anything is sent.
+    /// accepted before anything is sent. With `recovery_key`, the bot's own identity is
+    /// stored or recovered first ([`crate::recovery`]).
     pub async fn initial_sync(&self) {
         sync::initial_sync(&self.client).await;
+        if let Some(passphrase) = &self.recovery_key {
+            crate::recovery::ensure(&self.client, passphrase).await;
+        }
         if crate::trust::follows_new_identities() {
             crate::trust::accept_changed_in_rooms(&self.client).await;
         }

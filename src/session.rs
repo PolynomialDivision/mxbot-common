@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use matrix_sdk::{
     authentication::matrix::MatrixSession,
     config::RequestConfig,
+    encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{OwnedDeviceId, OwnedUserId},
     Client, SessionMeta, SessionTokens,
 };
@@ -17,8 +18,11 @@ use tracing::{info, warn};
 
 use crate::config::MatrixConfig;
 
-/// Build a Matrix client, restore the token session, optionally recover
-/// cross-signing keys from secure backup, and bootstrap cross-signing.
+/// Build a Matrix client, restore the token session and bootstrap cross-signing.
+///
+/// With `recovery_key` set, cross-signing is left to [`crate::recovery::ensure`] after the
+/// first sync ([`crate::Bot::initial_sync`] calls it; for a secondary account call it
+/// yourself): an empty store must take the account's identity back, not make another one.
 ///
 /// `store_path` is passed directly to the sqlite store: pass exactly what you
 /// previously passed to `.sqlite_store(...)`. The directory is created if it
@@ -49,6 +53,15 @@ pub async fn build_and_restore(
         )
         .sqlite_store(store_path, None)
         .with_room_key_recipient_strategy(encryption)
+        // after a recovery the room keys of the backup are fetched once; nothing otherwise
+        .with_encryption_settings(EncryptionSettings {
+            backup_download_strategy: if cfg.recovery_passphrase().is_some() {
+                BackupDownloadStrategy::OneShot
+            } else {
+                BackupDownloadStrategy::Manual
+            },
+            ..Default::default()
+        })
         .build()
         .await
         .context("Failed to build Matrix client")?;
@@ -72,14 +85,9 @@ pub async fn build_and_restore(
 
     info!("Session restored as {user_id}");
 
-    if let Some(ref key) = cfg.recovery_key {
-        match client.encryption().recovery().recover(key).await {
-            Ok(()) => info!("Cross-signing keys recovered from secure backup"),
-            Err(e) => warn!("Recovery failed (non-fatal, continuing without): {e}"),
-        }
+    if cfg.recovery_passphrase().is_none() {
+        bootstrap_cross_signing(&client, &user_id).await;
     }
-
-    bootstrap_cross_signing(&client, &user_id).await;
 
     Ok((client, user_id))
 }

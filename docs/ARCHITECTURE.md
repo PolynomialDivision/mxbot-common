@@ -125,7 +125,7 @@ setting on `parse_as`, metrics from `supervise`/`send` once the network question
 
 | Layer | Modules | Who |
 |---|---|---|
-| Start and run | `Bot`, `session`, `sync`, `config`, `logging`, `heartbeat`, `supervise` | every bot |
+| Start and run | `Bot`, `session`, `recovery`, `sync`, `config`, `logging`, `heartbeat`, `supervise` | every bot |
 | Sending | `send` (idempotent retries, stable transaction IDs), `format`, `private`, `rooms` | every bot |
 | Time | `clock` (zone, DST rule), `schedule` (rules, slots, ledger, runner) | posting bots |
 | State | `persist` (atomic JSON), `sqlite` (migrations) | bots with stores |

@@ -54,6 +54,7 @@ pub mod membership;
 pub mod persist;
 pub mod private;
 pub mod reaction;
+pub mod recovery;
 pub mod reply;
 pub mod retry;
 pub mod rooms;
