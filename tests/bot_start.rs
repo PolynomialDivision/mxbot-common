@@ -56,3 +56,27 @@ async fn a_start_refuses_a_security_section_without_allow_lists() {
         "{error:#}"
     );
 }
+
+#[tokio::test]
+async fn a_new_device_id_starts_while_the_old_device_has_keys_on_the_server() {
+    use mxbot_common::{matrix_sdk::ruma::device_id, Bot};
+
+    let server = Homeserver::new().await;
+    // the old device's keys (BOTDEVICE) are on the server; the bot logs in as a new device
+    server.holds_device_key("an old device's key").await;
+    server
+        .whoami_answers(
+            mxbot_common::matrix_sdk::ruma::user_id!("@bot:example.org"),
+            Some(device_id!("NEWDEVICE")),
+        )
+        .await;
+    let mut config = server.matrix_config();
+    config.device_id = "NEWDEVICE".to_owned();
+    let store = tempfile::tempdir().unwrap();
+    let bot = Bot::builder("test-bot", "0.0.0")
+        .store_path(store.path())
+        .start(&config, &security(""))
+        .await
+        .expect("a new device ID with a new store is fine");
+    assert_eq!(bot.client.device_id().unwrap().as_str(), "NEWDEVICE");
+}

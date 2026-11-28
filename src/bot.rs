@@ -7,7 +7,7 @@ use matrix_sdk::{
     ruma::{events::MessageLikeEventContent, OwnedRoomId, OwnedUserId, UserId},
     Client, Room,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     admin::AdminConsole,
@@ -63,8 +63,15 @@ impl BotBuilder {
         self
     }
 
-    /// Restore the Matrix session and install the shared handlers:
+    /// Restore the Matrix session, check it and install the shared handlers:
     /// verification, invite handling and the admin console.
+    ///
+    /// The check ([`session`]) refuses a token the homeserver rejects, a token of another
+    /// account or device, and a new store under a device ID the server holds other keys for:
+    /// the reason goes into the log and the status file, and the error ends `main` (a
+    /// non-zero exit). A homeserver that does not answer is asked again with the sync's
+    /// backoff, until it does or the bot is stopped. From then on a token the homeserver
+    /// rejects stops the bot ([`Bot::run`] returns the error).
     ///
     /// Call before the first sync so no startup events are missed.
     pub async fn start(self, matrix: &MatrixConfig, security: &SecurityConfig) -> Result<Bot> {
@@ -82,8 +89,26 @@ impl BotBuilder {
             .matrix_store_path
             .unwrap_or_else(|| self.store_path.clone());
         let (client, user_id) =
-            session::build_and_restore(&matrix, &matrix_store, security.encryption_strategy.into())
+            session::build_client(&matrix, &matrix_store, security.encryption_strategy.into())
                 .await?;
+        let device_id = client.device_id().context("no device after the restore")?;
+        if let Err(refused) = session::check(
+            &client,
+            &user_id,
+            device_id,
+            &sync::Stop::bot(),
+            sync::reconnect_backoff(),
+        )
+        .await
+        {
+            error!("Refusing to start: {refused}");
+            crate::status::fatal(&refused.to_string()).await;
+            return Err(refused.into());
+        }
+        if matrix.recovery_passphrase().is_none() {
+            session::bootstrap_cross_signing(&client, &user_id).await;
+        }
+        session::watch_token(&client);
         crate::trust::set(security.trust);
         if crate::trust::follows_new_identities() {
             crate::trust::watch(client.clone()).await;
@@ -156,6 +181,15 @@ impl BotBuilder {
     }
 }
 
+/// How [`Bot::run`] ends: the error of a session that is gone ([`crate::status::fatal`]),
+/// else `Ok`.
+fn session_end() -> anyhow::Result<()> {
+    match crate::status::fatal_reason() {
+        Some(reason) => Err(anyhow::anyhow!(reason)),
+        None => Ok(()),
+    }
+}
+
 /// A logged-in bot with the shared handlers installed. Cheap to clone.
 #[derive(Clone)]
 pub struct Bot {
@@ -198,6 +232,10 @@ impl Bot {
     /// stored or recovered first ([`crate::recovery`]).
     pub async fn initial_sync(&self) {
         sync::initial_sync(&self.client).await;
+        if sync::stopping() {
+            // asked to stop (SIGTERM, or the session is gone): nothing more to set up
+            return;
+        }
         if let Some(passphrase) = &self.recovery_key {
             crate::recovery::ensure(&self.client, passphrase).await;
         }
@@ -222,7 +260,8 @@ impl Bot {
     }
 
     /// Sync until SIGTERM/SIGINT, then return so `main` can exit cleanly
-    /// (instead of being killed by `docker stop` after its timeout).
+    /// (instead of being killed by `docker stop` after its timeout). Once the homeserver
+    /// rejects the bot's token, returns that as the error (`main` exits non-zero).
     pub async fn run(&self) -> anyhow::Result<()> {
         self.run_with(|| {}).await
     }
@@ -238,7 +277,7 @@ impl Bot {
         let sync = sync::sync_until_stopped(&self.client, on_reconnect);
         tokio::pin!(sync);
         tokio::select! {
-            () = &mut sync => return Ok(()),
+            () = &mut sync => return session_end(),
             () = sync::stop_requested() => {}
         }
         if tokio::time::timeout(sync::STOP_GRACE, &mut sync)
@@ -249,7 +288,7 @@ impl Bot {
         } else {
             info!("Stopped: no sync batch finished in time (idle, or a handler still busy)");
         }
-        Ok(())
+        session_end()
     }
 
     /// Whether `room` is `user`'s private chat with the bot and `user` is a

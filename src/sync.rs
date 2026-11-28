@@ -42,6 +42,11 @@ pub fn listen_for_stop() {
     });
 }
 
+/// Ask the bot to stop, as SIGTERM does (its session is gone: [`crate::session`]).
+pub(crate) fn request_stop() {
+    stop_flag().send_replace(true);
+}
+
 /// Whether the bot was asked to stop.
 pub fn stopping() -> bool {
     *stop_flag().borrow()

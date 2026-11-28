@@ -13,7 +13,9 @@
 //!   sanitised reason ([`sanitize_reason`]), failures in a row, totals per outcome, the
 //!   expected interval and the next due time where declared;
 //! * Matrix: the last successful sync and the failed sync attempts since ([`sync_ok`],
-//!   [`sync_failed`], called by [`crate::sync`]);
+//!   [`sync_failed`], called by [`crate::sync`]), and why the bot refuses to go on with its
+//!   session, once it does ([`fatal`]: a token the homeserver rejects, another device's token,
+//!   a new store under an old device ID), written at once, before the bot exits;
 //! * queues: work waiting to be sent ([`queue`]), with the age of the oldest item;
 //! * gauges: a few named numbers of the bot's own ([`gauge`]).
 //!
@@ -21,7 +23,7 @@
 //!
 //! ```json
 //! {"version": 1, "bot": "email-bot", "pid": 7, "started_at": 1761900000, "written_at": 1761900030,
-//!  "matrix": {"last_sync_ok": 1761900029, "sync_failures": 0},
+//!  "matrix": {"last_sync_ok": 1761900029, "sync_failures": 0, "fatal_reason": null},
 //!  "tasks": [{"name": "imap sync", "kind": "ticking", "expected_interval_s": 300, "within_s": 600,
 //!             "last_tick": 1761900020, "last_ok": 1761900020, "last_err": null, "last_err_reason": null,
 //!             "consecutive_failures": 0, "ok_total": 3, "failed_total": 0, "idle_total": 10,
@@ -37,7 +39,7 @@
 //! reader's first look at the totals). `unavailable_total` counts the rounds another service
 //! was down ([`Alive::unavailable`](crate::supervise::Alive::unavailable), in `failed_total`
 //! too; `last_outcome` "unavailable"). New fields may be added within version 1
-//! (`last_gave_up`, `unavailable_total` were); readers ignore unknown ones.
+//! (`last_gave_up`, `unavailable_total`, `matrix.fatal_reason` were); readers ignore unknown ones.
 
 use std::{
     path::{Path, PathBuf},
@@ -67,6 +69,9 @@ pub const REASON_MAX: usize = 160;
 
 static STARTED_AT: OnceLock<SystemTime> = OnceLock::new();
 
+/// Where [`start`] writes, and for which bot: [`fatal`] writes there at once.
+static TARGET: OnceLock<(PathBuf, String)> = OnceLock::new();
+
 fn started_at() -> SystemTime {
     *STARTED_AT.get_or_init(SystemTime::now)
 }
@@ -84,6 +89,7 @@ pub fn start(bot: impl Into<String>) {
         return;
     };
     let bot = bot.into();
+    let _ = TARGET.set((path.clone(), bot.clone()));
     STARTED.get_or_init(|| {
         tokio::spawn(async move {
             let warned = AtomicBool::new(false);
@@ -180,6 +186,28 @@ pub fn sync_failed() {
 pub fn matrix() -> (Option<SystemTime>, u64) {
     let state = *lock(matrix_state());
     (state.last_sync_ok, state.sync_failures)
+}
+
+fn fatal_state() -> &'static Mutex<Option<String>> {
+    static FATAL: Mutex<Option<String>> = Mutex::new(None);
+    &FATAL
+}
+
+/// The bot cannot go on with its Matrix session and is about to exit: `reason` (sanitised)
+/// goes into the status file as `matrix.fatal_reason`, written now rather than at the next
+/// round, since there will be none.
+pub async fn fatal(reason: &str) {
+    *lock(fatal_state()) = Some(sanitize_reason(reason));
+    if let Some((path, bot)) = TARGET.get() {
+        if let Err(error) = write(path, bot).await {
+            warn!(path = %path.display(), "Failed to write the status file: {error:#}");
+        }
+    }
+}
+
+/// The reason given to [`fatal`], if the bot refused to go on.
+pub fn fatal_reason() -> Option<String> {
+    lock(fatal_state()).clone()
 }
 
 // ── Queues ────────────────────────────────────────────────────────────────────
@@ -279,6 +307,8 @@ pub struct Document {
 pub struct MatrixDoc {
     pub last_sync_ok: Option<u64>,
     pub sync_failures: u64,
+    /// Why the bot refused to go on with its session ([`fatal`]); `null` while it runs.
+    pub fatal_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -346,6 +376,7 @@ pub fn document(bot: &str, now: SystemTime) -> Document {
         matrix: MatrixDoc {
             last_sync_ok: unix(last_sync_ok),
             sync_failures,
+            fatal_reason: fatal_reason(),
         },
         tasks: supervise::snapshot().into_iter().map(task_doc).collect(),
         queues,
