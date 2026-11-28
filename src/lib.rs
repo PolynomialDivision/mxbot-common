@@ -2,7 +2,11 @@
 //!
 //! * [`Bot`]: session restore, verification, invite handling, admin console
 //!   and the sync loop in a few calls.
-//! * [`format`] / [`send`]: mention-aware messages and idempotent sending.
+//! * [`format`] / [`send`]: the outbound port. [`format::Message`] says what a message is
+//!   (text from pieces, mentions explicit, reply, thread, edit, file); [`send::post`] and the
+//!   other operations send it under a [`send::SendKey`] with one retry layer; [`send::Chat`]
+//!   is the same over room IDs, faked in tests by `testing::FakeChat`.
+//! * [`pins`]: a room's pinned messages, changed from the server's list.
 //! * [`media`]: files and images, encrypted in encrypted rooms, uploads retried.
 //! * [`admin`]: admin commands in direct chats with configured admins.
 //! * [`settings`] / [`persist`]: persisted runtime settings and JSON state.
@@ -53,6 +57,7 @@ pub mod media;
 #[cfg(feature = "directory")]
 pub mod membership;
 pub mod persist;
+pub mod pins;
 pub mod private;
 pub mod reaction;
 pub mod recovery;

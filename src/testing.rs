@@ -10,10 +10,20 @@
 //!
 //! The SDK's builders for sync responses and events are [`sdk_test`] (`JoinedRoomBuilder`,
 //! `event_factory::EventFactory`, …).
+//!
+//! [`FakeChat`] is the outbound port ([`crate::send::Chat`]) without a homeserver, for a
+//! bot's own tests: it keeps what was sent as the events a homeserver would store.
 
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Mutex,
+};
 
-use matrix_sdk::ruma::{DeviceId, UserId};
+use matrix_sdk::ruma::{
+    events::room::MediaSource, DeviceId, EventId, OwnedEventId, OwnedMxcUri, OwnedRoomId,
+    OwnedTransactionId, RoomId, UserId,
+};
 use serde_json::{json, Value};
 use wiremock::{
     matchers::{method, path_regex},
@@ -26,6 +36,9 @@ pub use wiremock;
 
 use crate::{
     config::{MatrixConfig, SecurityConfig},
+    format::Message,
+    pins::{PinOutcome, Pins},
+    send::{Chat, Retry, SendKey},
     Bot,
 };
 
@@ -218,4 +231,334 @@ fn keys_query(ed25519: Option<&str>) -> ResponseTemplate {
         "device_keys": device_keys,
         "failures": {},
     }))
+}
+
+// ── FakeChat ────────────────────────────────────────────────────────────────
+
+/// An event [`FakeChat`] took: what a homeserver would have stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FakeEvent {
+    pub room: OwnedRoomId,
+    /// `$fake-<n>`, in the order the events came.
+    pub event_id: OwnedEventId,
+    pub txn: OwnedTransactionId,
+    /// `m.room.message`, `m.reaction`, `m.room.redaction` or `m.room.pinned_events`.
+    pub event_type: String,
+    /// The content as it would have been sent (for a message: [`Message::to_json`]).
+    pub content: Value,
+}
+
+impl FakeEvent {
+    /// The plain body of a message (of an edit: the new one).
+    pub fn body(&self) -> Option<&str> {
+        let content = self.content.get("m.new_content").unwrap_or(&self.content);
+        content.get("body").and_then(Value::as_str)
+    }
+
+    /// The event this one relates to (`m.relates_to.event_id`: an edit's, a reaction's or a
+    /// thread's root) or redacts.
+    pub fn relates_to(&self) -> Option<&str> {
+        self.content
+            .pointer("/m.relates_to/event_id")
+            .or_else(|| self.content.get("redacts"))
+            .and_then(Value::as_str)
+    }
+
+    /// Whether this is an edit (`m.replace`).
+    pub fn is_edit(&self) -> bool {
+        self.content.pointer("/m.relates_to/rel_type") == Some(&Value::from("m.replace"))
+    }
+
+    /// The users its `m.mentions` notifies.
+    pub fn mentioned(&self) -> Vec<String> {
+        self.content
+            .pointer("/m.mentions/user_ids")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// How [`FakeChat`] fails while told to ([`FakeChat::fail`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// As a homeserver that is down: [`crate::send::DeadlinePassed`] (transient).
+    Transient,
+    /// As a room the bot is not in: [`crate::send::NotInRoom`] (permanent).
+    NotInRoom,
+}
+
+#[derive(Debug, Default)]
+struct FakeState {
+    events: Vec<FakeEvent>,
+    pins: HashMap<OwnedRoomId, Vec<OwnedEventId>>,
+    /// Pinned messages of people (neither the bot's nor gone).
+    others: HashSet<OwnedEventId>,
+    pins_forbidden: HashSet<OwnedRoomId>,
+    admin_rooms: Vec<OwnedRoomId>,
+    failing: Option<Failure>,
+}
+
+/// [`Chat`] for tests: every operation is recorded as the event a homeserver would store, a
+/// repeat of a transaction ID in a room is answered with the first event (as a homeserver
+/// does), and it can be told to fail.
+#[derive(Debug, Default)]
+pub struct FakeChat {
+    state: Mutex<FakeState>,
+}
+
+impl FakeChat {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `rooms` are the bot's direct chats with its admins ([`Chat::tell_admins`]).
+    pub fn with_admin_rooms<'a>(rooms: impl IntoIterator<Item = &'a RoomId>) -> Self {
+        let chat = Self::new();
+        chat.lock().admin_rooms = rooms.into_iter().map(ToOwned::to_owned).collect();
+        chat
+    }
+
+    /// From now on every operation fails so (none: works again).
+    pub fn fail(&self, failure: Option<Failure>) {
+        self.lock().failing = failure;
+    }
+
+    /// The bot may not change the pins of `room`.
+    pub fn forbid_pins(&self, room: &RoomId) {
+        self.lock().pins_forbidden.insert(room.to_owned());
+    }
+
+    /// Someone pinned `event` (not the bot's) in `room`.
+    pub fn pinned_by_someone(&self, room: &RoomId, event: &EventId) {
+        let mut state = self.lock();
+        state.others.insert(event.to_owned());
+        state
+            .pins
+            .entry(room.to_owned())
+            .or_default()
+            .push(event.to_owned());
+    }
+
+    /// Every event, in order.
+    pub fn events(&self) -> Vec<FakeEvent> {
+        self.lock().events.clone()
+    }
+
+    /// The messages (`m.room.message`, edits included) of `room`, in order.
+    pub fn messages_in(&self, room: &RoomId) -> Vec<FakeEvent> {
+        (self.lock().events.iter())
+            .filter(|e| e.room == room && e.event_type == "m.room.message")
+            .cloned()
+            .collect()
+    }
+
+    /// The plain bodies of all messages that are not edits, in order.
+    pub fn bodies(&self) -> Vec<String> {
+        (self.lock().events.iter())
+            .filter(|e| e.event_type == "m.room.message" && !e.is_edit())
+            .filter_map(|e| e.body().map(str::to_owned))
+            .collect()
+    }
+
+    /// The event `event`.
+    pub fn event(&self, event: &EventId) -> Option<FakeEvent> {
+        self.lock()
+            .events
+            .iter()
+            .find(|e| e.event_id == event)
+            .cloned()
+    }
+
+    /// The body message `event` shows now (after its last edit).
+    pub fn shown(&self, event: &EventId) -> Option<String> {
+        let state = self.lock();
+        let edit = state
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.is_edit() && e.relates_to() == Some(event.as_str()));
+        edit.or_else(|| state.events.iter().find(|e| e.event_id == event))
+            .and_then(|e| e.body().map(str::to_owned))
+    }
+
+    /// The bot's reactions to `event` that were not taken back, their keys in order.
+    pub fn reactions_to(&self, event: &EventId) -> Vec<String> {
+        let state = self.lock();
+        let redacted: HashSet<&str> = (state.events.iter())
+            .filter(|e| e.event_type == "m.room.redaction")
+            .filter_map(FakeEvent::relates_to)
+            .collect();
+        (state.events.iter())
+            .filter(|e| {
+                e.event_type == "m.reaction"
+                    && e.relates_to() == Some(event.as_str())
+                    && !redacted.contains(e.event_id.as_str())
+            })
+            .filter_map(|e| {
+                e.content
+                    .pointer("/m.relates_to/key")
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The events redacted, in order.
+    pub fn redacted(&self) -> Vec<String> {
+        (self.lock().events.iter())
+            .filter(|e| e.event_type == "m.room.redaction")
+            .filter_map(|e| e.relates_to().map(str::to_owned))
+            .collect()
+    }
+
+    /// The pinned events of `room`, in order.
+    pub fn pinned(&self, room: &RoomId) -> Vec<OwnedEventId> {
+        self.lock().pins.get(room).cloned().unwrap_or_default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record an event (or find the one this transaction ID made in `room`).
+    fn record(
+        &self,
+        room: &RoomId,
+        txn: OwnedTransactionId,
+        event_type: &str,
+        content: impl FnOnce(usize) -> Value,
+    ) -> Result<OwnedEventId, matrix_sdk::Error> {
+        let mut state = self.lock();
+        match state.failing {
+            Some(Failure::Transient) => return Err(crate::send::deadline_passed()),
+            Some(Failure::NotInRoom) => return Err(crate::send::not_in_room(room)),
+            None => {}
+        }
+        if let Some(sent) = (state.events.iter()).find(|e| e.room == room && e.txn == txn) {
+            return Ok(sent.event_id.clone());
+        }
+        let n = state.events.len();
+        let event_id = OwnedEventId::try_from(format!("$fake-{n}")).expect("a valid event ID");
+        let content = content(n);
+        state.events.push(FakeEvent {
+            room: room.to_owned(),
+            event_id: event_id.clone(),
+            txn,
+            event_type: event_type.to_owned(),
+            content,
+        });
+        Ok(event_id)
+    }
+}
+
+impl Chat for FakeChat {
+    async fn post_with(
+        &self,
+        room: &RoomId,
+        message: &Message,
+        key: &SendKey,
+        _retry: Retry,
+    ) -> Result<OwnedEventId, matrix_sdk::Error> {
+        self.record(room, key.txn_in(room), "m.room.message", |n| {
+            let source = message
+                .attachment()
+                .map(|_| MediaSource::Plain(OwnedMxcUri::from(format!("mxc://fake.example/{n}"))));
+            message.to_json(source)
+        })
+    }
+
+    async fn react(
+        &self,
+        room: &RoomId,
+        target: &EventId,
+        reaction: &str,
+        key: &SendKey,
+    ) -> Result<OwnedEventId, matrix_sdk::Error> {
+        self.record(room, key.txn_in(room), "m.reaction", |_| {
+            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": reaction}})
+        })
+    }
+
+    async fn redact(
+        &self,
+        room: &RoomId,
+        event: &EventId,
+        reason: Option<&str>,
+        key: &SendKey,
+    ) -> Result<OwnedEventId, matrix_sdk::Error> {
+        self.record(room, key.txn_in(room), "m.room.redaction", |_| {
+            let mut content = json!({"redacts": event});
+            if let Some(reason) = reason {
+                content["reason"] = Value::from(reason);
+            }
+            content
+        })
+    }
+
+    async fn set_pins(
+        &self,
+        room: &RoomId,
+        change: &Pins,
+    ) -> Result<PinOutcome, matrix_sdk::Error> {
+        let (current, dropped) = {
+            let state = self.lock();
+            if let Some(failure) = state.failing {
+                return Err(match failure {
+                    Failure::Transient => crate::send::deadline_passed(),
+                    Failure::NotInRoom => crate::send::not_in_room(room),
+                });
+            }
+            let current = state.pins.get(room).cloned().unwrap_or_default();
+            // the bot's own: its events; gone: neither its nor someone's
+            let dropped: HashSet<OwnedEventId> = current
+                .iter()
+                .filter(|pin| {
+                    let own = state.events.iter().any(|e| &e.event_id == *pin);
+                    let someones = state.others.contains(*pin);
+                    (change.unpins_own() && own) || (change.unpins_gone() && !own && !someones)
+                })
+                .cloned()
+                .collect();
+            (current, dropped)
+        };
+        let wanted = change.merge(&current, &dropped);
+        if wanted == current {
+            return Ok(PinOutcome::Unchanged);
+        }
+        if self.lock().pins_forbidden.contains(room) {
+            return Ok(PinOutcome::Forbidden);
+        }
+        let txn = SendKey::fresh().txn_in(room);
+        self.record(
+            room,
+            txn,
+            "m.room.pinned_events",
+            |_| json!({"pinned": wanted}),
+        )?;
+        self.lock().pins.insert(room.to_owned(), wanted.clone());
+        Ok(PinOutcome::Changed(wanted))
+    }
+
+    async fn tell_admins(
+        &self,
+        message: &Message,
+        key: &SendKey,
+    ) -> Result<Vec<(OwnedRoomId, OwnedEventId)>, matrix_sdk::Error> {
+        let rooms = self.lock().admin_rooms.clone();
+        let mut sent = Vec::new();
+        for room in rooms {
+            sent.push((room.clone(), self.post(&room, message, key).await?));
+        }
+        if sent.is_empty() {
+            return Err(matrix_sdk::Error::UnknownError(
+                "no admin has a direct chat with the bot".into(),
+            ));
+        }
+        Ok(sent)
+    }
 }

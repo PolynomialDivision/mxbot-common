@@ -1,5 +1,11 @@
 //! Message formatting with Matrix mention pills.
 //!
+//! [`Message`] and [`Text`] are the builder of the outbound port ([`crate::send::post`]):
+//! the bot's own markup, values shown as they are, mentions only where the bot names them.
+//! The functions below build contents from a finished string and stay for one phase
+//! (deprecated: an `@x:y`, `**` or `[..](..)` in a value put into the string becomes a pill,
+//! a mention or markup).
+//!
 //! [`mentionify`] turns lightweight markup into a text message:
 //!   * `@user:server`  → a matrix.to pill, *and* an `m.mentions` entry
 //!   * `**bold**`      → `<strong>`
@@ -15,17 +21,34 @@
 //! cleartext wrapper of encrypted events, so mentions notify in encrypted
 //! rooms too.
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use matrix_sdk::{
     ruma::{
-        events::{room::message::RoomMessageEventContent, Mentions},
-        OwnedUserId, UserId,
+        events::{
+            relation::{Reply, Thread},
+            room::{
+                message::{
+                    OriginalSyncRoomMessageEvent, Relation, ReplacementMetadata,
+                    RoomMessageEventContent,
+                },
+                MediaSource,
+            },
+            Mentions,
+        },
+        EventId, OwnedEventId, OwnedMxcUri, OwnedUserId, UserId,
     },
     Room,
 };
 
+use crate::media::Attachment;
+
 /// Build a message, labelling pills with the MXID localpart.
+///
+/// Deprecated (kept for one phase): [`Message::text`] with [`Text`].
 pub fn mentionify(text: &str) -> RoomMessageEventContent {
     build(text, |token| default_label(token).to_owned())
 }
@@ -166,6 +189,12 @@ fn render_markdown(
     options: pulldown_cmark::Options,
     breaks: bool,
 ) -> RoomMessageEventContent {
+    RoomMessageEventContent::text_html(text, markdown_html(text, options, breaks))
+}
+
+/// The HTML of Markdown `text`, raw HTML in it shown as text.
+#[cfg(feature = "markdown")]
+fn markdown_html(text: &str, options: pulldown_cmark::Options, breaks: bool) -> String {
     use pulldown_cmark::{Event, Parser};
     let events = Parser::new_ext(text, options).map(|e| match e {
         Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
@@ -174,7 +203,21 @@ fn render_markdown(
     });
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, events);
-    RoomMessageEventContent::text_html(text, html.trim_end())
+    html.trim_end().to_owned()
+}
+
+/// `text` for Markdown that shows it as it is: every ASCII punctuation character
+/// backslash-escaped (CommonMark allows that for each of them), so a `*`, `[`, `#` or `<` in
+/// it is never markup.
+pub fn markdown_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    for ch in text.chars() {
+        if ch.is_ascii_punctuation() {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Escape `&`, `<`, `>`, `"` and `'` for HTML content and attributes.
@@ -234,41 +277,142 @@ fn markdown_link_at(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
 }
 
 fn build(text: &str, label_for: impl Fn(&str) -> String) -> RoomMessageEventContent {
-    let bytes = text.as_bytes();
-    let mut plain = String::with_capacity(text.len());
-    let mut html = String::with_capacity(text.len() * 2);
-    let mut pos = 0;
-    let mut formatted = false;
+    let rendered = render_light(&[Segment::Markup(text.to_owned())], &label_for);
+    let content = if rendered.formatted {
+        RoomMessageEventContent::text_html(rendered.plain, rendered.html)
+    } else {
+        RoomMessageEventContent::text_plain(text)
+    };
+    if rendered.mentioned.is_empty() {
+        content
+    } else {
+        content.add_mentions(Mentions::with_user_ids(rendered.mentioned))
+    }
+}
+
+/// What [`render_light`] made of a message's pieces.
+struct Rendered {
+    plain: String,
+    html: String,
+    /// Whether the HTML says more than the plain body (markup, a link, a pill, a line break).
+    formatted: bool,
+    /// Who the pills that notify name.
+    mentioned: BTreeSet<OwnedUserId>,
+}
+
+/// The light markup of [`mentionify`] for `segments`: only [`Segment::Markup`] is read as
+/// markup; every other piece is shown as it is.
+fn render_light(segments: &[Segment], label_for: &dyn Fn(&str) -> String) -> Rendered {
+    let mut out = Rendered {
+        plain: String::new(),
+        html: String::new(),
+        formatted: false,
+        mentioned: BTreeSet::new(),
+    };
     let mut in_bold = false;
     let mut in_strike = false;
-    let mut mentioned: BTreeSet<OwnedUserId> = BTreeSet::new();
+    for segment in segments {
+        match segment {
+            Segment::Markup(text) => {
+                markup_into(&mut out, text, label_for, &mut in_bold, &mut in_strike)
+            }
+            Segment::Literal(text) => literal_into(&mut out, text),
+            Segment::Bold(text) => {
+                out.html.push_str("<strong>");
+                literal_into(&mut out, text);
+                out.html.push_str("</strong>");
+                out.formatted = true;
+            }
+            Segment::Strike(text) => {
+                out.html.push_str("<del>");
+                literal_into(&mut out, text);
+                out.html.push_str("</del>");
+                out.formatted = true;
+            }
+            Segment::Link { label, url } => {
+                out.plain.push_str(label);
+                out.html.push_str(r#"<a href=""#);
+                push_escaped(&mut out.html, url);
+                out.html.push_str(r#"">"#);
+                push_escaped(&mut out.html, label);
+                out.html.push_str("</a>");
+                out.formatted = true;
+            }
+            Segment::Pill {
+                user,
+                label,
+                notify,
+            } => {
+                out.plain.push_str(label);
+                out.html.push_str(&user_pill(user, label));
+                out.formatted = true;
+                if *notify {
+                    out.mentioned.insert(user.clone());
+                }
+            }
+        }
+    }
+    // Close unbalanced markers (shouldn't happen with well-formed input).
+    if in_bold {
+        out.html.push_str("</strong>");
+    }
+    if in_strike {
+        out.html.push_str("</del>");
+    }
+    out
+}
 
+/// Text shown as it is: escaped, a newline is a line break.
+fn literal_into(out: &mut Rendered, text: &str) {
+    for ch in text.chars() {
+        out.plain.push(ch);
+        if ch == '\n' {
+            out.html.push_str("<br>");
+            out.formatted = true;
+        } else {
+            push_escaped(&mut out.html, ch.encode_utf8(&mut [0; 4]));
+        }
+    }
+}
+
+/// `text` read as light markup (see the module docs).
+fn markup_into(
+    out: &mut Rendered,
+    text: &str,
+    label_for: &dyn Fn(&str) -> String,
+    in_bold: &mut bool,
+    in_strike: &mut bool,
+) {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
     while pos < text.len() {
         if bytes[pos] == b'*' && bytes.get(pos + 1) == Some(&b'*') {
-            html.push_str(if in_bold { "</strong>" } else { "<strong>" });
-            in_bold = !in_bold;
-            formatted = true;
+            out.html
+                .push_str(if *in_bold { "</strong>" } else { "<strong>" });
+            *in_bold = !*in_bold;
+            out.formatted = true;
             pos += 2;
             continue;
         }
 
         if bytes[pos] == b'~' && bytes.get(pos + 1) == Some(&b'~') {
-            html.push_str(if in_strike { "</del>" } else { "<del>" });
-            in_strike = !in_strike;
-            formatted = true;
+            out.html
+                .push_str(if *in_strike { "</del>" } else { "<del>" });
+            *in_strike = !*in_strike;
+            out.formatted = true;
             pos += 2;
             continue;
         }
 
         if bytes[pos] == b'[' {
             if let Some((label, url, end)) = markdown_link_at(text, pos) {
-                plain.push_str(label);
-                html.push_str(r#"<a href=""#);
-                push_escaped(&mut html, url);
-                html.push_str(r#"">"#);
-                push_escaped(&mut html, label);
-                html.push_str("</a>");
-                formatted = true;
+                out.plain.push_str(label);
+                out.html.push_str(r#"<a href=""#);
+                push_escaped(&mut out.html, url);
+                out.html.push_str(r#"">"#);
+                push_escaped(&mut out.html, label);
+                out.html.push_str("</a>");
+                out.formatted = true;
                 pos = end;
                 continue;
             }
@@ -278,15 +422,15 @@ fn build(text: &str, label_for: impl Fn(&str) -> String) -> RoomMessageEventCont
             let token = mxid_token_at(text, pos);
             if is_mxid_token(token) {
                 let label = label_for(token);
-                plain.push_str(&label);
-                html.push_str(r#"<a href="https://matrix.to/#/"#);
-                push_escaped(&mut html, token);
-                html.push_str(r#"">"#);
-                push_escaped(&mut html, &label);
-                html.push_str("</a>");
-                formatted = true;
+                out.plain.push_str(&label);
+                out.html.push_str(r#"<a href="https://matrix.to/#/"#);
+                push_escaped(&mut out.html, token);
+                out.html.push_str(r#"">"#);
+                push_escaped(&mut out.html, &label);
+                out.html.push_str("</a>");
+                out.formatted = true;
                 if let Ok(user_id) = OwnedUserId::try_from(token) {
-                    mentioned.insert(user_id);
+                    out.mentioned.insert(user_id);
                 }
                 pos += token.len();
                 continue;
@@ -297,33 +441,566 @@ fn build(text: &str, label_for: impl Fn(&str) -> String) -> RoomMessageEventCont
             .chars()
             .next()
             .expect("pos is on a char boundary");
-        plain.push(ch);
+        out.plain.push(ch);
         if ch == '\n' {
-            html.push_str("<br>");
-            formatted = true;
+            out.html.push_str("<br>");
+            out.formatted = true;
         } else {
-            push_escaped(&mut html, ch.encode_utf8(&mut [0; 4]));
+            push_escaped(&mut out.html, ch.encode_utf8(&mut [0; 4]));
         }
         pos += ch.len_utf8();
     }
+}
 
-    // Close unbalanced markers (shouldn't happen with well-formed input).
-    if in_bold {
-        html.push_str("</strong>");
-    }
-    if in_strike {
-        html.push_str("</del>");
+// ── The message builder ─────────────────────────────────────────────────────
+
+/// The text of a message, piece by piece: the bot's own markup, text from anywhere else (a
+/// name, a title, a payload, a person's words) that is always shown as it is, and mentions
+/// that are explicit.
+///
+/// [`mentionify`] reads markup and mentions out of a string that is already put together, so
+/// an `@x:y`, `**` or `[..](..)` in a value the bot puts into it becomes a pill, a mention or
+/// markup. Here only [`Self::markup`] and [`Self::trusted_markup`] are read as markup; what
+/// goes in with [`Self::push`] (and the other methods) never is, and only [`Self::mention`]
+/// notifies anyone.
+#[derive(Clone, Debug, Default)]
+pub struct Text {
+    segments: Vec<Segment>,
+    names: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+enum Segment {
+    /// Light markup (or, in a Markdown message, Markdown) written by the bot or its operator.
+    Markup(String),
+    /// Shown as it is.
+    Literal(String),
+    Bold(String),
+    Strike(String),
+    Link {
+        label: String,
+        url: String,
+    },
+    Pill {
+        user: OwnedUserId,
+        label: String,
+        notify: bool,
+    },
+}
+
+impl Text {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    let content = if formatted {
-        RoomMessageEventContent::text_html(plain, html)
-    } else {
-        RoomMessageEventContent::text_plain(text)
-    };
-    if mentioned.is_empty() {
-        content
-    } else {
-        content.add_mentions(Mentions::with_user_ids(mentioned))
+    /// The bot's own markup, as [`mentionify`] reads it: `**bold**`, `~~struck~~`,
+    /// `[label](url)`, a newline as a line break, `@user:server` as a pill that notifies.
+    /// Only a string literal of the bot's code: nothing put together at run time.
+    pub fn markup(self, markup: &'static str) -> Self {
+        self.trusted_markup(markup)
+    }
+
+    /// [`Self::markup`] for markup the bot's operator wrote (a template in the config) or the
+    /// bot rendered and kept earlier. Never text from a message, a person, a feed or a file.
+    pub fn trusted_markup(mut self, markup: impl Into<String>) -> Self {
+        self.segments.push(Segment::Markup(markup.into()));
+        self
+    }
+
+    /// Text shown as it is (a newline is a line break): no markup, no mention.
+    pub fn push(mut self, text: impl Into<String>) -> Self {
+        self.segments.push(Segment::Literal(text.into()));
+        self
+    }
+
+    /// A newline.
+    pub fn line(self) -> Self {
+        self.push("\n")
+    }
+
+    /// `text` in bold, shown as it is.
+    pub fn bold(mut self, text: impl Into<String>) -> Self {
+        self.segments.push(Segment::Bold(text.into()));
+        self
+    }
+
+    /// `text` struck through, shown as it is.
+    pub fn strike(mut self, text: impl Into<String>) -> Self {
+        self.segments.push(Segment::Strike(text.into()));
+        self
+    }
+
+    /// A link labelled `label` (shown as it is) to `url`.
+    pub fn link(mut self, label: impl Into<String>, url: impl Into<String>) -> Self {
+        self.segments.push(Segment::Link {
+            label: label.into(),
+            url: url.into(),
+        });
+        self
+    }
+
+    /// A pill for `user` labelled `label` that notifies them (`m.mentions`).
+    pub fn mention(mut self, user: &UserId, label: impl Into<String>) -> Self {
+        self.segments.push(Segment::Pill {
+            user: user.to_owned(),
+            label: label.into(),
+            notify: true,
+        });
+        self
+    }
+
+    /// A pill for `user` labelled `label` that notifies nobody (a name in a list, a view).
+    pub fn pill(mut self, user: &UserId, label: impl Into<String>) -> Self {
+        self.segments.push(Segment::Pill {
+            user: user.to_owned(),
+            label: label.into(),
+            notify: false,
+        });
+        self
+    }
+
+    /// Labels for the `@user:server` pills of the markup (MXID → name); the localpart
+    /// otherwise.
+    pub fn names(mut self, names: &HashMap<String, String>) -> Self {
+        self.names
+            .extend(names.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self
+    }
+
+    /// Whether nothing was added.
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    fn label(&self, token: &str) -> String {
+        self.names
+            .get(token)
+            .cloned()
+            .unwrap_or_else(|| default_label(token).to_owned())
+    }
+
+    fn render_light(&self) -> Rendered {
+        render_light(&self.segments, &|token| self.label(token))
+    }
+
+    /// The plain body (the Markdown source with the values as they are) and the Markdown the
+    /// HTML is made from (the values escaped).
+    #[cfg(feature = "markdown")]
+    fn render_markdown(&self) -> (String, String, BTreeSet<OwnedUserId>) {
+        let mut body = String::new();
+        let mut md = String::new();
+        let mut mentioned = BTreeSet::new();
+        for segment in &self.segments {
+            match segment {
+                Segment::Markup(text) => {
+                    body.push_str(text);
+                    md.push_str(text);
+                }
+                Segment::Literal(text) => {
+                    body.push_str(text);
+                    md.push_str(&markdown_escape(text));
+                }
+                Segment::Bold(text) => {
+                    body.push_str(&format!("**{text}**"));
+                    md.push_str(&format!("**{}**", markdown_escape(text)));
+                }
+                Segment::Strike(text) => {
+                    body.push_str(&format!("~~{text}~~"));
+                    md.push_str(&format!("~~{}~~", markdown_escape(text)));
+                }
+                Segment::Link { label, url } => {
+                    body.push_str(&format!("[{label}]({url})"));
+                    md.push_str(&format!(
+                        "[{}](<{}>)",
+                        markdown_escape(label),
+                        url_in_angles(url)
+                    ));
+                }
+                Segment::Pill {
+                    user,
+                    label,
+                    notify,
+                } => {
+                    body.push_str(label);
+                    md.push_str(&format!(
+                        "[{}](<https://matrix.to/#/{}>)",
+                        markdown_escape(label),
+                        url_in_angles(user.as_str())
+                    ));
+                    if *notify {
+                        mentioned.insert(user.clone());
+                    }
+                }
+            }
+        }
+        (body, md, mentioned)
+    }
+}
+
+/// A URL for a Markdown link destination in `<…>`: what would end it percent-encoded.
+#[cfg(feature = "markdown")]
+fn url_in_angles(url: &str) -> String {
+    url.replace('%', "%25")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('\n', "%0A")
+        .replace('\\', "%5C")
+}
+
+impl From<&str> for Text {
+    /// Text shown as it is ([`Text::push`]).
+    fn from(text: &str) -> Self {
+        Text::new().push(text)
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Text::new().push(text)
+    }
+}
+
+/// Whom an edit ([`Message::edit`]) notifies. The edited message keeps its mentions in
+/// `m.new_content` (except with [`Notify::Nobody`]); the edit event's own `m.mentions` is
+/// what notifies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notify {
+    /// Everyone the new text mentions, again.
+    Everyone,
+    /// Nobody: the edit only brings the message up to date. Its `m.mentions` are empty, in
+    /// `m.new_content` too.
+    Nobody,
+    /// Only who the message did not mention before (`before`; `room`: `@room` was there).
+    OnlyNew {
+        before: BTreeSet<OwnedUserId>,
+        room: bool,
+    },
+}
+
+impl Notify {
+    /// [`Notify::OnlyNew`] for a message that mentioned `before` (not `@room`).
+    pub fn only_new(before: impl IntoIterator<Item = OwnedUserId>) -> Self {
+        Notify::OnlyNew {
+            before: before.into_iter().collect(),
+            room: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Body {
+    /// Nothing read as markup.
+    Plain(String),
+    Light(Text),
+    #[cfg(feature = "markdown")]
+    Markdown {
+        text: Text,
+        breaks: bool,
+    },
+    /// HTML the bot made (and escaped) itself.
+    Html {
+        plain: String,
+        html: String,
+    },
+    /// An event content the bot built (an image with its own `info`).
+    Content(Box<RoomMessageEventContent>),
+    File(Arc<Attachment>),
+}
+
+#[derive(Clone, Debug)]
+enum Rel {
+    Reply(OwnedEventId),
+    Thread(Thread),
+    Edit {
+        target: OwnedEventId,
+        notify: Notify,
+    },
+}
+
+/// A message a bot sends ([`crate::send::post`]): what it says, who it notifies, what it
+/// relates to.
+///
+/// `m.mentions` is always set: nobody is notified but who is named with
+/// [`Text::mention`] (or `@user:server` in markup), [`Message::mention`] or
+/// [`Message::mention_room`]. Without it, clients fall back to the legacy push rules and
+/// highlight anyone whose name merely appears in the text.
+#[derive(Clone, Debug)]
+pub struct Message {
+    body: Body,
+    notice: bool,
+    quiet: bool,
+    mentions: BTreeSet<OwnedUserId>,
+    room: bool,
+    relation: Option<Rel>,
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Message {
+    fn with_body(body: Body) -> Self {
+        Self {
+            body,
+            notice: false,
+            quiet: false,
+            mentions: BTreeSet::new(),
+            room: false,
+            relation: None,
+            fields: serde_json::Map::new(),
+        }
+    }
+
+    /// A message from [`Text`]: light markup where the text says so, an HTML body only when
+    /// there is formatting (markup, a pill, a line break).
+    pub fn text(text: impl Into<Text>) -> Self {
+        Self::with_body(Body::Light(text.into()))
+    }
+
+    /// A message of plain text only: nothing in it is markup, no HTML body.
+    pub fn plain(body: impl Into<String>) -> Self {
+        Self::with_body(Body::Plain(body.into()))
+    }
+
+    /// A message with HTML the bot made itself (and escaped what it put into it).
+    pub fn html(plain: impl Into<String>, html: impl Into<String>) -> Self {
+        Self::with_body(Body::Html {
+            plain: plain.into(),
+            html: html.into(),
+        })
+    }
+
+    /// A Markdown message ([`markdown`]): [`Text::markup`] is Markdown, everything else is
+    /// shown as it is. The plain body is the Markdown with the values as they are.
+    #[cfg(feature = "markdown")]
+    pub fn markdown(text: impl Into<Text>) -> Self {
+        Self::with_body(Body::Markdown {
+            text: text.into(),
+            breaks: false,
+        })
+    }
+
+    /// [`Message::markdown`] as [`markdown_with_breaks`]: every newline a line break, `~` a
+    /// tilde.
+    #[cfg(feature = "markdown")]
+    pub fn markdown_with_breaks(text: impl Into<Text>) -> Self {
+        Self::with_body(Body::Markdown {
+            text: text.into(),
+            breaks: true,
+        })
+    }
+
+    /// An event content the bot built itself (an image with its `info`); mentions and the
+    /// relation given here are added to it.
+    pub fn content(content: RoomMessageEventContent) -> Self {
+        Self::with_body(Body::Content(Box::new(content)))
+    }
+
+    /// A file or image ([`Attachment`]), uploaded for each room when it is sent (once per
+    /// kind: plain or encrypted).
+    pub fn file(file: Arc<Attachment>) -> Self {
+        Self::with_body(Body::File(file))
+    }
+
+    /// An `m.notice` instead of an `m.text` (no effect on [`Message::content`] and files).
+    pub fn notice(mut self) -> Self {
+        self.notice = true;
+        self
+    }
+
+    /// Notify nobody, whatever the text names (pills stay pills): `m.mentions` empty.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    /// Notify `user` too, without a pill.
+    pub fn mention(mut self, user: &UserId) -> Self {
+        self.mentions.insert(user.to_owned());
+        self
+    }
+
+    /// Notify everyone in the room (`@room`; the room's power levels decide).
+    pub fn mention_room(mut self) -> Self {
+        self.room = true;
+        self
+    }
+
+    /// A reply quoting `event`.
+    pub fn reply_to(mut self, event: &EventId) -> Self {
+        self.relation = Some(Rel::Reply(event.to_owned()));
+        self
+    }
+
+    /// A reply in the thread of `root`, quoting `reply_to`. `root` must not be an event that
+    /// relates to another (a thread reply, an edit): the homeserver refuses that; see
+    /// [`Message::answer_in_thread`].
+    pub fn thread_reply(mut self, root: &EventId, reply_to: &EventId) -> Self {
+        self.relation = Some(Rel::Thread(Thread::reply(
+            root.to_owned(),
+            reply_to.to_owned(),
+        )));
+        self
+    }
+
+    /// A message in the thread of `root` with the reply fallback to `latest` (clients without
+    /// threads show it as a reply to `latest`).
+    pub fn thread_fallback(mut self, root: &EventId, latest: &EventId) -> Self {
+        self.relation = Some(Rel::Thread(Thread::plain(
+            root.to_owned(),
+            latest.to_owned(),
+        )));
+        self
+    }
+
+    /// A message in the thread of `root`, without a reply fallback.
+    pub fn thread(mut self, root: &EventId) -> Self {
+        self.relation = Some(Rel::Thread(Thread::without_fallback(root.to_owned())));
+        self
+    }
+
+    /// The answer to `event` in its thread, quoting it: in the thread it is in, or in a new
+    /// one under it. An event that relates to another in some other way (an edit) cannot be a
+    /// thread's root: the answer is a plain reply to it then.
+    pub fn answer_in_thread(self, event: &OriginalSyncRoomMessageEvent) -> Self {
+        match &event.content.relates_to {
+            Some(Relation::Thread(thread)) => {
+                let root = thread.event_id.clone();
+                self.thread_reply(&root, &event.event_id)
+            }
+            None | Some(Relation::Reply(_)) => self.thread_reply(&event.event_id, &event.event_id),
+            Some(_) => self.reply_to(&event.event_id),
+        }
+    }
+
+    /// An edit of the bot's own message `target` to this text.
+    pub fn edit(mut self, target: &EventId, notify: Notify) -> Self {
+        self.relation = Some(Rel::Edit {
+            target: target.to_owned(),
+            notify,
+        });
+        self
+    }
+
+    /// A field of the bot's own at the top of the content (not one the spec defines).
+    pub fn field(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+        self.fields.insert(key.into(), value);
+        self
+    }
+
+    /// The file this message sends, if it is one.
+    pub fn attachment(&self) -> Option<&Arc<Attachment>> {
+        match &self.body {
+            Body::File(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The event content. A file needs its uploaded `source` ([`Attachment::upload`]);
+    /// without one it points nowhere (`mxc://localhost/unsent`, for tests).
+    pub fn render(&self, source: Option<MediaSource>) -> RoomMessageEventContent {
+        let mut mentioned = self.mentions.clone();
+        let mut content = match &self.body {
+            Body::Plain(body) => match self.notice {
+                true => RoomMessageEventContent::notice_plain(body.clone()),
+                false => RoomMessageEventContent::text_plain(body.clone()),
+            },
+            Body::Light(text) => {
+                let rendered = text.render_light();
+                mentioned.extend(rendered.mentioned);
+                match (rendered.formatted, self.notice) {
+                    (true, true) => {
+                        RoomMessageEventContent::notice_html(rendered.plain, rendered.html)
+                    }
+                    (true, false) => {
+                        RoomMessageEventContent::text_html(rendered.plain, rendered.html)
+                    }
+                    (false, true) => RoomMessageEventContent::notice_plain(rendered.plain),
+                    (false, false) => RoomMessageEventContent::text_plain(rendered.plain),
+                }
+            }
+            #[cfg(feature = "markdown")]
+            Body::Markdown { text, breaks } => {
+                let (body, md, users) = text.render_markdown();
+                mentioned.extend(users);
+                let options = match breaks {
+                    true => pulldown_cmark::Options::empty(),
+                    false => pulldown_cmark::Options::ENABLE_STRIKETHROUGH,
+                };
+                let html = markdown_html(&md, options, *breaks);
+                match self.notice {
+                    true => RoomMessageEventContent::notice_html(body, html),
+                    false => RoomMessageEventContent::text_html(body, html),
+                }
+            }
+            Body::Html { plain, html } => match self.notice {
+                true => RoomMessageEventContent::notice_html(plain.clone(), html.clone()),
+                false => RoomMessageEventContent::text_html(plain.clone(), html.clone()),
+            },
+            Body::Content(content) => {
+                let mut content = (**content).clone();
+                if let Some(own) = content.mentions.take() {
+                    mentioned.extend(own.user_ids);
+                    if own.room {
+                        return self.finish(content, mentioned, true);
+                    }
+                }
+                content
+            }
+            Body::File(file) => file.content(source.unwrap_or_else(|| {
+                MediaSource::Plain(OwnedMxcUri::from("mxc://localhost/unsent"))
+            })),
+        };
+        content.mentions = None;
+        self.finish(content, mentioned, self.room)
+    }
+
+    fn finish(
+        &self,
+        mut content: RoomMessageEventContent,
+        users: BTreeSet<OwnedUserId>,
+        room: bool,
+    ) -> RoomMessageEventContent {
+        let mut mentions = Mentions::new();
+        if !self.quiet {
+            mentions.user_ids = users;
+            mentions.room = room || self.room;
+        }
+        content.mentions = Some(mentions);
+        match &self.relation {
+            None => content,
+            Some(Rel::Reply(event)) => {
+                content.relates_to = Some(Relation::Reply(Reply::with_event_id(event.clone())));
+                content
+            }
+            Some(Rel::Thread(thread)) => {
+                content.relates_to = Some(Relation::Thread(thread.clone()));
+                content
+            }
+            Some(Rel::Edit { target, notify }) => match notify {
+                Notify::Everyone => {
+                    content.make_replacement(ReplacementMetadata::new(target.clone(), None))
+                }
+                Notify::Nobody => {
+                    content.mentions = Some(Mentions::new());
+                    content.make_replacement(ReplacementMetadata::new(target.clone(), None))
+                }
+                Notify::OnlyNew { before, room } => {
+                    let mut old = Mentions::with_user_ids(before.iter().cloned());
+                    old.room = *room;
+                    content.make_replacement(ReplacementMetadata::new(target.clone(), Some(old)))
+                }
+            },
+        }
+    }
+
+    /// The content as JSON, with the bot's own fields ([`Message::field`]).
+    pub fn to_json(&self, source: Option<MediaSource>) -> serde_json::Value {
+        let mut value = serde_json::to_value(self.render(source))
+            .expect("a message content serialises to JSON");
+        if let serde_json::Value::Object(object) = &mut value {
+            for (key, field) in &self.fields {
+                object.insert(key.clone(), field.clone());
+            }
+        }
+        value
     }
 }
 
@@ -452,5 +1129,271 @@ mod tests {
             "{h}"
         );
         assert!(!h.contains("<del>") && h.contains("~5 GB of ~3 GB"), "{h}");
+    }
+
+    // ── The message builder ─────────────────────────────────────────────────
+
+    mod builder {
+        use std::sync::Arc;
+
+        use matrix_sdk::ruma::{event_id, mxc_uri, owned_user_id, room_id, user_id};
+        use serde_json::{json, Value};
+
+        use super::super::*;
+
+        fn json(message: &Message) -> Value {
+            message.to_json(None)
+        }
+
+        fn incoming(relates_to: Value) -> OriginalSyncRoomMessageEvent {
+            let mut content = json!({"msgtype": "m.text", "body": "!help"});
+            if relates_to["rel_type"] == "m.replace" {
+                content["m.new_content"] = json!({"msgtype": "m.text", "body": "!help"});
+            }
+            if !relates_to.is_null() {
+                content["m.relates_to"] = relates_to;
+            }
+            serde_json::from_value(json!({
+                "type": "m.room.message", "event_id": "$asked:x.org", "sender": "@a:x.org",
+                "origin_server_ts": 1, "content": content,
+            }))
+            .unwrap()
+        }
+
+        #[test]
+        fn the_bots_markup_renders_as_mentionify_does() {
+            // what a bot's template made with mentionify makes with the builder, byte for byte
+            let names = HashMap::from([("@a:x.org".to_owned(), "Anna".to_owned())]);
+            for template in [
+                "plain text",
+                "**Floor 1** ~~Sports~~ [Map](https://e.org/?a=1&b=2)\nnext",
+                "x < y & @a:x.org, @b:y.org!",
+            ] {
+                let old = serde_json::to_value(mentionify_with_names(template, &names)).unwrap();
+                let new = json(&Message::text(
+                    Text::new().trusted_markup(template).names(&names),
+                ));
+                let mut old = old;
+                old["m.mentions"] = old.get("m.mentions").cloned().unwrap_or(json!({}));
+                assert_eq!(new, old, "{template}");
+            }
+        }
+
+        #[test]
+        fn pieces_shown_as_they_are_keep_the_body_and_escape_the_html() {
+            let message = Message::text(
+                Text::new()
+                    .markup("🗑️ ")
+                    .bold("Bio <tonne>")
+                    .push(" & co\n")
+                    .link("Plan [neu]", "https://e.org/?a=1&b=\"2\"")
+                    .push(" ")
+                    .strike("old"),
+            );
+            let value = json(&message);
+            assert_eq!(value["body"], "🗑️ Bio <tonne> & co\nPlan [neu] old");
+            assert_eq!(
+                value["formatted_body"],
+                "🗑️ <strong>Bio &lt;tonne&gt;</strong> &amp; co<br>\
+                 <a href=\"https://e.org/?a=1&amp;b=&quot;2&quot;\">Plan [neu]</a> <del>old</del>"
+            );
+            assert_eq!(value["m.mentions"], json!({}));
+        }
+
+        #[test]
+        fn kinds_and_bodies() {
+            assert_eq!(
+                json(&Message::plain("**not bold**\n").notice()),
+                json!({"msgtype": "m.notice", "body": "**not bold**\n", "m.mentions": {}})
+            );
+            assert_eq!(
+                json(&Message::html("a", "<b>a</b>")),
+                json!({"msgtype": "m.text", "body": "a", "format": "org.matrix.custom.html",
+                       "formatted_body": "<b>a</b>", "m.mentions": {}})
+            );
+            assert_eq!(json(&Message::text("hi").notice())["msgtype"], "m.notice");
+            let quiet = json(
+                &Message::text(Text::new().mention(user_id!("@a:x.org"), "A"))
+                    .mention_room()
+                    .quiet(),
+            );
+            assert_eq!(quiet["m.mentions"], json!({}));
+            assert!(quiet["formatted_body"]
+                .as_str()
+                .unwrap()
+                .contains("matrix.to"));
+            let value = json(
+                &Message::plain("hi")
+                    .mention_room()
+                    .field("org.example.dedup", json!("k1")),
+            );
+            assert_eq!(value["m.mentions"], json!({"room": true}));
+            assert_eq!(value["org.example.dedup"], "k1");
+        }
+
+        #[test]
+        fn a_content_the_bot_built_keeps_its_mentions_and_gets_the_relation() {
+            let content = RoomMessageEventContent::text_plain("map")
+                .add_mentions(Mentions::with_user_ids([owned_user_id!("@a:x.org")]));
+            let value = json(
+                &Message::content(content)
+                    .mention(user_id!("@b:x.org"))
+                    .thread(event_id!("$round:x.org")),
+            );
+            assert_eq!(
+                value["m.mentions"],
+                json!({"user_ids": ["@a:x.org", "@b:x.org"]})
+            );
+            assert_eq!(
+                value["m.relates_to"],
+                json!({"rel_type": "m.thread", "event_id": "$round:x.org"})
+            );
+        }
+
+        #[test]
+        fn replies_and_threads() {
+            let root = event_id!("$root:x.org");
+            let latest = event_id!("$latest:x.org");
+            assert_eq!(
+                json(&Message::plain("a").reply_to(latest))["m.relates_to"],
+                json!({"m.in_reply_to": {"event_id": "$latest:x.org"}})
+            );
+            assert_eq!(
+                json(&Message::plain("a").thread_reply(root, latest))["m.relates_to"],
+                json!({"rel_type": "m.thread", "event_id": "$root:x.org",
+                       "m.in_reply_to": {"event_id": "$latest:x.org"}})
+            );
+            assert_eq!(
+                json(&Message::plain("a").thread_fallback(root, latest))["m.relates_to"],
+                json!({"rel_type": "m.thread", "event_id": "$root:x.org", "is_falling_back": true,
+                       "m.in_reply_to": {"event_id": "$latest:x.org"}})
+            );
+        }
+
+        #[test]
+        fn an_answer_in_a_thread_never_has_a_relation_child_as_its_root() {
+            let answer = |relates_to: Value| {
+                json(&Message::plain("ok").answer_in_thread(&incoming(relates_to)))["m.relates_to"]
+                    .clone()
+            };
+            // a message in a thread: answered in that thread
+            let in_thread = answer(json!({"rel_type": "m.thread", "event_id": "$root:x.org",
+                                          "is_falling_back": true,
+                                          "m.in_reply_to": {"event_id": "$root:x.org"}}));
+            assert_eq!(in_thread["event_id"], "$root:x.org");
+            assert_eq!(in_thread["m.in_reply_to"]["event_id"], "$asked:x.org");
+            // a message of its own, or a reply: a new thread under it
+            assert_eq!(answer(Value::Null)["event_id"], "$asked:x.org");
+            assert_eq!(
+                answer(json!({"m.in_reply_to": {"event_id": "$other:x.org"}}))["event_id"],
+                "$asked:x.org"
+            );
+            // an edit relates to another event: a plain reply to it, no thread
+            let to_edit = answer(json!({"rel_type": "m.replace", "event_id": "$orig:x.org"}));
+            assert_eq!(
+                to_edit,
+                json!({"m.in_reply_to": {"event_id": "$asked:x.org"}})
+            );
+        }
+
+        #[test]
+        fn an_edit_notifies_whom_it_says() {
+            let target = event_id!("$plan:x.org");
+            let text = || {
+                Text::new()
+                    .mention(user_id!("@alice:x.org"), "Alice")
+                    .push(" ")
+                    .mention(user_id!("@bob:x.org"), "Bob")
+            };
+            let everyone = json(&Message::text(text()).edit(target, Notify::Everyone));
+            assert_eq!(everyone["body"], "* Alice Bob");
+            assert_eq!(everyone["m.new_content"]["body"], "Alice Bob");
+            assert_eq!(
+                everyone["m.relates_to"],
+                json!({"rel_type": "m.replace", "event_id": "$plan:x.org"})
+            );
+            assert_eq!(
+                everyone["m.mentions"]["user_ids"].as_array().unwrap().len(),
+                2
+            );
+            let only_new = json(
+                &Message::text(text())
+                    .edit(target, Notify::only_new([owned_user_id!("@alice:x.org")])),
+            );
+            assert_eq!(only_new["m.mentions"], json!({"user_ids": ["@bob:x.org"]}));
+            assert_eq!(
+                only_new["m.new_content"]["m.mentions"]["user_ids"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            let quiet = json(&Message::text(text()).edit(target, Notify::Nobody));
+            assert_eq!(quiet["m.mentions"], json!({}));
+            assert_eq!(quiet["m.new_content"]["m.mentions"], json!({}));
+        }
+
+        #[test]
+        fn a_file_message_is_the_attachment_with_the_relation() {
+            let file = Arc::new(Attachment::new(
+                "a.mp4",
+                "video/mp4".parse().unwrap(),
+                vec![0; 4],
+            ));
+            let source = MediaSource::Plain(mxc_uri!("mxc://x.org/v").to_owned());
+            let value = Message::file(file.clone()).to_json(Some(source.clone()));
+            assert_eq!(value["msgtype"], "m.file");
+            assert_eq!(value["url"], "mxc://x.org/v");
+            let playable = Arc::new(
+                Attachment::new("a.mp4", "video/mp4".parse().unwrap(), vec![0; 4])
+                    .caption("clip")
+                    .dimensions(640, 360)
+                    .playable(),
+            );
+            let value = Message::file(playable)
+                .thread(event_id!("$post:x.org"))
+                .to_json(Some(source));
+            assert_eq!(value["msgtype"], "m.video");
+            assert_eq!(value["body"], "clip");
+            assert_eq!(
+                value["info"],
+                json!({"mimetype": "video/mp4", "size": 4, "w": 640, "h": 360})
+            );
+            assert_eq!(value["m.relates_to"]["event_id"], "$post:x.org");
+            let _ = room_id!("!unused:x.org");
+        }
+
+        #[test]
+        fn markdown_escape_makes_any_punctuation_text() {
+            assert_eq!(markdown_escape("a*b_[c](d) #1"), r"a\*b\_\[c\]\(d\) \#1");
+            assert_eq!(markdown_escape("ümlaut 5 €"), "ümlaut 5 €");
+        }
+
+        #[cfg(feature = "markdown")]
+        #[test]
+        fn a_markdown_message_with_mentions_and_values() {
+            let value = json(&Message::markdown(
+                Text::new()
+                    .markup("**Plenum** with ")
+                    .mention(user_id!("@a:x.org"), "Anna *A*")
+                    .markup("\n\n")
+                    .bold("Top 1: ~~x~~"),
+            ));
+            assert_eq!(
+                value["body"],
+                "**Plenum** with Anna *A*\n\n**Top 1: ~~x~~**"
+            );
+            assert_eq!(
+                value["formatted_body"],
+                "<p><strong>Plenum</strong> with <a href=\"https://matrix.to/#/@a:x.org\">Anna *A*</a></p>\n\
+                 <p><strong>Top 1: ~~x~~</strong></p>"
+            );
+            assert_eq!(value["m.mentions"], json!({"user_ids": ["@a:x.org"]}));
+            // without values it is format::markdown
+            let plain = serde_json::to_value(markdown("**a** ~~b~~ <i>")).unwrap();
+            let built = json(&Message::markdown(Text::new().markup("**a** ~~b~~ <i>")));
+            assert_eq!(built["formatted_body"], plain["formatted_body"]);
+            assert_eq!(built["body"], plain["body"]);
+        }
     }
 }

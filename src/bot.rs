@@ -337,6 +337,28 @@ impl Bot {
         failed
     }
 
+    /// The outbound port ([`crate::send::Chat`]) on this bot's client and admins.
+    pub fn chat(&self) -> crate::send::MatrixChat {
+        crate::send::MatrixChat::new(self.client.clone(), self.admin.admin_list().clone())
+    }
+
+    /// [`Self::broadcast`] for a [`crate::format::Message`] under `key` (a transaction ID per
+    /// room).
+    pub async fn broadcast_message(
+        &self,
+        message: &crate::format::Message,
+        key: &crate::send::SendKey,
+    ) -> Vec<(OwnedRoomId, matrix_sdk::Error)> {
+        let mut failed = Vec::new();
+        for room in self.broadcast_rooms() {
+            if let Err(e) = crate::send::post(&room, message, key).await {
+                warn!(room = %room.room_id(), "Broadcast failed: {e}");
+                failed.push((room.room_id().to_owned(), e));
+            }
+        }
+        failed
+    }
+
     /// Joined rooms for broadcast posts: allowed rooms, without admin
     /// direct chats (unless `[security.admin_dm] receive_broadcasts`).
     pub fn broadcast_rooms(&self) -> Vec<Room> {

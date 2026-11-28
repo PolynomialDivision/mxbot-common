@@ -220,19 +220,58 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
 
 ## Other modules
 
-* `format`: `mentionify` & co.: `@user:server` → pill + `m.mentions`,
-  `**bold**`, `~~strike~~`, `[label](url)`, newlines.
-* `send`: idempotent `send_with_retry`, and `send_with_retry_txn` /
-  `send_raw_with_retry_txn` with a transaction ID the bot stores itself
-  (retry the same logical message after a restart); thread-reply helpers.
+* `format` + `send`: the outbound port, one way to send.
+
+  ```rust
+  use mxbot_common::{format::{Message, Notify, Text}, send::{self, SendKey, Occurrence}};
+
+  // the bot's own markup, values shown as they are, mentions explicit
+  let text = Text::new()
+      .markup("🗑️ **Tomorrow:** ")
+      .push(&bin_name)                       // never markup, never a mention
+      .line()
+      .mention(&user, &name);                // a pill that notifies
+  let key = SendKey::new("garbage:reminder", Occurrence::id(&date));   // + room, per room
+  let event = send::post(&room, &Message::text(text).notice(), &key).await?;
+  send::post(&room, &Message::text("✅ done").edit(&event, Notify::Nobody), &key.part("done")).await?;
+  ```
+
+  * `Message`: `text(Text)` (light markup: `**bold**`, `~~strike~~`, `[label](url)`,
+    newlines, only in `Text::markup` / `trusted_markup`), `plain`, `html` (made by the bot),
+    `markdown` / `markdown_with_breaks` (feature `markdown`; the values escaped in the HTML,
+    as they are in the body), `content` (an event the bot built), `file` (an `Attachment`);
+    `.notice()`, `.mention(user)`, `.mention_room()`, `.quiet()`, `.reply_to`, `.thread_reply`,
+    `.thread_fallback`, `.thread`, `.answer_in_thread(event)` (never a relation child as the
+    root), `.edit(target, Notify::…)`, `.field(key, value)`. `m.mentions` is always set:
+    nobody is notified who is not named explicitly.
+  * `SendKey`: `new(job, occurrence)` gives `txn_for("{job}:{occurrence}:{room}")` in each
+    room; an occurrence is a counter, an event, a person or `Occurrence::id(..)`, never a
+    string of text; `fresh()` for a one-off answer, `stored(txn)` for an ID the bot keeps,
+    `part(..)` for what belongs to a send (its buttons, its edit).
+  * One retry layer, the SDK's: the same request (one transaction ID) at most `Retry`'s
+    attempts (default 6), inside a deadline (default 2 minutes; `Retry::until(instant)` for
+    scheduled posts), and once more after accepting a changed identity
+    (`trust = "cross_signed"`). `classify_error` counts a passed deadline as transient.
+  * Operations, each with the event ID: `send::post`, `reaction::react` / `unreact` /
+    `buttons`, `send::redact`, `pins::apply(Pins::new().pin(..).unpin(..).unpin_own())` (from
+    the server's list, people's pins kept), `send::tell_admins`, `Bot::broadcast_message`,
+    `schedule::post_message`.
+  * `send::Chat` is the same over room IDs (`bot.chat()` is the real one);
+    `testing::FakeChat` (feature `testing`) records what a homeserver would store, answers a
+    repeated transaction ID with the first event, and fails when told.
+  * Until every bot is moved, the earlier functions stay and go through the same layer:
+    `format::mentionify*`, `send::send_with_retry*`, `send_until`, `send_raw_with_retry_txn`,
+    `in_thread`, `thread_root`, `reaction::add_buttons`, `media::send*`.
 * `media`: files and images for a room, encrypted in an encrypted room
   (never `client.media().upload` and a plain `url` there). An `Attachment`
   (file name, MIME type, bytes; `caption`, an image's `dimensions`) uploads
   itself on `upload(&room)`: asks the room's encryption state (an error, not
   a plain upload, when it cannot), encrypts if needed, retries transient
   failures as sends do, and keeps one source per kind for further rooms.
-  `content(source)` is `m.image` for `image/*`, `m.file` otherwise, with
-  `info`; the caption is the body and the file name `filename` (MSC2530).
+  `content(source)` is `m.image` for `image/*`, `m.file` otherwise (with
+  `playable()`, `m.audio` / `m.video` for audio and video), with `info`; the
+  caption is the body and the file name `filename` (MSC2530).
+  `Message::file(Arc<Attachment>)` sends one with `send::post`.
   `media::send` / `send_txn` upload and post in one go. A bot that builds
   its own event takes `media::upload(&room, &mime, bytes)` and puts the
   `MediaSource` into `ImageMessageEventContent::new` / `FileMessageEventContent::new`.
@@ -245,7 +284,7 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   ```
 
   Not the SDK's `Room::send_attachment`: it uploads again on every retry,
-  sends audio and video as `m.audio` / `m.video`, keeps the source to itself
+  always sends audio and video as `m.audio` / `m.video`, keeps the source to itself
   and fetches the replied-to event for a relation. No thumbnails (no bot
   sends any).
 * `private`: encrypted 1:1 chats the bot creates (`create_private_dm`,

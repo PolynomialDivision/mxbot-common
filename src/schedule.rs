@@ -881,6 +881,27 @@ where
     delivered
 }
 
+/// [`post`] for a [`crate::format::Message`]: the same transaction IDs
+/// (`txn_for("{key}:{room}")`), retried until `deadline` ([`crate::send::Retry::until`]).
+pub async fn post_message(
+    rooms: impl IntoIterator<Item = Room>,
+    message: &crate::format::Message,
+    key: &str,
+    deadline: Instant,
+) -> Delivered {
+    let key = crate::send::SendKey::slot(key);
+    let mut delivered = Delivered::default();
+    for room in rooms {
+        let room_id = room.room_id().to_owned();
+        let retry = crate::send::Retry::until(deadline);
+        match crate::send::post_with(&room, message, &key, retry).await {
+            Ok(event_id) => delivered.sent.push((room_id, event_id)),
+            Err(error) => delivered.failed.push((room_id, error)),
+        }
+    }
+    delivered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,6 @@
 //! Files and images for a room: encrypted in encrypted rooms, plain in others, with the
-//! retries of [`crate::send`].
+//! retries of [`crate::send`]. A bot sends one with [`crate::send::post`] and
+//! [`crate::format::Message::file`].
 //!
 //! `client.media().upload` followed by an event with a plain `url` puts the file
 //! unencrypted on the homeserver, also for an end-to-end encrypted room. An [`Attachment`]
@@ -17,8 +18,9 @@ use matrix_sdk::{
     ruma::{
         events::room::{
             message::{
-                FileInfo, FileMessageEventContent, ImageMessageEventContent, MessageType,
-                RoomMessageEventContent,
+                AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
+                ImageMessageEventContent, MessageType, RoomMessageEventContent, VideoInfo,
+                VideoMessageEventContent,
             },
             ImageInfo, MediaSource,
         },
@@ -28,9 +30,16 @@ use matrix_sdk::{
     Room,
 };
 pub use mime::Mime;
+use std::time::Duration;
+
 use tokio::sync::OnceCell;
 
-use crate::send::retry_request;
+use crate::send::{request, send_content, Retry};
+
+/// Upload throughput assumed for an upload's timeout (the SDK's figure), and its least
+/// timeout.
+const UPLOAD_BYTES_PER_SEC: u64 = 125_000;
+const MIN_UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// A file or image to post: its name, type and bytes, an optional caption and an image's
 /// size in pixels. Uploads itself on the first [`upload`](Self::upload) for a room of each
@@ -42,6 +51,7 @@ pub struct Attachment {
     data: Vec<u8>,
     caption: Option<String>,
     dimensions: Option<(u32, u32)>,
+    playable: bool,
     plain: OnceCell<MediaSource>,
     encrypted: OnceCell<MediaSource>,
 }
@@ -54,6 +64,7 @@ impl Attachment {
             data,
             caption: None,
             dimensions: None,
+            playable: false,
             plain: OnceCell::new(),
             encrypted: OnceCell::new(),
         }
@@ -69,6 +80,13 @@ impl Attachment {
     /// An image's width and height in pixels; 0 means unknown and is left out.
     pub fn dimensions(mut self, width: u32, height: u32) -> Self {
         self.dimensions = Some((width, height));
+        self
+    }
+
+    /// Audio and video as `m.audio` / `m.video` (clients play them in the timeline), not as
+    /// `m.file`.
+    pub fn playable(mut self) -> Self {
+        self.playable = true;
         self
     }
 
@@ -94,16 +112,22 @@ impl Attachment {
     /// upload). Transient failures are retried as sends are. Once per kind: a second room
     /// of the same kind gets the same source.
     pub async fn upload(&self, room: &Room) -> Result<MediaSource, matrix_sdk::Error> {
-        let encrypted = retry_request(room, || async {
-            Ok(room.latest_encryption_state().await?.is_encrypted())
-        })
-        .await?;
+        self.upload_with(room, Retry::default()).await
+    }
+
+    /// [`Self::upload`] with `retry`'s attempts (its deadline plus the upload's own timeout).
+    pub async fn upload_with(
+        &self,
+        room: &Room,
+        retry: Retry,
+    ) -> Result<MediaSource, matrix_sdk::Error> {
+        let encrypted = room.latest_encryption_state().await?.is_encrypted();
         let cell = if encrypted {
             &self.encrypted
         } else {
             &self.plain
         };
-        cell.get_or_try_init(|| retry_request(room, || self.upload_once(room, encrypted)))
+        cell.get_or_try_init(|| self.upload_once(room, encrypted, retry))
             .await
             .cloned()
     }
@@ -112,23 +136,37 @@ impl Attachment {
         &self,
         room: &Room,
         encrypted: bool,
+        retry: Retry,
     ) -> Result<MediaSource, matrix_sdk::Error> {
         let client = room.client();
-        if encrypted {
-            let mut reader = self.data.as_slice();
-            let file = client.upload_encrypted_file(&mut reader).await?;
-            Ok(MediaSource::Encrypted(Box::new(file)))
-        } else {
-            let response = client
-                .media()
-                .upload(&self.mime, self.data.clone(), None)
-                .await?;
-            Ok(MediaSource::Plain(response.content_uri))
-        }
+        let timeout = MIN_UPLOAD_TIMEOUT.max(Duration::from_secs(
+            self.data.len() as u64 / UPLOAD_BYTES_PER_SEC,
+        ));
+        let retry = retry.within(crate::send::DEADLINE + timeout);
+        let client = &client;
+        request(client, retry, |config| async move {
+            let config = config.timeout(timeout);
+            if encrypted {
+                let mut reader = self.data.as_slice();
+                let file = client
+                    .upload_encrypted_file(&mut reader)
+                    .with_request_config(config)
+                    .await?;
+                Ok(MediaSource::Encrypted(Box::new(file)))
+            } else {
+                let response = client
+                    .media()
+                    .upload(&self.mime, self.data.clone(), Some(config))
+                    .await?;
+                Ok(MediaSource::Plain(response.content_uri))
+            }
+        })
+        .await
     }
 
     /// The event for the uploaded file: `m.image` for an `image/*` type, `m.file` for
-    /// everything else, with `info` (MIME type, size, an image's width and height).
+    /// everything else (with [`Self::playable`], `m.audio` / `m.video` for audio and video),
+    /// with `info` (MIME type, size, an image's or a video's width and height).
     pub fn content(&self, source: MediaSource) -> RoomMessageEventContent {
         let (body, filename) = match &self.caption {
             Some(caption) => (caption.clone(), Some(self.file_name.clone())),
@@ -147,6 +185,25 @@ impl Attachment {
             content.filename = filename;
             content.info = Some(Box::new(info));
             MessageType::Image(content)
+        } else if self.playable && self.mime.type_() == mime::AUDIO {
+            let mut info = AudioInfo::new();
+            info.mimetype = mimetype;
+            info.size = size;
+            let mut content = AudioMessageEventContent::new(body, source);
+            content.filename = filename;
+            content.info = Some(Box::new(info));
+            MessageType::Audio(content)
+        } else if self.playable && self.mime.type_() == mime::VIDEO {
+            let (width, height) = self.dimensions.unwrap_or((0, 0));
+            let mut info = VideoInfo::new();
+            info.mimetype = mimetype;
+            info.size = size;
+            info.width = known(width.into());
+            info.height = known(height.into());
+            let mut content = VideoMessageEventContent::new(body, source);
+            content.filename = filename;
+            content.info = Some(Box::new(info));
+            MessageType::Video(content)
         } else {
             let mut info = FileInfo::new();
             info.mimetype = mimetype;
@@ -180,6 +237,9 @@ pub async fn upload(
 
 /// Upload `attachment` for `room` (see [`Attachment::upload`]) and post it, retried as
 /// [`crate::send::send_with_retry`] is.
+///
+/// Deprecated (kept for one phase): [`crate::send::post`] with
+/// [`crate::format::Message::file`].
 pub async fn send(room: &Room, attachment: &Attachment) -> Result<OwnedEventId, matrix_sdk::Error> {
     send_txn(room, attachment, &TransactionId::new()).await
 }
@@ -187,6 +247,9 @@ pub async fn send(room: &Room, attachment: &Attachment) -> Result<OwnedEventId, 
 /// [`send`] with a transaction ID chosen by the caller (see
 /// [`crate::send::send_with_retry_txn`]): a repeat after a restart uploads again but posts
 /// no second event.
+///
+/// Deprecated (kept for one phase): [`crate::send::post`] with
+/// [`crate::format::Message::file`] and a [`crate::send::SendKey`].
 pub async fn send_txn(
     room: &Room,
     attachment: &Attachment,
@@ -202,14 +265,17 @@ pub async fn send_txn(
 }
 
 /// [`send_txn`] for a bot that builds the event itself (a thread relation, its own `info`):
-/// `content` makes it from the source, for every attempt.
+/// `content` makes it from the source.
 ///
 /// Encryption can be switched on while the upload and its retries run, and the send encrypts
 /// the event by the room's state when it goes out: an encrypted event pointing at a file
-/// uploaded in plaintext. So the source is asked for again right before every attempt, from
+/// uploaded in plaintext. So the source is asked for again right before the send, from
 /// the state the send itself goes by: a room encrypted by now gets the file uploaded again,
 /// encrypted (cached like the first). Never the other way round, encryption is not switched
-/// off again.
+/// off again. (The SDK's retries repeat the request it made, with that source.)
+///
+/// Deprecated (kept for one phase): [`crate::send::post`] with
+/// [`crate::format::Message::content`] or [`crate::format::Message::file`].
 pub async fn send_content_txn<C>(
     room: &Room,
     attachment: &Attachment,
@@ -221,14 +287,8 @@ where
 {
     // The upload first, with its own retries; failing there is not a failed send.
     attachment.upload(room).await?;
-    retry_request(room, || async {
-        let source = attachment.upload(room).await?;
-        room.send(content(source))
-            .with_transaction_id(txn_id.to_owned())
-            .await
-            .map(|response| response.response.event_id)
-    })
-    .await
+    let source = attachment.upload(room).await?;
+    send_content(room, &content(source), txn_id, Retry::default()).await
 }
 
 #[cfg(test)]

@@ -1,38 +1,185 @@
-//! Sending messages: idempotent retries and thread replies.
+//! Sending: the one way a bot's messages, reactions, redactions and pins reach a room.
+//!
+//! * [`post`] sends a [`Message`] (text, notice, HTML, Markdown, a file, a reply, a thread
+//!   reply, an edit) under a [`SendKey`]; [`crate::reaction::react`], [`redact`],
+//!   [`crate::pins::apply`] and [`tell_admins`] are the other operations. Each returns the
+//!   event ID.
+//! * A [`SendKey`] names what is sent (job, occurrence; the room is added), and the
+//!   transaction ID comes from it: a send repeated after a crash or a restart is answered
+//!   with the event the homeserver already has instead of a second one.
+//! * One retry layer, the SDK's: the same request (so one transaction ID by construction)
+//!   repeated on transient failures, at most [`Retry`]'s attempts, all inside a deadline;
+//!   plus, with `trust = "cross_signed"`, one more try after accepting a changed identity.
+//! * [`Chat`] is the same as a trait over room IDs, for code a test runs against
+//!   [`crate::testing::FakeChat`]; [`MatrixChat`] is the real one.
+//!
+//! The functions of the earlier API ([`send_with_retry`], [`send_with_retry_txn`],
+//! [`send_until`], [`send_raw_with_retry_txn`], [`in_thread`], [`thread_root`]) stay for
+//! one phase and go through the same layer; new code uses the above.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::{
+    collections::HashSet,
+    fmt,
+    future::Future,
+    time::{Duration, Instant, SystemTime},
+};
 
 use matrix_sdk::{
+    config::RequestConfig,
     ruma::{
-        api::error::{ErrorKind, RetryAfter},
+        api::{
+            client::redact::redact_event,
+            error::{ErrorKind, RetryAfter},
+        },
         events::{
             relation::Thread,
             room::message::{OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent},
             MessageLikeEventContent,
         },
-        OwnedEventId, OwnedTransactionId, TransactionId,
+        EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, TransactionId,
+        UserId,
     },
-    Room,
+    Client, Room, RoomState,
 };
-use tokio::time::sleep;
-use tracing::warn;
 
-use crate::retry::Backoff;
+use crate::{admin::Admins, format::Message, pins::PinOutcome, pins::Pins};
 
-const MAX_ATTEMPTS: u32 = 4;
-const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Attempts of a send by default: the first and five more, 0.5 s, 1 s, 2 s, 4 s and 8 s
+/// apart (the SDK's backoff), about as long as the earlier four attempts took.
+pub const ATTEMPTS: usize = 6;
+/// How long a send may take by default, waits included: a `Retry-After` the server gives
+/// replaces the SDK's backoff without a cap, and a hung request takes its full timeout.
+pub const DEADLINE: Duration = Duration::from_secs(120);
+/// The longest single wait between two attempts the SDK makes (a server's `Retry-After`
+/// excepted).
+const MAX_DELAY: Duration = Duration::from_secs(30);
+/// Attempts of a send that runs until a deadline ([`Retry::until`]): the deadline ends it
+/// first. (The SDK itself stops after about 15 minutes of waiting in all.)
+const UNTIL_ATTEMPTS: usize = 1_000;
 
-/// Classify a failed request as retryable (408, 429 / `M_LIMIT_EXCEEDED`, 500, 502, 503, 504,
-/// 507, 520, network), with any server-suggested delay (`retry_after`). Also for requests
-/// other than sends: creating a room, inviting.
-pub fn classify_error(error: &matrix_sdk::Error) -> (bool, Option<Duration>) {
-    classify_send_error(error)
+/// How long a send keeps trying: at most a number of attempts (HTTP requests), within a
+/// deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    attempts: usize,
+    deadline: Deadline,
 }
 
-/// Classify a send failure as retryable, with any server-suggested delay
-/// (`M_LIMIT_EXCEEDED`'s `retry_after`).
-fn classify_send_error(error: &matrix_sdk::Error) -> (bool, Option<Duration>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Deadline {
+    After(Duration),
+    At(Instant),
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            attempts: ATTEMPTS,
+            deadline: Deadline::After(DEADLINE),
+        }
+    }
+}
+
+impl Retry {
+    /// At most `attempts` HTTP requests (at least one).
+    pub fn attempts(mut self, attempts: usize) -> Self {
+        self.attempts = attempts.max(1);
+        self
+    }
+
+    /// Given up after `deadline`, counted from the start of the send.
+    pub fn within(mut self, deadline: Duration) -> Self {
+        self.deadline = Deadline::After(deadline);
+        self
+    }
+
+    /// Transient failures (a homeserver restart, a network outage) retried until `deadline`,
+    /// for a post that must not get lost in a short outage but makes no sense later. The first
+    /// attempt is made even past the deadline: callers decide beforehand whether to send.
+    pub fn until(deadline: Instant) -> Self {
+        Self {
+            attempts: UNTIL_ATTEMPTS,
+            deadline: Deadline::At(deadline),
+        }
+    }
+
+    /// The most HTTP requests a send makes.
+    pub fn limit(&self) -> usize {
+        self.attempts
+    }
+
+    /// The attempts and the instant the send is given up at, from now; a deadline already
+    /// past leaves one attempt (and the request's own timeout).
+    fn plan(&self) -> (usize, Option<Instant>) {
+        let now = Instant::now();
+        let at = match self.deadline {
+            Deadline::After(after) => now + after,
+            Deadline::At(at) => at,
+        };
+        if at <= now {
+            (1, None)
+        } else {
+            (self.attempts, Some(at))
+        }
+    }
+}
+
+/// The client's request settings (timeout) with `attempts` and the longest wait between them.
+fn request_config(client: &Client, attempts: usize) -> RequestConfig {
+    client
+        .request_config()
+        .retry_limit(attempts)
+        .max_retry_time(MAX_DELAY)
+}
+
+/// A send that did not finish before its deadline ([`Retry`]); in
+/// `matrix_sdk::Error::UnknownError`. Transient: the homeserver may have it by now, and a
+/// repeat with the same [`SendKey`] does not post twice.
+#[derive(Debug)]
+pub struct DeadlinePassed;
+
+impl fmt::Display for DeadlinePassed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the send did not finish before its deadline")
+    }
+}
+
+impl std::error::Error for DeadlinePassed {}
+
+/// The bot is not in the room a send was for (in `matrix_sdk::Error::UnknownError`).
+#[derive(Debug)]
+pub struct NotInRoom(pub OwnedRoomId);
+
+impl fmt::Display for NotInRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "not in room {}", self.0)
+    }
+}
+
+impl std::error::Error for NotInRoom {}
+
+/// The error of a send that ran out of time ([`DeadlinePassed`]).
+pub fn deadline_passed() -> matrix_sdk::Error {
+    matrix_sdk::Error::UnknownError(Box::new(DeadlinePassed))
+}
+
+/// The error of a send into a room the bot is not in ([`NotInRoom`]).
+pub fn not_in_room(room: &RoomId) -> matrix_sdk::Error {
+    matrix_sdk::Error::UnknownError(Box::new(NotInRoom(room.to_owned())))
+}
+
+/// Whether `error` is a send that ran out of time ([`DeadlinePassed`]).
+pub fn is_deadline(error: &matrix_sdk::Error) -> bool {
+    matches!(error, matrix_sdk::Error::UnknownError(e) if e.is::<DeadlinePassed>())
+}
+
+/// Classify a failed request as retryable (408, 429 / `M_LIMIT_EXCEEDED`, 500, 502, 503, 504,
+/// 507, 520, network, a send past its deadline), with any server-suggested delay
+/// (`retry_after`). Also for requests other than sends: creating a room, inviting.
+pub fn classify_error(error: &matrix_sdk::Error) -> (bool, Option<Duration>) {
+    if is_deadline(error) {
+        return (true, None);
+    }
     let matrix_sdk::Error::Http(http_error) = error else {
         // Serialization, crypto or store errors are not known to be transient.
         return (false, None);
@@ -60,16 +207,142 @@ pub(crate) fn is_transient_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 507 | 520)
 }
 
-/// Send `content`, retrying transient failures ([`classify_error`]).
-///
-/// Every attempt reuses one transaction ID: `PUT /send/{type}/{txnId}` is
-/// idempotent, so a retry after a lost *response* returns the original event
-/// instead of posting a duplicate.
-pub async fn send_with_retry<C>(room: &Room, content: C) -> Result<OwnedEventId, matrix_sdk::Error>
-where
-    C: MessageLikeEventContent + Clone,
-{
-    send_with_retry_txn(room, content, &TransactionId::new()).await
+// ── Send keys ───────────────────────────────────────────────────────────────
+
+/// What a send is the occurrence of: a counter, the event it answers, an ID from the bot's
+/// state. Deliberately not made from a string: a key built from what a message says
+/// swallows the next message that says the same (the homeserver answers a known transaction
+/// ID with the old event); [`Occurrence::id`] says out loud that a string is an identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Occurrence(String);
+
+impl Occurrence {
+    /// An identifier the bot keeps (a slot key, a meeting's ID, a date): never the text of a
+    /// message, a person's words, or a value from a feed.
+    pub fn id(id: impl fmt::Display) -> Self {
+        Self(id.to_string())
+    }
+}
+
+macro_rules! occurrence_from_number {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Occurrence {
+            fn from(n: $t) -> Self {
+                Self(n.to_string())
+            }
+        }
+    )*};
+}
+occurrence_from_number!(u8, u16, u32, u64, usize, i32, i64);
+
+impl From<&'static str> for Occurrence {
+    /// A name in the bot's code (`"closed"`, `"seed"`): a string literal, never text put
+    /// together at run time.
+    fn from(name: &'static str) -> Self {
+        Self(name.to_owned())
+    }
+}
+
+impl From<&EventId> for Occurrence {
+    /// The event a send answers or follows.
+    fn from(event: &EventId) -> Self {
+        Self(event.to_string())
+    }
+}
+
+impl From<&OwnedEventId> for Occurrence {
+    fn from(event: &OwnedEventId) -> Self {
+        Self(event.to_string())
+    }
+}
+
+impl From<OwnedEventId> for Occurrence {
+    fn from(event: OwnedEventId) -> Self {
+        Self(event.to_string())
+    }
+}
+
+impl From<&UserId> for Occurrence {
+    /// The person a send is for (a direct message of a job that runs once per person).
+    fn from(user: &UserId) -> Self {
+        Self(user.to_string())
+    }
+}
+
+/// The name of a send, and so its transaction ID in each room ([`SendKey::txn_in`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SendKey(Key);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Named {
+        job: &'static str,
+        occurrence: String,
+    },
+    Fresh(String),
+    Stored(OwnedTransactionId),
+    /// A key made at run time by [`crate::schedule`] (job and slot): `txn_for("{key}:{room}")`.
+    #[cfg(feature = "schedule")]
+    Slot(String),
+}
+
+impl SendKey {
+    /// The send of `job` (the bot's name for it, e.g. `"calendar:daily"`) for `occurrence`.
+    /// In a room it is `txn_for("{job}:{occurrence}:{room}")`, the scheme the bots used with
+    /// [`txn_for`] already.
+    pub fn new(job: &'static str, occurrence: impl Into<Occurrence>) -> Self {
+        Self(Key::Named {
+            job,
+            occurrence: occurrence.into().0,
+        })
+    }
+
+    /// A send nobody repeats (an answer to a command): a random ID, the same for every retry
+    /// of this send, different per room.
+    pub fn fresh() -> Self {
+        Self(Key::Fresh(TransactionId::new().to_string()))
+    }
+
+    /// A transaction ID the bot keeps itself (an outbox row) or used before in another
+    /// format, as it is (the room is not added). Keeps a send started before an update from
+    /// being posted twice after it.
+    pub fn stored(txn: impl Into<OwnedTransactionId>) -> Self {
+        Self(Key::Stored(txn.into()))
+    }
+
+    /// The send of a scheduled job's slot under `key` (job and slot, see
+    /// [`crate::schedule::post`]): `txn_for("{key}:{room}")`.
+    #[cfg(feature = "schedule")]
+    pub(crate) fn slot(key: &str) -> Self {
+        Self(Key::Slot(key.to_owned()))
+    }
+
+    /// A send that belongs to this one (a button under the message, its edit): its own key,
+    /// made from this one and `part`. For a stored ID: `"{txn}-{part}"`.
+    pub fn part(&self, part: impl Into<Occurrence>) -> Self {
+        let part = part.into().0;
+        Self(match &self.0 {
+            Key::Named { job, occurrence } => Key::Named {
+                job,
+                occurrence: format!("{occurrence}/{part}"),
+            },
+            Key::Fresh(base) => Key::Fresh(format!("{base}/{part}")),
+            Key::Stored(txn) => Key::Stored(format!("{txn}-{part}").into()),
+            #[cfg(feature = "schedule")]
+            Key::Slot(key) => Key::Slot(format!("{key}/{part}")),
+        })
+    }
+
+    /// The transaction ID of this send in `room`.
+    pub fn txn_in(&self, room: &RoomId) -> OwnedTransactionId {
+        match &self.0 {
+            Key::Named { job, occurrence } => txn_for(&format!("{job}:{occurrence}:{room}")),
+            Key::Fresh(base) => txn_for(&format!("fresh:{base}:{room}")),
+            Key::Stored(txn) => txn.clone(),
+            #[cfg(feature = "schedule")]
+            Key::Slot(key) => txn_for(&format!("{key}:{room}")),
+        }
+    }
 }
 
 /// A transaction ID derived from `key`: the same key gives the same ID, so a
@@ -77,7 +350,7 @@ where
 /// ledger runs again) is answered with the first event instead of a second
 /// post. tuwunel remembers transaction IDs per device for good, so the key
 /// must name the occurrence (job, date or slot, room), never only the
-/// content: a key that comes back later swallows the new message.
+/// content: a key that comes back later swallows the new message. [`SendKey`] does this.
 pub fn txn_for(key: &str) -> OwnedTransactionId {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(key.as_bytes());
@@ -85,12 +358,410 @@ pub fn txn_for(key: &str) -> OwnedTransactionId {
     OwnedTransactionId::from(format!("mxbot-{hex}"))
 }
 
+// ── The one retry layer ─────────────────────────────────────────────────────
+
+/// Run `send` within the deadline `at` (none: as long as it takes).
+async fn within<T>(
+    at: Option<Instant>,
+    send: impl Future<Output = Result<T, matrix_sdk::Error>>,
+) -> Result<T, matrix_sdk::Error> {
+    match at {
+        Some(at) => tokio::time::timeout_at(at.into(), send)
+            .await
+            .unwrap_or_else(|_| Err(deadline_passed())),
+        None => send.await,
+    }
+}
+
+/// `trust = "cross_signed"`: someone's identity changed and the watcher has not caught up
+/// yet. Whether it was accepted now (then the send is tried once more).
+async fn accepted_changed_identity(room: &Room, error: &matrix_sdk::Error) -> bool {
+    match crate::trust::changed_identities(error) {
+        Some(users) if crate::trust::follows_new_identities() => {
+            crate::trust::accept_new_identities(&room.client(), users).await
+        }
+        _ => false,
+    }
+}
+
+/// Send `content` of `event_type` with `txn`: the SDK repeats the same request on transient
+/// failures, at most `retry`'s attempts, all within its deadline.
+pub(crate) async fn send_json(
+    room: &Room,
+    event_type: &str,
+    content: &serde_json::Value,
+    txn: &TransactionId,
+    retry: Retry,
+) -> Result<OwnedEventId, matrix_sdk::Error> {
+    let (attempts, at) = retry.plan();
+    let config = request_config(&room.client(), attempts);
+    within(at, async {
+        let mut accepted = false;
+        loop {
+            let sent = room
+                .send_raw(event_type, content.clone())
+                .with_transaction_id(txn)
+                .with_request_config(config)
+                .await;
+            match sent {
+                Ok(sent) => return Ok(sent.response.event_id),
+                Err(error) => {
+                    if !accepted && accepted_changed_identity(room, &error).await {
+                        accepted = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    })
+    .await
+}
+
+/// Send any message-like `content` with `txn` ([`send_json`]).
+pub(crate) async fn send_content<C>(
+    room: &Room,
+    content: &C,
+    txn: &TransactionId,
+    retry: Retry,
+) -> Result<OwnedEventId, matrix_sdk::Error>
+where
+    C: MessageLikeEventContent,
+{
+    let event_type = content.event_type().to_string();
+    let json = serde_json::to_value(content)?;
+    send_json(room, &event_type, &json, txn, retry).await
+}
+
+/// Run another request on the room's behalf (a state event, an upload) with `retry`'s
+/// attempts and deadline: `request` gets the request settings to use.
+pub(crate) async fn request<T, F, Fut>(
+    client: &Client,
+    retry: Retry,
+    request: F,
+) -> Result<T, matrix_sdk::Error>
+where
+    F: FnOnce(RequestConfig) -> Fut,
+    Fut: Future<Output = Result<T, matrix_sdk::Error>>,
+{
+    let (attempts, at) = retry.plan();
+    within(at, request(request_config(client, attempts))).await
+}
+
+// ── Operations ──────────────────────────────────────────────────────────────
+
+/// Send `message` into `room` under `key` ([`Retry::default`]). A file is uploaded first
+/// (once per kind, see [`crate::media::Attachment::upload`]).
+pub async fn post(
+    room: &Room,
+    message: &Message,
+    key: &SendKey,
+) -> Result<OwnedEventId, matrix_sdk::Error> {
+    post_with(room, message, key, Retry::default()).await
+}
+
+/// [`post`] with `retry`.
+pub async fn post_with(
+    room: &Room,
+    message: &Message,
+    key: &SendKey,
+    retry: Retry,
+) -> Result<OwnedEventId, matrix_sdk::Error> {
+    let txn = key.txn_in(room.room_id());
+    let source = match message.attachment() {
+        Some(file) => {
+            // The upload first, with its own attempts; failing there is not a failed send.
+            file.upload_with(room, retry).await?;
+            // Asked again right before the send, from the state the send goes by: a room
+            // encrypted during the upload gets the file again, encrypted.
+            Some(file.upload_with(room, retry).await?)
+        }
+        None => None,
+    };
+    send_json(
+        room,
+        "m.room.message",
+        &message.to_json(source),
+        &txn,
+        retry,
+    )
+    .await
+}
+
+/// Redact `event` (with `reason`, shown to people) under `key`; the redaction's event ID.
+pub async fn redact(
+    room: &Room,
+    event: &EventId,
+    reason: Option<&str>,
+    key: &SendKey,
+) -> Result<OwnedEventId, matrix_sdk::Error> {
+    redact_with(room, event, reason, key, Retry::default()).await
+}
+
+/// [`redact`] with `retry`.
+pub async fn redact_with(
+    room: &Room,
+    event: &EventId,
+    reason: Option<&str>,
+    key: &SendKey,
+    retry: Retry,
+) -> Result<OwnedEventId, matrix_sdk::Error> {
+    let mut request = redact_event::v3::Request::new(
+        room.room_id().to_owned(),
+        event.to_owned(),
+        key.txn_in(room.room_id()),
+    );
+    request.reason = reason.map(str::to_owned);
+    let client = room.client();
+    self::request(&room.client(), retry, |config| async move {
+        Ok(client
+            .send(request)
+            .with_request_config(config)
+            .await?
+            .event_id)
+    })
+    .await
+}
+
+/// The bot's direct chats with `admins` (joined, nobody else in them).
+pub fn admin_rooms(client: &Client, admins: &HashSet<OwnedUserId>) -> Vec<Room> {
+    client
+        .joined_rooms()
+        .into_iter()
+        .filter(|room| crate::rooms::admin_dm_partner(room, admins).is_some())
+        .collect()
+}
+
+/// `message` into each of the bot's direct chats with `admins`, under `key` (a transaction
+/// ID per room). The rooms it went into with the event IDs; an error when it went into none
+/// (no admin has a direct chat with the bot, or every send failed: the last error).
+pub async fn tell_admins(
+    client: &Client,
+    admins: &HashSet<OwnedUserId>,
+    message: &Message,
+    key: &SendKey,
+) -> Result<Vec<(OwnedRoomId, OwnedEventId)>, matrix_sdk::Error> {
+    let rooms = admin_rooms(client, admins);
+    let mut sent = Vec::new();
+    let mut last = None;
+    for room in &rooms {
+        match post(room, message, key).await {
+            Ok(event) => sent.push((room.room_id().to_owned(), event)),
+            Err(error) => {
+                tracing::warn!(room_id = %room.room_id(), %error, "A notice to an admin failed");
+                last = Some(error);
+            }
+        }
+    }
+    match (sent.is_empty(), last) {
+        (false, _) => Ok(sent),
+        (true, Some(error)) => Err(error),
+        (true, None) => Err(matrix_sdk::Error::UnknownError(
+            "no admin has a direct chat with the bot".into(),
+        )),
+    }
+}
+
+// ── The port as a trait ─────────────────────────────────────────────────────
+
+/// The operations of this module over room IDs, for code that a test runs against
+/// [`crate::testing::FakeChat`] instead of a homeserver. [`MatrixChat`] is the real one.
+pub trait Chat: Send + Sync {
+    /// [`post_with`] into `room`.
+    fn post_with(
+        &self,
+        room: &RoomId,
+        message: &Message,
+        key: &SendKey,
+        retry: Retry,
+    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send;
+
+    /// A reaction `reaction` to `target` ([`crate::reaction::react`]).
+    fn react(
+        &self,
+        room: &RoomId,
+        target: &EventId,
+        reaction: &str,
+        key: &SendKey,
+    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send;
+
+    /// [`redact`] in `room`.
+    fn redact(
+        &self,
+        room: &RoomId,
+        event: &EventId,
+        reason: Option<&str>,
+        key: &SendKey,
+    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send;
+
+    /// [`crate::pins::apply`] in `room`.
+    fn set_pins(
+        &self,
+        room: &RoomId,
+        change: &Pins,
+    ) -> impl Future<Output = Result<PinOutcome, matrix_sdk::Error>> + Send;
+
+    /// [`tell_admins`].
+    fn tell_admins(
+        &self,
+        message: &Message,
+        key: &SendKey,
+    ) -> impl Future<Output = Result<Vec<(OwnedRoomId, OwnedEventId)>, matrix_sdk::Error>> + Send;
+
+    /// [`post`] into `room`.
+    fn post(
+        &self,
+        room: &RoomId,
+        message: &Message,
+        key: &SendKey,
+    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send {
+        self.post_with(room, message, key, Retry::default())
+    }
+
+    /// Take back the bot's reaction `reaction` (its event ID): a redaction.
+    fn unreact(
+        &self,
+        room: &RoomId,
+        reaction: &EventId,
+        key: &SendKey,
+    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send {
+        self.redact(room, reaction, None, key)
+    }
+
+    /// Pin `event` (last, after what is pinned now).
+    fn pin(
+        &self,
+        room: &RoomId,
+        event: &EventId,
+    ) -> impl Future<Output = Result<PinOutcome, matrix_sdk::Error>> + Send {
+        async move { self.set_pins(room, &Pins::new().pin(event)).await }
+    }
+
+    /// Unpin `event`.
+    fn unpin(
+        &self,
+        room: &RoomId,
+        event: &EventId,
+    ) -> impl Future<Output = Result<PinOutcome, matrix_sdk::Error>> + Send {
+        async move { self.set_pins(room, &Pins::new().unpin([event])).await }
+    }
+
+    /// Reaction buttons `keys` under `target`, one after the other, the n-th under
+    /// `key.part(n)`; each one's result (best effort: one that fails does not stop the next).
+    fn buttons<K: AsRef<str> + Sync>(
+        &self,
+        room: &RoomId,
+        target: &EventId,
+        keys: &[K],
+        key: &SendKey,
+    ) -> impl Future<Output = Vec<Result<OwnedEventId, matrix_sdk::Error>>> + Send {
+        async move {
+            let mut sent = Vec::with_capacity(keys.len());
+            for (n, button) in keys.iter().enumerate() {
+                sent.push(
+                    self.react(room, target, button.as_ref(), &key.part(n))
+                        .await,
+                );
+            }
+            sent
+        }
+    }
+}
+
+/// [`Chat`] on a homeserver: the bot's client and its admins.
+#[derive(Clone, Debug)]
+pub struct MatrixChat {
+    client: Client,
+    admins: Admins,
+}
+
+impl MatrixChat {
+    pub fn new(client: Client, admins: Admins) -> Self {
+        Self { client, admins }
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// `room` if the bot is in it.
+    pub fn joined(&self, room: &RoomId) -> Result<Room, matrix_sdk::Error> {
+        self.client
+            .get_room(room)
+            .filter(|r| r.state() == RoomState::Joined)
+            .ok_or_else(|| not_in_room(room))
+    }
+}
+
+impl Chat for MatrixChat {
+    async fn post_with(
+        &self,
+        room: &RoomId,
+        message: &Message,
+        key: &SendKey,
+        retry: Retry,
+    ) -> Result<OwnedEventId, matrix_sdk::Error> {
+        post_with(&self.joined(room)?, message, key, retry).await
+    }
+
+    async fn react(
+        &self,
+        room: &RoomId,
+        target: &EventId,
+        reaction: &str,
+        key: &SendKey,
+    ) -> Result<OwnedEventId, matrix_sdk::Error> {
+        crate::reaction::react(&self.joined(room)?, target, reaction, key).await
+    }
+
+    async fn redact(
+        &self,
+        room: &RoomId,
+        event: &EventId,
+        reason: Option<&str>,
+        key: &SendKey,
+    ) -> Result<OwnedEventId, matrix_sdk::Error> {
+        redact(&self.joined(room)?, event, reason, key).await
+    }
+
+    async fn set_pins(
+        &self,
+        room: &RoomId,
+        change: &Pins,
+    ) -> Result<PinOutcome, matrix_sdk::Error> {
+        crate::pins::apply(&self.joined(room)?, change).await
+    }
+
+    async fn tell_admins(
+        &self,
+        message: &Message,
+        key: &SendKey,
+    ) -> Result<Vec<(OwnedRoomId, OwnedEventId)>, matrix_sdk::Error> {
+        tell_admins(&self.client, &self.admins.current(), message, key).await
+    }
+}
+
+// ── The earlier API (one phase) ─────────────────────────────────────────────
+
+/// Send `content`, retrying transient failures ([`classify_error`]).
+///
+/// Every attempt reuses one transaction ID: `PUT /send/{type}/{txnId}` is
+/// idempotent, so a retry after a lost *response* returns the original event
+/// instead of posting a duplicate.
+///
+/// Deprecated (kept for one phase): [`post`] with a [`Message`] and [`SendKey::fresh`].
+pub async fn send_with_retry<C>(room: &Room, content: C) -> Result<OwnedEventId, matrix_sdk::Error>
+where
+    C: MessageLikeEventContent + Clone,
+{
+    send_content(room, &content, &TransactionId::new(), Retry::default()).await
+}
+
 /// [`send_with_retry_txn`] that keeps retrying transient failures (a
-/// homeserver restart, a network outage) until `deadline` instead of four
-/// attempts, with the same transaction ID throughout. For posts that must
-/// not get lost in a short outage; the deadline keeps a late post from
-/// arriving when it no longer makes sense. The first attempt is always made,
-/// even past the deadline: callers decide beforehand whether to send at all.
+/// homeserver restart, a network outage) until `deadline` ([`Retry::until`]), with the same
+/// transaction ID throughout. The first attempt is always made, even past the deadline.
+///
+/// Deprecated (kept for one phase): [`post_with`] with [`Retry::until`].
 pub async fn send_until<C>(
     room: &Room,
     content: C,
@@ -100,13 +771,7 @@ pub async fn send_until<C>(
 where
     C: MessageLikeEventContent + Clone,
 {
-    retry_send_limited(room, Limit::Until(deadline), || async {
-        room.send(content.clone())
-            .with_transaction_id(txn_id.to_owned())
-            .await
-            .map(|response| response.response.event_id)
-    })
-    .await
+    send_content(room, &content, txn_id, Retry::until(deadline)).await
 }
 
 /// [`send_with_retry`] with a transaction ID chosen (and stored) by the
@@ -114,6 +779,9 @@ where
 /// logical message after a restart without posting it twice, as long as
 /// the homeserver still remembers the ID. Never reuse an ID for a
 /// different message.
+///
+/// Deprecated (kept for one phase): [`post`] with a [`SendKey`] ([`SendKey::stored`] for an
+/// ID the bot keeps).
 pub async fn send_with_retry_txn<C>(
     room: &Room,
     content: C,
@@ -122,140 +790,25 @@ pub async fn send_with_retry_txn<C>(
 where
     C: MessageLikeEventContent + Clone,
 {
-    retry_send(room, || async {
-        room.send(content.clone())
-            .with_transaction_id(txn_id.to_owned())
-            .await
-            .map(|response| response.response.event_id)
-    })
-    .await
+    send_content(room, &content, txn_id, Retry::default()).await
 }
 
 /// [`send_with_retry_txn`] for raw JSON content, e.g. a message that
 /// carries an extra field of the bot's own.
+///
+/// Deprecated (kept for one phase): [`post`] with [`Message::field`].
 pub async fn send_raw_with_retry_txn(
     room: &Room,
     event_type: &str,
     content: serde_json::Value,
     txn_id: &TransactionId,
 ) -> Result<OwnedEventId, matrix_sdk::Error> {
-    retry_send(room, || async {
-        room.send_raw(event_type, content.clone())
-            .with_transaction_id(txn_id)
-            .await
-            .map(|response| response.response.event_id)
-    })
-    .await
-}
-
-/// How long [`retry_send_limited`] keeps trying.
-#[derive(Clone, Copy, Debug)]
-enum Limit {
-    Attempts(u32),
-    Until(Instant),
-}
-
-impl Limit {
-    /// Whether another attempt may start after waiting `delay` (attempts so far: `attempt`).
-    fn allows(self, attempt: u32, delay: Duration) -> bool {
-        match self {
-            Limit::Attempts(max) => attempt < max,
-            Limit::Until(deadline) => Instant::now() + delay < deadline,
-        }
-    }
-}
-
-/// Run one send attempt after another until it succeeds, fails
-/// permanently, or [`MAX_ATTEMPTS`] are used up.
-async fn retry_send<F, Fut>(room: &Room, attempt_send: F) -> Result<OwnedEventId, matrix_sdk::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<OwnedEventId, matrix_sdk::Error>>,
-{
-    retry_send_limited(room, Limit::Attempts(MAX_ATTEMPTS), attempt_send).await
-}
-
-/// [`retry_send`] for another request on the room's behalf (a media upload): the same
-/// attempts, backoff and classification of errors.
-pub(crate) async fn retry_request<T, F, Fut>(
-    room: &Room,
-    attempt: F,
-) -> Result<T, matrix_sdk::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, matrix_sdk::Error>>,
-{
-    retry_send_limited(room, Limit::Attempts(MAX_ATTEMPTS), attempt).await
-}
-
-/// [`retry_send`] with the limit given.
-async fn retry_send_limited<T, F, Fut>(
-    room: &Room,
-    limit: Limit,
-    attempt_send: F,
-) -> Result<T, matrix_sdk::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, matrix_sdk::Error>>,
-{
-    retry_with_backoff(
-        room,
-        limit,
-        Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF),
-        attempt_send,
-    )
-    .await
-}
-
-/// [`retry_send_limited`] with the backoff given.
-async fn retry_with_backoff<T, F, Fut>(
-    room: &Room,
-    limit: Limit,
-    mut backoff: Backoff,
-    mut attempt_send: F,
-) -> Result<T, matrix_sdk::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, matrix_sdk::Error>>,
-{
-    let mut attempt = 1;
-    let mut accepted = false;
-    loop {
-        match attempt_send().await {
-            Ok(done) => return Ok(done),
-            Err(error) => {
-                // `trust = "cross_signed"`: someone's identity changed and the
-                // watcher hasn't caught up yet. Accept it, then once more.
-                if let Some(users) = crate::trust::changed_identities(&error) {
-                    if !accepted
-                        && crate::trust::follows_new_identities()
-                        && crate::trust::accept_new_identities(&room.client(), users).await
-                    {
-                        accepted = true;
-                        continue;
-                    }
-                }
-                let (retryable, retry_after) = classify_send_error(&error);
-                let delay = retry_after
-                    .unwrap_or_else(|| backoff.next_delay())
-                    .min(MAX_BACKOFF);
-                if !retryable || !limit.allows(attempt, delay) {
-                    return Err(error);
-                }
-                warn!(
-                    room_id = %room.room_id(),
-                    attempt,
-                    %error,
-                    "Matrix send failed transiently; retrying in {delay:?}"
-                );
-                sleep(delay).await;
-                attempt += 1;
-            }
-        }
-    }
+    send_json(room, event_type, &content, txn_id, Retry::default()).await
 }
 
 /// The thread root to answer `event` in: its own thread root, or itself.
+///
+/// Deprecated (kept for one phase): [`Message::answer_in_thread`].
 pub fn thread_root(event: &OriginalSyncRoomMessageEvent) -> OwnedEventId {
     match &event.content.relates_to {
         Some(Relation::Thread(thread)) => thread.event_id.clone(),
@@ -264,6 +817,8 @@ pub fn thread_root(event: &OriginalSyncRoomMessageEvent) -> OwnedEventId {
 }
 
 /// Make `content` a thread reply quoting `reply_to` under `root`.
+///
+/// Deprecated (kept for one phase): [`Message::thread_reply`].
 pub fn in_thread(
     mut content: RoomMessageEventContent,
     root: OwnedEventId,
@@ -274,212 +829,4 @@ pub fn in_thread(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_same_key_gives_the_same_transaction_id() {
-        let a = txn_for("calendar:daily:2026-10-30:!room:house.org");
-        assert_eq!(a, txn_for("calendar:daily:2026-10-30:!room:house.org"));
-        assert_ne!(a, txn_for("calendar:daily:2026-10-31:!room:house.org"));
-        assert!(
-            a.as_str().starts_with("mxbot-") && a.as_str().len() == 38,
-            "{a}"
-        );
-        assert!(a
-            .as_str()
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-'));
-    }
-
-    #[test]
-    fn a_limit_by_attempts_or_by_deadline() {
-        assert!(Limit::Attempts(4).allows(3, Duration::from_secs(30)));
-        assert!(!Limit::Attempts(4).allows(4, Duration::ZERO));
-        let soon = Instant::now() + Duration::from_secs(10);
-        assert!(Limit::Until(soon).allows(99, Duration::from_secs(1)));
-        assert!(!Limit::Until(soon).allows(1, Duration::from_secs(30)));
-    }
-
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    use matrix_sdk::{
-        config::RequestConfig,
-        ruma::{event_id, room_id, user_id},
-    };
-    use matrix_sdk_crypto::{OlmError, SessionRecipientCollectionError};
-    use serde_json::json;
-
-    use crate::testing::{matrix_error, wiremock::ResponseTemplate, MatrixMockServer};
-
-    /// A joined, unencrypted room on a mock server, with a client that does not retry by itself:
-    /// what is retried here is this module's doing.
-    async fn joined_room(server: &MatrixMockServer, timeout: Option<Duration>) -> Room {
-        let mut config = RequestConfig::new().disable_retry();
-        if let Some(timeout) = timeout {
-            config = config.timeout(timeout);
-        }
-        let client = server
-            .client_builder()
-            .on_builder(|builder| builder.request_config(config))
-            .build()
-            .await;
-        server.mock_room_state_encryption().plain().mount().await;
-        server
-            .sync_joined_room(&client, room_id!("!room:example.org"))
-            .await
-    }
-
-    /// The paths of the message sends the server received.
-    async fn sends(server: &MatrixMockServer) -> Vec<String> {
-        server
-            .server()
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(|r| r.url.path().to_owned())
-            .filter(|path| path.contains("/send/m.room.message/"))
-            .collect()
-    }
-
-    fn text() -> RoomMessageEventContent {
-        RoomMessageEventContent::text_plain("hello")
-    }
-
-    #[tokio::test]
-    async fn a_rate_limited_send_waits_and_succeeds_with_the_same_transaction_id() {
-        let server = MatrixMockServer::new().await;
-        let room = joined_room(&server, None).await;
-        server
-            .mock_room_send()
-            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
-                "errcode": "M_LIMIT_EXCEEDED",
-                "error": "Too many requests",
-                "retry_after_ms": 20,
-            })))
-            .up_to_n_times(1)
-            .mount()
-            .await;
-        server
-            .mock_room_send()
-            .ok(event_id!("$sent:example.org"))
-            .mount()
-            .await;
-
-        let txn = txn_for("rate limited");
-        let event = send_with_retry_txn(&room, text(), &txn).await.unwrap();
-        assert_eq!(event, event_id!("$sent:example.org"));
-        let sends = sends(&server).await;
-        assert_eq!(sends.len(), 2, "{sends:?}");
-        assert!(
-            sends.iter().all(|path| path.ends_with(txn.as_str())),
-            "one transaction ID: {sends:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_refused_send_is_not_retried() {
-        let server = MatrixMockServer::new().await;
-        let room = joined_room(&server, None).await;
-        server
-            .mock_room_send()
-            .respond_with(matrix_error(403, "M_FORBIDDEN"))
-            .mount()
-            .await;
-
-        let error = send_with_retry(&room, text()).await.unwrap_err();
-        assert_eq!(
-            error.as_client_api_error().map(|e| e.status_code.as_u16()),
-            Some(403),
-            "{error}"
-        );
-        assert_eq!(sends(&server).await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_network_error_is_retried_until_the_attempts_are_used_up() {
-        let server = MatrixMockServer::new().await;
-        let room = joined_room(&server, Some(Duration::from_millis(200))).await;
-        // no answer in time: the client gives up on each request (a network error)
-        server
-            .mock_room_send()
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
-            .mount()
-            .await;
-
-        let txn = txn_for("network down");
-        let fast = Backoff::new(Duration::from_millis(10), Duration::from_millis(20));
-        let error = retry_with_backoff(&room, Limit::Attempts(MAX_ATTEMPTS), fast, || async {
-            room.send(text())
-                .with_transaction_id(txn.clone())
-                .await
-                .map(|response| response.response.event_id)
-        })
-        .await
-        .unwrap_err();
-        assert!(error.as_client_api_error().is_none(), "{error}");
-        let sends = sends(&server).await;
-        assert_eq!(sends.len(), MAX_ATTEMPTS as usize, "{sends:?}");
-        assert!(sends.iter().all(|path| path.ends_with(txn.as_str())));
-    }
-
-    #[tokio::test]
-    async fn a_changed_identity_nobody_can_accept_ends_the_send() {
-        // The identity-change path: the error names someone whose identity the bot knows no
-        // violation of (here: no identity at all), so there is nothing to accept and the send
-        // is not repeated. (Accepting a real changed identity needs two cross-signed clients.)
-        let server = MatrixMockServer::new().await;
-        let room = joined_room(&server, None).await;
-        let attempts = AtomicU32::new(0);
-        let error = retry_with_backoff(
-            &room,
-            Limit::Attempts(MAX_ATTEMPTS),
-            Backoff::new(Duration::from_millis(10), Duration::from_millis(20)),
-            || async {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                Err::<OwnedEventId, _>(matrix_sdk::Error::from(
-                    OlmError::SessionRecipientCollectionError(
-                        SessionRecipientCollectionError::VerifiedUserChangedIdentity(vec![
-                            user_id!("@someone:example.org").to_owned(),
-                        ]),
-                    ),
-                ))
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(crate::trust::changed_identities(&error).is_some());
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn only_the_statuses_a_server_gets_over_are_retried() {
-        for (status, sent) in [(408, 2), (520, 2), (501, 1), (505, 1)] {
-            let server = MatrixMockServer::new().await;
-            let room = joined_room(&server, None).await;
-            server
-                .mock_room_send()
-                .respond_with(ResponseTemplate::new(status))
-                .up_to_n_times(1)
-                .mount()
-                .await;
-            server
-                .mock_room_send()
-                .ok(event_id!("$sent:example.org"))
-                .mount()
-                .await;
-            let fast = Backoff::new(Duration::from_millis(10), Duration::from_millis(20));
-            let txn = txn_for("status");
-            let result = retry_with_backoff(&room, Limit::Attempts(MAX_ATTEMPTS), fast, || async {
-                room.send(text())
-                    .with_transaction_id(txn.clone())
-                    .await
-                    .map(|response| response.response.event_id)
-            })
-            .await;
-            assert_eq!(sends(&server).await.len(), sent, "status {status}");
-            assert_eq!(result.is_ok(), sent == 2, "status {status}");
-        }
-    }
-}
+mod tests;
