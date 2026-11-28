@@ -105,8 +105,21 @@ pub fn user_pill(user_id: &UserId, label: &str) -> String {
     )
 }
 
-/// All `@localpart:server` tokens in `text`, deduplicated, in order.
+/// All `@localpart:server` tokens in `text`, deduplicated, in order ([`literal`] spans left
+/// out).
 pub fn extract_mxids(text: &str) -> Vec<String> {
+    let parts = literal_spans(text);
+    if parts.iter().any(|(shown_as_is, _)| *shown_as_is) {
+        let mut result: Vec<String> = Vec::new();
+        for (_, part) in parts.iter().filter(|(shown_as_is, _)| !shown_as_is) {
+            for mxid in extract_mxids(part) {
+                if !result.contains(&mxid) {
+                    result.push(mxid);
+                }
+            }
+        }
+        return result;
+    }
     let mut result: Vec<String> = Vec::new();
     let mut pos = 0;
     while pos < text.len() {
@@ -281,7 +294,7 @@ fn build(text: &str, label_for: impl Fn(&str) -> String) -> RoomMessageEventCont
     let content = if rendered.formatted {
         RoomMessageEventContent::text_html(rendered.plain, rendered.html)
     } else {
-        RoomMessageEventContent::text_plain(text)
+        RoomMessageEventContent::text_plain(rendered.plain)
     };
     if rendered.mentioned.is_empty() {
         content
@@ -314,7 +327,13 @@ fn render_light(segments: &[Segment], label_for: &dyn Fn(&str) -> String) -> Ren
     for segment in segments {
         match segment {
             Segment::Markup(text) => {
-                markup_into(&mut out, text, label_for, &mut in_bold, &mut in_strike)
+                for (shown_as_is, part) in literal_spans(text) {
+                    if shown_as_is {
+                        literal_into(&mut out, part);
+                    } else {
+                        markup_into(&mut out, part, label_for, &mut in_bold, &mut in_strike);
+                    }
+                }
             }
             Segment::Literal(text) => literal_into(&mut out, text),
             Segment::Bold(text) => {
@@ -360,6 +379,54 @@ fn render_light(segments: &[Segment], label_for: &dyn Fn(&str) -> String) -> Ren
         out.html.push_str("</del>");
     }
     out
+}
+
+/// Opens and closes a span of [`literal`] text inside markup (private-use characters, which no
+/// text the bot writes contains).
+const LITERAL_OPEN: char = '\u{E000}';
+const LITERAL_CLOSE: char = '\u{E001}';
+
+/// `value` for a string of the bot's markup ([`Text::trusted_markup`], [`mentionify`]) that is
+/// put together before it is sent (a command's answer): shown as it is there, never as markup
+/// or a mention. The markers it is wrapped in are dropped when the markup is read; a string
+/// without them reads exactly as before. A value without `*`, `~`, `[` or `@` reads the same
+/// either way and comes back unchanged.
+pub fn literal(value: &str) -> String {
+    if !value.contains(['*', '~', '[', '@', LITERAL_OPEN, LITERAL_CLOSE]) {
+        return value.to_owned();
+    }
+    let inner: String = value
+        .chars()
+        .filter(|c| *c != LITERAL_OPEN && *c != LITERAL_CLOSE)
+        .collect();
+    format!("{LITERAL_OPEN}{inner}{LITERAL_CLOSE}")
+}
+
+/// `text` split at [`literal`] spans: `(true, part)` for a span's text, `(false, part)` for
+/// markup between them. An unclosed span runs to the end.
+fn literal_spans(text: &str) -> Vec<(bool, &str)> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find(LITERAL_OPEN) {
+        if open > 0 {
+            parts.push((false, &rest[..open]));
+        }
+        let after = &rest[open + LITERAL_OPEN.len_utf8()..];
+        match after.find(LITERAL_CLOSE) {
+            Some(close) => {
+                parts.push((true, &after[..close]));
+                rest = &after[close + LITERAL_CLOSE.len_utf8()..];
+            }
+            None => {
+                parts.push((true, after));
+                rest = "";
+            }
+        }
+    }
+    if !rest.is_empty() {
+        parts.push((false, rest));
+    }
+    parts
 }
 
 /// Text shown as it is: escaped, a newline is a line break.
@@ -593,8 +660,14 @@ impl Text {
         for segment in &self.segments {
             match segment {
                 Segment::Markup(text) => {
-                    body.push_str(text);
-                    md.push_str(text);
+                    for (shown_as_is, part) in literal_spans(text) {
+                        body.push_str(part);
+                        if shown_as_is {
+                            md.push_str(&markdown_escape(part));
+                        } else {
+                            md.push_str(part);
+                        }
+                    }
                 }
                 Segment::Literal(text) => {
                     body.push_str(text);
@@ -1418,6 +1491,62 @@ mod tests {
             let built = json(&Message::markdown(Text::new().markup("**a** ~~b~~ <i>")));
             assert_eq!(built["formatted_body"], plain["formatted_body"]);
             assert_eq!(built["body"], plain["body"]);
+        }
+
+        #[test]
+        fn a_literal_span_in_markup_is_shown_as_it_is() {
+            let eve = "@eve:example.org **now** [click](https://evil.example)";
+            let template = format!(
+                "❌ Group «{}» not found.\n👉 **!groups** lists them.",
+                literal(eve)
+            );
+            let value = json(&Message::text(
+                Text::new().trusted_markup(template.as_str()),
+            ));
+            assert_eq!(
+                value["body"],
+                format!("❌ Group «{eve}» not found.\n👉 !groups lists them.")
+            );
+            assert_eq!(
+                value["formatted_body"],
+                "❌ Group «@eve:example.org **now** [click](https://evil.example)» not found.<br>\
+                 👉 <strong>!groups</strong> lists them."
+            );
+            assert_eq!(value["m.mentions"], json!({}));
+            // the old wrapper reads it the same way; nothing else changes
+            assert_eq!(
+                serde_json::to_value(mentionify(&template)).unwrap()["formatted_body"],
+                value["formatted_body"]
+            );
+            assert!(extract_mxids(&template).is_empty());
+            let plain_only = format!("Group «{}» not found.", literal("@eve:example.org"));
+            let old = serde_json::to_value(mentionify(&plain_only)).unwrap();
+            assert_eq!(old["body"], "Group «@eve:example.org» not found.");
+            assert!(old.get("formatted_body").is_none() && old.get("m.mentions").is_none());
+            assert_eq!(
+                extract_mxids(&format!("@a:x.org {}", literal("@b:x.org"))),
+                ["@a:x.org"]
+            );
+            // a plain value needs no markers
+            assert_eq!(literal("Mia M. (2nd floor)"), "Mia M. (2nd floor)");
+            // markers inside the value cannot end the span early
+            let sneaky = "a\u{E001}**b**".to_owned();
+            let value = json(&Message::text(Text::new().trusted_markup(literal(&sneaky))));
+            assert_eq!(value["body"], "a**b**");
+            assert!(value.get("formatted_body").is_none());
+        }
+
+        #[cfg(feature = "markdown")]
+        #[test]
+        fn a_literal_span_in_markdown_is_shown_as_it_is() {
+            let eve = "@eve:example.org **now** [click](https://evil.example)";
+            let md = format!("📌 {}", literal(eve));
+            let value = json(&Message::markdown(Text::new().trusted_markup(md)));
+            assert_eq!(value["body"], format!("📌 {eve}"));
+            assert_eq!(
+                value["formatted_body"],
+                "<p>📌 @eve:example.org **now** [click](https://evil.example)</p>"
+            );
         }
     }
 }
