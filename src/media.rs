@@ -570,5 +570,145 @@ mod tests {
             };
             assert_eq!(uri, mxc_uri!("mxc://house.org/abc"));
         }
+
+        /// What the SDK's `Room::send_attachment` sent and what [`crate::send::post`] sends for
+        /// the same file are the same event, but for the `m.mentions` the port always sets.
+        #[tokio::test]
+        async fn a_file_message_is_what_the_sdks_send_attachment_sent() {
+            use matrix_sdk::{
+                attachment::{
+                    AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo,
+                    BaseVideoInfo,
+                },
+                room::reply::{EnforceThread, Reply},
+                ruma::{
+                    events::room::message::{AddMentions, ReplyWithinThread},
+                    UInt,
+                },
+            };
+            use matrix_sdk_test::event_factory::EventFactory;
+            use serde_json::Value;
+
+            use crate::{format::Message, send::SendKey};
+
+            let (server, client) = homeserver().await;
+            server.mock_room_state_encryption().plain().mount().await;
+            server
+                .mock_upload()
+                .ok(mxc_uri!("mxc://house.org/same"))
+                .mount()
+                .await;
+            server.mock_room_send().ok(event_id!("$sent")).mount().await;
+            let room = server
+                .sync_joined_room(&client, room_id!("!files:house.org"))
+                .await;
+            // the card a photo answers in houseops-bot, the bot's own message
+            let card = event_id!("$card:house.org");
+            let bot = client.user_id().unwrap().to_owned();
+            server
+                .mock_room_event()
+                .ok(EventFactory::new()
+                    .text_msg("card")
+                    .sender(&bot)
+                    .room(room.room_id())
+                    .event_id(card)
+                    .into_event())
+                .mount()
+                .await;
+
+            let sizes = |len: usize| UInt::new(len as u64);
+            let cases: Vec<(&str, Mime, AttachmentInfo, Attachment, bool)> = vec![
+                (
+                    "photo.jpg",
+                    mime::IMAGE_JPEG,
+                    AttachmentInfo::Image(BaseImageInfo {
+                        width: Some(UInt::from(640u32)),
+                        height: Some(UInt::from(480u32)),
+                        size: sizes(5),
+                        ..Default::default()
+                    }),
+                    Attachment::new("photo.jpg", mime::IMAGE_JPEG, vec![1; 5])
+                        .dimensions(640, 480)
+                        .playable(),
+                    false,
+                ),
+                (
+                    "voice.ogg",
+                    "audio/ogg".parse().unwrap(),
+                    AttachmentInfo::Audio(BaseAudioInfo {
+                        size: sizes(6),
+                        ..Default::default()
+                    }),
+                    Attachment::new("voice.ogg", "audio/ogg".parse().unwrap(), vec![2; 6])
+                        .playable(),
+                    false,
+                ),
+                (
+                    "clip.mp4",
+                    "video/mp4".parse().unwrap(),
+                    AttachmentInfo::Video(BaseVideoInfo {
+                        size: sizes(7),
+                        ..Default::default()
+                    }),
+                    Attachment::new("clip.mp4", "video/mp4".parse().unwrap(), vec![3; 7])
+                        .playable(),
+                    false,
+                ),
+                (
+                    "plan.pdf",
+                    mime::APPLICATION_PDF,
+                    AttachmentInfo::File(BaseFileInfo { size: sizes(8) }),
+                    Attachment::new("plan.pdf", mime::APPLICATION_PDF, vec![4; 8]).playable(),
+                    false,
+                ),
+                (
+                    "photo.png",
+                    mime::IMAGE_PNG,
+                    AttachmentInfo::Image(BaseImageInfo {
+                        size: sizes(9),
+                        ..Default::default()
+                    }),
+                    Attachment::new("photo.png", mime::IMAGE_PNG, vec![5; 9]),
+                    true,
+                ),
+            ];
+            for (name, mime, info, file, in_thread) in cases {
+                let mut config = AttachmentConfig::new().info(info);
+                if in_thread {
+                    config = config.reply(Some(Reply {
+                        event_id: card.to_owned(),
+                        enforce_thread: EnforceThread::Threaded(ReplyWithinThread::No),
+                        add_mentions: AddMentions::No,
+                    }));
+                }
+                let data = file.data.clone();
+                room.send_attachment(name, &mime, data, config)
+                    .await
+                    .unwrap();
+                let mut message = Message::file(std::sync::Arc::new(file));
+                if in_thread {
+                    message = message.thread_fallback(card, card);
+                }
+                crate::send::post(&room, &message, &SendKey::fresh())
+                    .await
+                    .unwrap();
+
+                let sent: Vec<Value> = server
+                    .server()
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.url.path().contains("/send/m.room.message/"))
+                    .map(|r| r.body_json().unwrap())
+                    .collect();
+                let (sdk, port) = (&sent[sent.len() - 2], &sent[sent.len() - 1]);
+                assert!(sdk.get("m.mentions").is_none(), "{name}: {sdk}");
+                let mut port = port.clone();
+                assert_eq!(port["m.mentions"], serde_json::json!({}), "{name}");
+                port.as_object_mut().unwrap().remove("m.mentions");
+                assert_eq!(&port, sdk, "{name}");
+            }
+        }
     }
 }
