@@ -709,6 +709,7 @@ async fn a_gap_with_a_reaction_on_a_tracked_message_ends_with_the_reaction_count
     let tracked = question.clone();
     let inbound = setup
         .builder()
+        .ledger_started(SystemTime::now() - Duration::from_secs(3600))
         .recover_reactions(move |room| {
             if room == room_id!("!room:example.org") {
                 vec![tracked.clone()]
@@ -732,8 +733,10 @@ async fn a_gap_with_a_reaction_on_a_tracked_message_ends_with_the_reaction_count
         .await
         .unwrap();
     inbound.settled().await;
+    let sent = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
     let tap = || {
         from(room_id!("!room:example.org"), "@alice:example.org")
+            .server_ts(sent)
             .reaction(&question, "✅")
             .event_id(event_id!("$tap"))
     };
@@ -787,7 +790,10 @@ async fn a_gap_is_read_back_within_its_window_oldest_first_before_the_newer_even
     let seen = Seen::default();
     let now = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
     let inbound = recording(
-        setup.builder().recover_messages(Duration::from_secs(600)),
+        setup
+            .builder()
+            .ledger_started(SystemTime::now() - Duration::from_secs(3600))
+            .recover_messages(Duration::from_secs(600)),
         &seen,
     )
     .start()
@@ -1061,4 +1067,49 @@ async fn an_event_whose_key_never_comes_is_given_up_after_the_window() {
             .as_deref(),
         Some("expired")
     );
+}
+
+#[tokio::test]
+async fn a_recovery_leaves_alone_what_came_before_the_ledger_or_was_handled_before_it() {
+    let setup = setup().await;
+    let counted = Seen::default();
+    let question: OwnedEventId = owned_event_id!("$question");
+    let tracked = question.clone();
+    let now = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let tap = |id: &str, minutes_ago: u64| {
+        from(room_id!("!room:example.org"), "@alice:example.org")
+            .server_ts(now - minutes_ago * 60_000)
+            .reaction(&question, "✅")
+            .event_id(OwnedEventId::try_from(id).unwrap())
+            .into_raw_timeline()
+    };
+    setup
+        .server
+        .mock_room_relations()
+        .match_target_event(question.clone())
+        .ok(RoomRelationsResponseTemplate::default().events(vec![
+            tap("$before-the-update", 600),
+            tap("$in-the-old-register", 30),
+            tap("$new", 20),
+        ]))
+        .mount()
+        .await;
+    // the ledger made 50 minutes ago, at the move; the bot's own register knew one tap
+    let inbound = setup
+        .builder()
+        .ledger_started(SystemTime::now() - Duration::from_secs(50 * 60))
+        .handled_before([owned_event_id!("$in-the-old-register")])
+        .recover_reactions(move |_| vec![tracked.clone()])
+        .on_reaction({
+            let counted = counted.clone();
+            move |ev: Event, _: Reaction| {
+                let counted = counted.clone();
+                async move { counted.push(ev.event_id.to_string()) }
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    inbound.settled().await;
+    assert_eq!(counted.lines(), ["$new"]);
 }

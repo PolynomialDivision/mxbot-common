@@ -16,7 +16,8 @@
 //!   later.
 //!
 //! Finished rows are kept [`KEEP_FINISHED`] (a recovery never reaches further back), then
-//! deleted.
+//! deleted. `inbound_meta.created_at` is when the ledger was made: what a recovery finds from
+//! before that was the business of the image before it (see [`Ledger::created_at`]).
 
 use std::{path::Path, time::Duration};
 
@@ -44,7 +45,11 @@ const MIGRATIONS: &Migrations = &[(
          tries       INTEGER NOT NULL DEFAULT 0,
          due_at      INTEGER
      );
-     CREATE INDEX inbound_events_state ON inbound_events (state, room_id);",
+     CREATE INDEX inbound_events_state ON inbound_events (state, room_id);
+     CREATE TABLE inbound_meta (
+         key    TEXT PRIMARY KEY,
+         value  INTEGER NOT NULL
+     );",
 )];
 
 /// Why an event reaches the pipeline.
@@ -90,6 +95,49 @@ impl Ledger {
         Ok(Self {
             db: Db::open(path, MIGRATIONS, Options::default()).await?,
         })
+    }
+
+    /// When this ledger was made (Unix seconds; set by the first call, `now`). A bot handled
+    /// what came before through its own handlers, or not at all.
+    pub(crate) async fn created_at(&self, now: u64) -> Result<u64> {
+        self.db
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO inbound_meta (key, value) VALUES ('created_at', ?1)",
+                    [now as i64],
+                )?;
+                let at: i64 = conn.query_row(
+                    "SELECT value FROM inbound_meta WHERE key = 'created_at'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(at as u64)
+            })
+            .await
+    }
+
+    /// `events` were handled before the ledger knew them (a bot's own register, taken over):
+    /// done, whatever way they come again. Returns how many were new to it.
+    pub(crate) async fn handled_before(
+        &self,
+        events: Vec<OwnedEventId>,
+        now: u64,
+    ) -> Result<usize> {
+        self.db
+            .run(move |conn| {
+                let tx = conn.transaction()?;
+                let mut added = 0;
+                for event in events {
+                    added += tx.execute(
+                        "INSERT OR IGNORE INTO inbound_events (event_id, room_id, state, seen_at)
+                         VALUES (?1, '', 'done', ?2)",
+                        params![event.as_str(), now as i64],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(added)
+            })
+            .await
     }
 
     #[cfg(test)]
@@ -462,6 +510,33 @@ mod tests {
         assert_eq!(
             ledger
                 .claim(&never, &room, None, Origin::Recovered, 800)
+                .await
+                .unwrap(),
+            Claim::Seen
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ledger_keeps_its_first_start_and_what_was_handled_before_it() {
+        let ledger = Ledger::memory();
+        assert_eq!(ledger.created_at(100).await.unwrap(), 100);
+        assert_eq!(
+            ledger.created_at(200).await.unwrap(),
+            100,
+            "the first start stays"
+        );
+        let (old, room) = (owned_event_id!("$old"), owned_room_id!("!r:example.org"));
+        assert_eq!(
+            ledger.handled_before(vec![old.clone()], 100).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            ledger.handled_before(vec![old.clone()], 101).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            ledger
+                .claim(&old, &room, None, Origin::Recovered, 300)
                 .await
                 .unwrap(),
             Claim::Seen

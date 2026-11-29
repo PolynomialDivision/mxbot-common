@@ -271,6 +271,10 @@ struct Options {
     recover_reactions: Option<Tracked>,
     late_window: Duration,
     retries: i64,
+    handled_before: Vec<OwnedEventId>,
+    /// Tests: the ledger's first start, as if it were made then.
+    #[cfg(test)]
+    ledger_started: Option<SystemTime>,
 }
 
 /// The pipeline of one bot, before it starts ([`crate::Bot::inbound`]).
@@ -310,6 +314,9 @@ impl InboundBuilder {
                 recover_reactions: None,
                 late_window: LATE_DECRYPTION_WINDOW,
                 retries: 3,
+                handled_before: Vec::new(),
+                #[cfg(test)]
+                ledger_started: None,
             },
             clock: Arc::new(SystemTime::now),
         }
@@ -385,6 +392,15 @@ impl InboundBuilder {
     /// ([`Outcome::RetryIn`]); 3 by default.
     pub fn retries(mut self, tries: u32) -> Self {
         self.options.retries = i64::from(tries.max(1));
+        self
+    }
+
+    /// Events the bot handled before it received through the pipeline (its own register of
+    /// seen events, taken over at its move): the ledger counts them as done, so a recovery
+    /// after a gap or at the start never hands them over again. Events older than the
+    /// ledger's first start are never handed over by a recovery either.
+    pub fn handled_before(mut self, events: impl IntoIterator<Item = OwnedEventId>) -> Self {
+        self.options.handled_before.extend(events);
         self
     }
 
@@ -489,12 +505,26 @@ impl InboundBuilder {
         self.start_with(ledger).await
     }
 
-    async fn start_with(self, ledger: Ledger) -> Result<Inbound> {
+    async fn start_with(mut self, ledger: Ledger) -> Result<Inbound> {
         let own = self
             .client
             .user_id()
             .map(ToOwned::to_owned)
             .ok_or_else(|| anyhow::anyhow!("the pipeline needs a logged-in client"))?;
+        let now = unix((self.clock)());
+        #[cfg(test)]
+        let created_at = ledger
+            .created_at(self.options.ledger_started.map_or(now, unix))
+            .await?;
+        #[cfg(not(test))]
+        let created_at = ledger.created_at(now).await?;
+        let before = std::mem::take(&mut self.options.handled_before);
+        if !before.is_empty() {
+            let added = ledger.handled_before(before, now).await?;
+            if added > 0 {
+                info!(added, "Took over the events the bot had handled before");
+            }
+        }
         let updates = self.client.subscribe_to_all_room_updates();
         let (flush_tx, flush_rx) = mpsc::channel(8);
         let core = Arc::new(Core {
@@ -504,6 +534,7 @@ impl InboundBuilder {
             handlers: self.handlers,
             options: self.options,
             ledger,
+            created_at,
             lanes: Mutex::new(HashMap::new()),
             work: Work::default(),
             clock: self.clock,
@@ -631,6 +662,8 @@ struct Core {
     handlers: Handlers,
     options: Options,
     ledger: Ledger,
+    /// The ledger's first start (Unix seconds): a recovery leaves what is older alone.
+    created_at: u64,
     lanes: Mutex<HashMap<String, mpsc::Sender<Job>>>,
     work: Work,
     clock: Clock,
@@ -777,6 +810,11 @@ impl Core {
                 }
                 let room_id = room.room_id().to_owned();
                 let sent = u64::from(event.sent_at.0) / 1000;
+                if origin == Origin::Recovered && sent < self.created_at {
+                    // the image before the pipeline's business (handled, or not, then)
+                    debug!(event_id = %event.event_id, "Older than the ledger: left alone");
+                    return;
+                }
                 match self
                     .ledger
                     .claim(&event.event_id, &room_id, Some(sent), origin, now)
@@ -1259,6 +1297,14 @@ impl Core {
 enum Classified {
     Command(Command),
     What(What),
+}
+
+#[cfg(test)]
+impl InboundBuilder {
+    pub(crate) fn ledger_started(mut self, at: SystemTime) -> Self {
+        self.options.ledger_started = Some(at);
+        self
+    }
 }
 
 #[cfg(test)]
