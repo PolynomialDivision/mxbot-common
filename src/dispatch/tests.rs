@@ -360,6 +360,91 @@ async fn a_cleartext_reaction_counts_in_an_encrypted_room_a_cleartext_message_do
     );
 }
 
+#[tokio::test]
+async fn in_rooms_the_bot_names_a_cleartext_message_is_dropped_whatever_the_store_knows() {
+    let setup = setup().await;
+    let plain = room_id!("!room:example.org");
+    let other = room_id!("!other:example.org");
+    // the store knows the room as unencrypted
+    assert!(!setup
+        .client
+        .get_room(plain)
+        .unwrap()
+        .encryption_state()
+        .is_encrypted());
+    let events = |room: &RoomId, n: &str| {
+        let alice = from(room, "@alice:example.org");
+        vec![
+            alice
+                .text_msg("in the clear")
+                .event_id(OwnedEventId::try_from(format!("$clear{n}")).unwrap())
+                .into_raw_sync(),
+            alice
+                .text_msg("* changed")
+                .edit(
+                    OwnedEventId::try_from(format!("$clear{n}")).unwrap(),
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation::text_plain("changed"),
+                )
+                .event_id(OwnedEventId::try_from(format!("$edit{n}")).unwrap())
+                .into_raw_sync(),
+            alice
+                .reaction(event_id!("$question"), "✅")
+                .event_id(OwnedEventId::try_from(format!("$yes{n}")).unwrap())
+                .into_raw_sync(),
+            alice
+                .redaction(OwnedEventId::try_from(format!("$yes{n}")).unwrap())
+                .event_id(OwnedEventId::try_from(format!("$no{n}")).unwrap())
+                .into_raw_sync(),
+        ]
+    };
+
+    // the rule so far: the store decides
+    let seen = Seen::default();
+    let inbound = recording(setup.builder().require_encryption(), &seen)
+        .start()
+        .await
+        .unwrap();
+    setup.deliver(&inbound, plain, events(plain, "1")).await;
+    assert_eq!(
+        seen.lines(),
+        [
+            "message $clear1 in the clear",
+            "edit $edit1 of $clear1 changed",
+            "reaction $yes1 on $question ✅",
+            "redaction $no1 of Some(\"$yes1\")",
+        ]
+    );
+    inbound.abort();
+
+    // the strict rule, in the rooms the bot names
+    let seen = Seen::default();
+    let inbound = recording(
+        setup
+            .builder()
+            .require_encryption()
+            .require_encryption_in(Rooms::check(move |event: Event| async move {
+                event.room.room_id() == plain
+            })),
+        &seen,
+    )
+    .start()
+    .await
+    .unwrap();
+    setup.deliver(&inbound, plain, events(plain, "2")).await;
+    setup.deliver(&inbound, other, events(other, "3")).await;
+    assert_eq!(
+        seen.lines(),
+        [
+            "reaction $yes2 on $question ✅",
+            "redaction $no2 of Some(\"$yes2\")",
+            "message $clear3 in the clear",
+            "edit $edit3 of $clear3 changed",
+            "reaction $yes3 on $question ✅",
+            "redaction $no3 of Some(\"$yes3\")",
+        ]
+    );
+}
+
 const TABLE: Commands = Commands::family(
     "bot",
     &[

@@ -107,8 +107,9 @@ setting on `parse_as`, metrics from `supervise`/`send` once the network question
 ## The inbound pipeline (2026-11-29)
 
 `dispatch` is how a bot receives: typed handlers on `Bot::inbound`, the guards once (joined,
-own sender, admin console, age, encryption with the reaction exception, rooms), queues per
-lane off the sync loop, a ledger in the store directory (every event once; unfinished events
+own sender, admin console, age, encryption with the reaction exception (strict in the rooms a
+bot names), rooms), queues per lane off the sync loop, a ledger in the store directory (every
+event once; unfinished events
 taken up at the next start; retries a handler asks for, on time; kept 30 days or what the bot
 says, with only the event IDs if it asks), late decryption on the room-key
 stream, gaps filled in for a bot that asks, the queues worked off at SIGTERM. A store's first

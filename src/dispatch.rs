@@ -10,8 +10,9 @@
 //!   [`InboundBuilder::on_own`]; the admin console answers its commands and marks what an
 //!   admin sends in their console chat ([`Event::console`]); events older than a kind's
 //!   [`InboundBuilder::max_age`] are dropped; with [`InboundBuilder::require_encryption`] a
-//!   message sent in the clear into an encrypted room is dropped (reactions and redactions
-//!   are never encrypted by clients: they count); the bot's [`Rooms`] decide the rest (what
+//!   message sent in the clear into an encrypted room is dropped, and with
+//!   [`InboundBuilder::require_encryption_in`] in the rooms a bot names whatever its store
+//!   knows (reactions and redactions are never encrypted by clients: they count); the bot's [`Rooms`] decide the rest (what
 //!   the console passed always counts).
 //! * **Queue per lane** ([`Lanes`], per room by default): the sync loop never waits for a
 //!   handler. Events of one lane are handled one after another, in order; lanes run side by
@@ -278,6 +279,8 @@ struct Options {
     rooms: Rooms,
     lanes: Lanes,
     require_encryption: bool,
+    /// Rooms where a message without encryption is dropped whatever the store knows.
+    always_encrypted: Option<Rooms>,
     max_age: HashMap<Kind, Duration>,
     console: bool,
     recover_messages: Option<Duration>,
@@ -324,6 +327,7 @@ impl InboundBuilder {
                 rooms: Rooms::All,
                 lanes: Lanes::PerRoom,
                 require_encryption: false,
+                always_encrypted: None,
                 max_age: HashMap::new(),
                 console: true,
                 recover_messages: None,
@@ -361,8 +365,17 @@ impl InboundBuilder {
     }
 
     /// A message, command or edit sent in the clear into an encrypted room is dropped.
+    /// "Encrypted" is what the bot's store knows of the room.
     pub fn require_encryption(mut self) -> Self {
         self.options.require_encryption = true;
+        self
+    }
+
+    /// The strict form of [`Self::require_encryption`]: in the rooms `rooms` lets through
+    /// (asked per event), a message, command or edit without encryption is always dropped,
+    /// whatever the store knows of the room. Reactions and redactions count, as there.
+    pub fn require_encryption_in(mut self, rooms: Rooms) -> Self {
+        self.options.always_encrypted = Some(rooms);
         self
     }
 
@@ -1074,13 +1087,16 @@ impl Core {
                 return Outcome::Done;
             }
         }
-        if self.options.require_encryption
-            && matches!(kind, Kind::Message | Kind::Command | Kind::Edit)
+        if matches!(kind, Kind::Message | Kind::Command | Kind::Edit)
             && event.encryption.is_none()
-            && event.room_is_encrypted()
+            && ((self.options.require_encryption && event.room_is_encrypted())
+                || match &self.options.always_encrypted {
+                    Some(rooms) => rooms.allow(&event, kind).await,
+                    None => false,
+                })
         {
             info!(room_id = %event.room.room_id(), event_id = %event.event_id,
-                "Ignoring an unencrypted message in an encrypted room");
+                "Ignoring an unencrypted message where encryption is required");
             return Outcome::Done;
         }
         if !event.console && !self.options.rooms.allow(&event, kind).await {
