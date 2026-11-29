@@ -400,6 +400,9 @@ pub trait Sender: Sync {
 pub enum Sent {
     /// It went out as this event.
     Event(OwnedEventId),
+    /// It went out, not as one event the outbox would keep (an edit of a message there, a
+    /// few messages): sent, without an event ID, and no follow-up.
+    Delivered,
     /// Not needed any more: the row ends as [`State::Cancelled`], not as a failure.
     NotNeeded,
     /// Sending failed: as the outbox's own sends, waits on a failure the server may get over,
@@ -479,6 +482,8 @@ pub struct Round {
     pub sent: Vec<(Row, OwnedEventId)>,
     /// Rows given up in this round (each reported here once).
     pub failed: Vec<Row>,
+    /// Rows its [`Sender`] sent without one event to name ([`Sent::Delivered`]), as they were.
+    pub delivered: Vec<Row>,
     /// Rows its [`Sender`] found not needed any more in this round.
     pub cancelled: Vec<Row>,
     /// Rows still waiting after the round.
@@ -885,6 +890,18 @@ impl<S: Store> Outbox<S> {
                             self.follow_up(sender, &room, &sent, &event_id).await?;
                         }
                         round.sent.push((sent, event_id));
+                        continue;
+                    }
+                    Sent::Delivered => {
+                        let sent = row.clone();
+                        row.state = State::Sent;
+                        row.done_at = Some(unix_now());
+                        row.content = None;
+                        row.meta = Value::Null;
+                        row.acked = row.follow_up;
+                        row.last_error = None;
+                        self.save(row).await?;
+                        round.delivered.push(sent);
                         continue;
                     }
                     Sent::NotNeeded => {

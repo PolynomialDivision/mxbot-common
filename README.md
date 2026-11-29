@@ -410,7 +410,8 @@ let round = outbox.deliver(&bot.client).await?;          // round.sent / failed 
 A bot with its own table (keyed by the row's `dedup_key`) queues `Outgoing::later(key, &room)`
 in the transaction of its decision and sends with `outbox.deliver_with(&client, &sender)`:
 its `Sender` renders the row from that table when it goes out and sends it with
-`row.send_key()`, or answers `Sent::NotNeeded`.
+`row.send_key()` (`Sent::Event`), says it went out without one event to keep
+(`Sent::Delivered`: an edit, a few messages), or answers `Sent::NotNeeded`.
 
 ```rust
 sqlite::enqueue(&tx, &Outgoing::later(&key, &room_id).group("notice:7").follow_up())?;

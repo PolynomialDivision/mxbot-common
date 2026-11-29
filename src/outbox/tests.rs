@@ -518,6 +518,7 @@ impl Sender for Render {
         let answer = self.answer.lock().unwrap().get(&row.key).copied();
         match answer {
             Some("not needed") => return Sent::NotNeeded,
+            Some("delivered") => return Sent::Delivered,
             Some("later") => return Sent::Later("the bot's database is busy".into()),
             Some("gone") => return Sent::Failed("what it says is gone".into()),
             _ => {}
@@ -652,19 +653,24 @@ async fn a_row_made_when_it_goes_out_asks_the_sender_with_its_transaction_id() {
         outbox.enqueue(later(key, B, body)).await.unwrap();
     }
     let render = Render::default();
-    render
-        .answer
-        .lock()
-        .unwrap()
-        .extend([("b".to_owned(), "not needed"), ("c".to_owned(), "gone")]);
+    render.answer.lock().unwrap().extend([
+        ("b".to_owned(), "not needed"),
+        ("c".to_owned(), "gone"),
+        ("d".to_owned(), "delivered"),
+    ]);
     let round = outbox.deliver_with(&s.client, &render).await.unwrap();
-    assert_eq!(s.fake.bodies(), ["made late", "z"]);
+    assert_eq!(s.fake.bodies(), ["made late"]);
     let txn = &outbox.rows().await.unwrap()[0].txn;
     assert_eq!(s.fake.seen()[0].1, txn.as_str(), "sent under the row's ID");
     let keys = |rows: &[Row]| rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
     assert_eq!(keys(&round.cancelled), ["b"]);
     assert_eq!(keys(&round.failed), ["c"]);
-    assert_eq!(round.sent.len(), 2);
+    assert_eq!(
+        keys(&round.delivered),
+        ["d"],
+        "it sent itself, no event to keep"
+    );
+    assert_eq!(round.sent.len(), 1);
     let states: Vec<State> = outbox
         .rows()
         .await
@@ -676,6 +682,7 @@ async fn a_row_made_when_it_goes_out_asks_the_sender_with_its_transaction_id() {
         states,
         [State::Sent, State::Cancelled, State::Failed, State::Sent]
     );
+    assert!(outbox.rows().await.unwrap()[3].event_id.is_none());
 
     // a reason of the bot's that may pass: a try counted, the room waits behind it
     outbox.enqueue(later("e", A, "e")).await.unwrap();
@@ -701,7 +708,7 @@ async fn a_row_made_when_it_goes_out_asks_the_sender_with_its_transaction_id() {
     outbox.enqueue(later("g", B, "g")).await.unwrap();
     let round = outbox.deliver(&s.client).await.unwrap();
     assert_eq!(keys(&round.failed), ["e", "f", "g"]);
-    assert_eq!(s.fake.bodies().len(), 2, "f never went");
+    assert_eq!(s.fake.bodies().len(), 1, "f never went");
 }
 
 #[tokio::test]
