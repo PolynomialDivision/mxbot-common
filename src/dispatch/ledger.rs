@@ -68,6 +68,8 @@ pub enum Origin {
     Resumed,
     /// The handler asked to see it again ([`super::Outcome::RetryIn`]).
     Retry,
+    /// The bot asked for it once more, whatever it was ([`super::Inbound::hand_over_again`]).
+    Requested,
 }
 
 /// What [`Ledger::claim`] says.
@@ -213,6 +215,15 @@ impl Ledger {
                         Claim::Take
                     }
                     Some((state, tries)) => match (state.as_str(), origin) {
+                        // asked for again: taken, whatever it was, with its retries anew
+                        (_, Origin::Requested) => {
+                            tx.execute(
+                                "UPDATE inbound_events SET state = 'queued', tries = 0,
+                                     due_at = NULL WHERE event_id = ?1",
+                                [&event],
+                            )?;
+                            Claim::Take
+                        }
                         ("undecrypted", _) => {
                             tx.execute(
                                 "UPDATE inbound_events SET state = 'queued' WHERE event_id = ?1",

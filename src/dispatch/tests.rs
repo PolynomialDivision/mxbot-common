@@ -1577,3 +1577,163 @@ async fn the_ledger_keeps_a_handled_event_as_long_as_the_bot_says_and_only_its_i
         );
     }
 }
+
+#[tokio::test]
+async fn catching_up_takes_what_came_while_away_within_its_window_and_leaves_what_is_older() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = recording(
+        setup
+            .builder()
+            .ledger_started(SystemTime::now() - Duration::from_secs(3 * 3600))
+            .catch_up(Duration::from_secs(30 * 60)),
+        &seen,
+    )
+    .start()
+    .await
+    .unwrap();
+    let now = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let at = |minutes_ago: u64| {
+        from(room_id!("!room:example.org"), "@alice:example.org")
+            .server_ts(now - minutes_ago * 60_000)
+    };
+    // the first sync after a stop: what came meanwhile, as it happened
+    let recent = || {
+        at(10)
+            .text_msg("ten minutes ago")
+            .event_id(event_id!("$recent"))
+            .into_raw_sync()
+    };
+    setup
+        .deliver(
+            &inbound,
+            room_id!("!room:example.org"),
+            vec![
+                at(120)
+                    .text_msg("two hours ago")
+                    .event_id(event_id!("$stale"))
+                    .into_raw_sync(),
+                at(119)
+                    .text_msg("* two hours ago!")
+                    .edit(event_id!("$stale"), matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation::text_plain("two hours ago!"))
+                    .event_id(event_id!("$stale-edit"))
+                    .into_raw_sync(),
+                at(118)
+                    .redaction(event_id!("$earlier"))
+                    .event_id(event_id!("$stale-redaction"))
+                    .into_raw_sync(),
+                recent(),
+            ],
+        )
+        .await;
+    // a gap: read back as far as the window
+    setup
+        .server
+        .mock_room_messages()
+        .match_from("before-the-gap")
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            at(5)
+                .text_msg("in the gap")
+                .event_id(event_id!("$gap"))
+                .into_raw_timeline(),
+            at(40)
+                .text_msg("in the gap, too long ago")
+                .event_id(event_id!("$gap-old"))
+                .into_raw_timeline(),
+        ]))
+        .mount()
+        .await;
+    deliver_after_gap(
+        &setup.server,
+        &setup.client,
+        &inbound,
+        room_id!("!room:example.org"),
+        "before-the-gap",
+        vec![recent()],
+    )
+    .await;
+    assert_eq!(
+        seen.lines(),
+        [
+            "redaction $stale-redaction of Some(\"$earlier\")",
+            "message $recent ten minutes ago",
+            "message $gap in the gap",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_event_handed_over_again_comes_to_its_handler_once_more_whatever_its_age() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = setup
+        .builder()
+        .max_age(Kind::Message, Duration::from_secs(15 * 60))
+        .on_message({
+            let seen = seen.clone();
+            move |ev: Event, said: Said| {
+                let seen = seen.clone();
+                async move { seen.push(format!("{} {} {:?}", ev.event_id, said.body, ev.origin)) }
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let now = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let message = |id: &EventId, minutes_ago: u64| {
+        from(room_id!("!room:example.org"), "@alice:example.org")
+            .server_ts(now - minutes_ago * 60_000)
+            .text_msg("hello")
+            .event_id(id)
+            .into_raw_sync()
+    };
+    setup
+        .deliver(
+            &inbound,
+            room_id!("!room:example.org"),
+            vec![message(event_id!("$fresh"), 1)],
+        )
+        .await;
+    for (id, minutes_ago) in [(event_id!("$fresh"), 1), (event_id!("$old"), 120)] {
+        setup
+            .server
+            .mock_room_event()
+            .match_event_id()
+            .room(room_id!("!room:example.org"))
+            .ok(TimelineEvent::from_plaintext(message(id, minutes_ago)))
+            .mount()
+            .await;
+    }
+    let room = setup
+        .client
+        .get_room(room_id!("!room:example.org"))
+        .unwrap();
+    for id in [event_id!("$fresh"), event_id!("$old")] {
+        assert_eq!(
+            inbound.hand_over_again(&room, id).await.unwrap(),
+            HandedOver::Queued(Kind::Message)
+        );
+    }
+    inbound.settled().await;
+    // once more each, and no more: the server sending it again is seen before
+    setup
+        .deliver(
+            &inbound,
+            room_id!("!room:example.org"),
+            vec![message(event_id!("$fresh"), 1)],
+        )
+        .await;
+    assert_eq!(
+        seen.lines(),
+        [
+            "$fresh hello Live",
+            "$fresh hello Requested",
+            "$old hello Requested"
+        ]
+    );
+    // the server does not know it
+    assert!(inbound
+        .hand_over_again(&room, event_id!("$unknown"))
+        .await
+        .is_err());
+}

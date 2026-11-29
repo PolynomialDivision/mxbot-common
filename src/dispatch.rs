@@ -63,7 +63,7 @@ use matrix_sdk::{
     room::{IncludeRelations, MessagesOptions, RelationsOptions},
     ruma::{
         events::{relation::RelationType, TimelineEventType},
-        OwnedEventId, OwnedRoomId, OwnedUserId, UInt,
+        EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, UInt,
     },
     sync::RoomUpdates,
     Client, Room, RoomState,
@@ -285,6 +285,9 @@ struct Options {
     max_age: HashMap<Kind, Duration>,
     console: bool,
     recover_messages: Option<Duration>,
+    /// Messages and edits that first reach the bot later than this after they were sent are
+    /// left alone ([`InboundBuilder::catch_up`]).
+    catch_up: Option<Duration>,
     recover_reactions: Option<Tracked>,
     late_window: Duration,
     retries: i64,
@@ -332,6 +335,7 @@ impl InboundBuilder {
                 max_age: HashMap::new(),
                 console: true,
                 recover_messages: None,
+                catch_up: None,
                 recover_reactions: None,
                 late_window: LATE_DECRYPTION_WINDOW,
                 retries: 3,
@@ -381,7 +385,8 @@ impl InboundBuilder {
     }
 
     /// Events of `kind` sent longer ago than `age` are dropped (commands sent while the bot
-    /// was down that are stale by now).
+    /// was down that are stale by now); not one the bot asked for
+    /// ([`Inbound::hand_over_again`]).
     pub fn max_age(mut self, kind: Kind, age: Duration) -> Self {
         self.options.max_age.insert(kind, age);
         self
@@ -402,6 +407,17 @@ impl InboundBuilder {
     pub fn recover_messages(mut self, window: Duration) -> Self {
         self.options.recover_messages = Some(window);
         self
+    }
+
+    /// Catch up on the messages sent while the bot was away, up to `window` back: a message or
+    /// edit that first reaches the bot (in a sync, a sync's gap read back with
+    /// [`Self::recover_messages`], which this sets to `window`) more than `window` after it was
+    /// sent is left alone, and so is an undecryptable event then. Measured when the event first
+    /// arrives: a key that comes later, a retry or a restart do not make it older. Reactions,
+    /// redactions and member events are not bounded by it.
+    pub fn catch_up(mut self, window: Duration) -> Self {
+        self.options.catch_up = Some(window);
+        self.recover_messages(window)
     }
 
     /// After a gap in a room's sync, and once at the start, read the reactions on the bot's
@@ -662,6 +678,50 @@ impl Inbound {
         tokio::time::timeout(grace, self.settled()).await.is_ok()
     }
 
+    /// Hand `event_id` of `room` to its handler once more, whatever became of it before (an
+    /// admin's retry by hand): fetched from the server now (decrypted with the keys there are
+    /// now), then queued in its lane as [`Origin::Requested`] through the guards, except
+    /// [`InboundBuilder::max_age`], with its retries anew. Returns once it is queued, not
+    /// handled: a handler that asks for an event of its own lane must not wait for it.
+    pub async fn hand_over_again(&self, room: &Room, event_id: &EventId) -> Result<HandedOver> {
+        let core = &self.core;
+        let event = tokio::time::timeout(FETCH_TIMEOUT, room.event(event_id, None))
+            .await
+            .map_err(|_| anyhow::anyhow!("fetching it timed out"))??;
+        let (event, what) = match normalise(room, &event, Origin::Requested) {
+            Normalised::Ignored => return Ok(HandedOver::NotHandled),
+            Normalised::Undecryptable { .. } => return Ok(HandedOver::Undecryptable),
+            Normalised::Event(event, what) => (event, what),
+        };
+        if event.sender == core.own && core.handlers.own.is_none() {
+            return Ok(HandedOver::NotHandled);
+        }
+        let kind = match &what {
+            What::Said(_) => Kind::Message,
+            What::Edit(_) => Kind::Edit,
+            What::Reaction(_) => Kind::Reaction,
+            What::Redaction(_) => Kind::Redaction,
+            What::Member(_) => Kind::Member,
+        };
+        let sent = u64::from(event.sent_at.0) / 1000;
+        let now = unix(core.now());
+        let room_id = room.room_id().to_owned();
+        // always the caller's (`Claim::Take`): queued again, so a stop does not lose it
+        core.ledger
+            .claim(
+                &event.event_id,
+                &room_id,
+                Some(sent),
+                Origin::Requested,
+                now,
+            )
+            .await?;
+        let key = core.options.lanes.key(&event);
+        let work = core.start();
+        core.enqueue(key, Job::Event(event, what, work)).await;
+        Ok(HandedOver::Queued(kind))
+    }
+
     /// Events taken and not handled yet.
     pub fn backlog(&self) -> usize {
         self.core.work.count()
@@ -675,6 +735,19 @@ impl Inbound {
             task.abort();
         }
     }
+}
+
+/// What [`Inbound::hand_over_again`] did with an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandedOver {
+    /// On its way to its handler, in its lane (a message: [`Kind::Message`], whether or not it
+    /// is a command).
+    Queued(Kind),
+    /// It still cannot be read: there is no key for it.
+    Undecryptable,
+    /// Nothing the pipeline hands on (another type, a redacted event, the bot's own without
+    /// [`InboundBuilder::on_own`]).
+    NotHandled,
 }
 
 /// Work in flight (queued events, running handlers, fetches): counted, so a stop can wait.
@@ -846,6 +919,10 @@ impl Core {
                     // still unreadable when fetched again: it keeps waiting
                     return;
                 }
+                if sent_at.is_some_and(|t| self.too_late(t, origin)) {
+                    debug!(%event_id, "Sent longer ago than the bot catches up: left alone");
+                    return;
+                }
                 let room_id = room.room_id().to_owned();
                 let sent = sent_at.map(|t| u64::from(t.0) / 1000);
                 match self
@@ -903,6 +980,12 @@ impl Core {
                     debug!(event_id = %event.event_id, "Older than the ledger keeps: left alone");
                     return;
                 }
+                if matches!(what, What::Said(_) | What::Edit(_))
+                    && self.too_late(event.sent_at, origin)
+                {
+                    debug!(event_id = %event.event_id, "Sent longer ago than the bot catches up: left alone");
+                    return;
+                }
                 match self
                     .ledger
                     .claim(&event.event_id, &room_id, Some(sent), origin, now)
@@ -923,6 +1006,17 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Whether an event sent at `sent` and arriving now as `origin` is later than the bot
+    /// catches up ([`InboundBuilder::catch_up`]): only on its first arrival.
+    fn too_late(&self, sent: MilliSecondsSinceUnixEpoch, origin: Origin) -> bool {
+        let Some(window) = self.options.catch_up else {
+            return false;
+        };
+        let sent = sent.to_system_time().unwrap_or(UNIX_EPOCH);
+        matches!(origin, Origin::Live | Origin::Recovered)
+            && self.now().duration_since(sent).unwrap_or_default() > window
     }
 
     async fn enqueue(self: &Arc<Self>, key: String, mut job: Job) {
@@ -1083,7 +1177,12 @@ impl Core {
         }
 
         let (kind, what) = self.classify(&event, what);
-        if let Some(max) = self.options.max_age.get(&kind) {
+        if let Some(max) = self
+            .options
+            .max_age
+            .get(&kind)
+            .filter(|_| event.origin != Origin::Requested)
+        {
             let sent = event.sent_at.to_system_time().unwrap_or(UNIX_EPOCH);
             if self.now().duration_since(sent).unwrap_or_default() > *max {
                 info!(room_id = %event.room.room_id(), event_id = %event.event_id, ?kind,

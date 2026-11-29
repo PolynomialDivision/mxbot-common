@@ -281,6 +281,12 @@ impl Bot {
         &self.invites.dm_accounts
     }
 
+    /// The inbound pipeline once it runs ([`crate::dispatch::InboundBuilder::start`]): for a
+    /// handler that hands an event over again ([`crate::dispatch::Inbound::hand_over_again`]).
+    pub fn started_inbound(&self) -> Option<crate::dispatch::Inbound> {
+        self.inbound.get().cloned()
+    }
+
     /// The inbound pipeline ([`crate::dispatch`]): register the bot's handlers on it, then
     /// `start()` it before [`Bot::initial_sync`]. Its ledger lives in the store directory.
     pub fn inbound(&self) -> crate::dispatch::InboundBuilder {
