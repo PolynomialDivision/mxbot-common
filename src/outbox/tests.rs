@@ -499,6 +499,9 @@ fn the_pause_doubles_up_to_its_cap() {
 #[derive(Default)]
 struct Render {
     asked: Mutex<Vec<String>>,
+    /// The follow-ups done: (key, event, meta); the next one fails while `steps_fail`.
+    steps: Mutex<Vec<(String, String, Value)>>,
+    steps_fail: Mutex<bool>,
     /// Per key: not needed, a reason that may pass, or one that stays.
     answer: Mutex<HashMap<String, &'static str>>,
     /// Cancel this key while sending (another task does, while the round runs).
@@ -524,6 +527,21 @@ impl Sender for Render {
             Ok(event_id) => Sent::Event(event_id),
             Err(e) => Sent::Error(e),
         }
+    }
+
+    async fn after_send(&self, _room: &Room, row: &Row, event_id: &EventId) -> bool {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(format!("after {}", row.key));
+        if *self.steps_fail.lock().unwrap() {
+            return false;
+        }
+        self.steps
+            .lock()
+            .unwrap()
+            .push((row.key.clone(), event_id.to_string(), row.meta.clone()));
+        true
     }
 }
 
@@ -718,40 +736,49 @@ async fn a_group_is_done_once_every_row_is_and_then_goes_as_a_whole() {
 }
 
 #[tokio::test]
-async fn a_follow_up_not_acknowledged_is_reported_again_after_a_restart() {
+async fn a_follow_up_comes_right_after_its_send_and_again_after_a_restart_until_done() {
     let s = setup(Duration::from_secs(5)).await;
     let outbox = s.outbox();
-    let buttons = json!({ "buttons": ["✅", "❌"] });
+    let buttons = json!({ "body": "question", "buttons": ["✅", "❌"] });
     outbox
-        .enqueue(out("q", A, "question").follow_up().meta(buttons.clone()))
+        .enqueue(later("q", A, "question").follow_up().meta(buttons.clone()))
         .await
         .unwrap();
-    outbox.enqueue(out("plain", A, "no step")).await.unwrap();
-    let round = outbox.deliver(&s.client).await.unwrap();
+    outbox.enqueue(later("next", A, "next")).await.unwrap();
+    let render = Render::default();
+    // the step fails (or the bot stops before it is done)
+    *render.steps_fail.lock().unwrap() = true;
+    let round = outbox.deliver_with(&s.client, &render).await.unwrap();
     assert_eq!(round.sent.len(), 2);
-    // the bot stops before its step (the buttons) is done
+    assert_eq!(
+        *render.asked.lock().unwrap(),
+        ["q", "after q", "next"],
+        "the step before the next row of the room"
+    );
     drop(outbox);
 
     let again = s.outbox();
     again.reconcile().await.unwrap();
-    let round = again.deliver(&s.client).await.unwrap();
-    assert_eq!(round.sent.len(), 1, "{:?}", round.sent);
-    let (row, event_id) = &round.sent[0];
-    assert_eq!((row.key.as_str(), &row.meta), ("q", &buttons));
-    assert_eq!(event_id.as_str(), format!("$ev-{}", s.fake.seen()[0].1));
-    assert_eq!(s.fake.bodies().len(), 2, "not sent again");
-    // reported once per start
-    assert!(again.deliver(&s.client).await.unwrap().sent.is_empty());
-    assert!(again.ack("q").await.unwrap());
-    assert!(again.ack("q").await.unwrap(), "done before counts");
-    assert!(!again.ack("plain").await.unwrap());
+    *render.steps_fail.lock().unwrap() = false;
+    let round = again.deliver_with(&s.client, &render).await.unwrap();
+    assert!(round.sent.is_empty(), "nothing sent again");
+    let steps = render.steps.lock().unwrap().clone();
+    assert_eq!(steps.len(), 1);
+    assert_eq!((steps[0].0.as_str(), &steps[0].2), ("q", &buttons));
+    assert_eq!(steps[0].1, format!("$ev-{}", s.fake.seen()[0].1));
+    assert_eq!(s.fake.bodies().len(), 2);
+    // done: once per start, and not after the next one (nor by another outbox on the store)
+    again.deliver_with(&s.client, &render).await.unwrap();
+    s.outbox().deliver_with(&s.client, &render).await.unwrap();
     drop(again);
-
     let third = s.outbox();
     third.reconcile().await.unwrap();
-    assert!(third.deliver(&s.client).await.unwrap().sent.is_empty());
+    third.deliver_with(&s.client, &render).await.unwrap();
+    assert_eq!(render.steps.lock().unwrap().len(), 1);
     let row = third.rows().await.unwrap().remove(0);
     assert!(row.acked && row.meta.is_null());
+    assert!(third.ack("q").await.unwrap(), "done before counts");
+    assert!(!third.ack("next").await.unwrap(), "no step to acknowledge");
 }
 
 #[cfg(feature = "sqlite")]
@@ -791,6 +818,16 @@ async fn the_sqlite_store_replaces_cancels_and_acknowledges_in_the_callers_trans
     assert_eq!(s.fake.bodies(), ["2,99 €", "never"]);
     let row = &round.sent[0].0;
     assert_eq!((row.group.as_deref(), row.follow_up), (Some("g"), true));
+    assert_eq!(render.steps.lock().unwrap().len(), 1, "its step was done");
+    // as if it were not: acknowledged in the caller's transaction
+    db.with(|c| {
+        c.execute(
+            "UPDATE mxbot_outbox SET acked = 0 WHERE dedup_key = 'deal'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     db.with(|c| {
         assert!(matches!(
             sqlite::replace(c, &later("deal", A, "1,99 €"))?,

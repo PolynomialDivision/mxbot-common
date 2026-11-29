@@ -419,11 +419,7 @@ match sqlite::replace(&tx, &Outgoing::later(&key, &room_id))? {   // a correctio
     Change::TooLate(row) => { /* being sent, tried or sent: edit row.event_id later */ }
     Change::NoRow => {}
 }
-let round = outbox.deliver_with(&bot.client, &sender).await?;
-for (row, event_id) in &round.sent {                        // the step after the send
-    add_buttons(event_id).await;
-    outbox.ack(&row.key).await?;                             // else reported again after a restart
-}
+let round = outbox.deliver_with(&bot.client, &sender).await?;   // sender.after_send: the buttons
 if outbox.group_done("notice:7").await? { outbox.remove_group("notice:7").await?; }
 ```
 
@@ -438,8 +434,9 @@ if outbox.group_done("notice:7").await? { outbox.remove_group("notice:7").await?
   `Change::TooLate` with the row. A `Sender` answering `Sent::NotNeeded` cancels it too
   (`Round::cancelled`).
 * Groups (`Outgoing::group`): `group_done`, then `remove_group` drops its rows at once.
-* A follow-up (`Outgoing::follow_up`): the sent row keeps its `meta` until `ack`; one not
-  acknowledged when the bot stopped is in `Round::sent` again after `reconcile`.
+* A follow-up (`Outgoing::follow_up`): `Sender::after_send` right after the send, before the
+  next row of the room; returning `true` acknowledges it (`ack`). The row keeps its `meta`
+  until then; a step a stop cut off is done by the first round after the restart.
 * The status file shows the queue (`pending`, `oldest_age_s`).
 * On disk: a row's content (the message text, in clear) only until it is sent; sent rows
   keep key, room, event ID and times for 7 days (dedup), at most 1000; failed rows keep

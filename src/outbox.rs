@@ -22,9 +22,10 @@
 //! * A row may belong to a group ([`Outgoing::group`]): whether all of a group is done
 //!   ([`Outbox::group_done`]), and dropping it as a whole then ([`Outbox::remove_group`]).
 //! * A row may need a step of the bot's after it was sent ([`Outgoing::follow_up`], e.g. the
-//!   reaction buttons under it): it is reported in [`Round::sent`], keeps its `meta` until the
-//!   bot acknowledges the step ([`Outbox::ack`]), and is reported again after a restart until
-//!   then.
+//!   reaction buttons under it): [`Sender::after_send`], right after the send and before the
+//!   next row of the room. Done, the row is acknowledged ([`Outbox::ack`]); a step a stop cut
+//!   off is done by the first round after the restart, with the row's `meta` (kept until
+//!   then).
 //! * Per room, rows go out in the order they were queued. A row that fails in a way the
 //!   server may get over (5xx, a timeout, no network) waits with a growing pause, and the
 //!   rows behind it in that room wait with it. A refusal that stays (403, the bot was
@@ -54,7 +55,7 @@ use std::{
 use anyhow::{Context, Result};
 use matrix_sdk::{
     ruma::{
-        events::room::MediaSource, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId,
+        events::room::MediaSource, EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId,
         TransactionId,
     },
     Client, Room, RoomState,
@@ -167,7 +168,7 @@ pub struct Row {
     /// The group it belongs to ([`Outgoing::group`]).
     #[serde(default)]
     pub group: Option<String>,
-    /// The bot does a step after the send and acknowledges it ([`Outbox::ack`]).
+    /// The bot does a step after the send ([`Sender::after_send`]).
     #[serde(default)]
     pub follow_up: bool,
     /// That step is done.
@@ -253,8 +254,9 @@ impl Outgoing {
         self
     }
 
-    /// The bot does a step once it was sent and acknowledges it ([`Outbox::ack`]); until then
-    /// the row keeps its `meta` and is reported again after a restart.
+    /// The bot does a step once it was sent ([`Sender::after_send`], which acknowledges it);
+    /// until then the row keeps its `meta`, and a step a stop cut off is done after the
+    /// restart.
     pub fn follow_up(mut self) -> Self {
         self.follow_up = true;
         self
@@ -376,6 +378,21 @@ pub trait Sender: Sync {
         row: &Row,
         retry: Retry,
     ) -> impl std::future::Future<Output = Sent> + Send;
+
+    /// The step after `row` (one with [`Outgoing::follow_up`]) went out as `event_id`: right
+    /// after the send, before the next row of its room; after a restart again, for a row
+    /// whose step a stop cut off. Whether it is done (else: again after the next restart).
+    /// It may run twice for a row, so it must not do twice what it did once (keys of its
+    /// own: [`Row::send_key`] with [`SendKey::part`]).
+    fn after_send(
+        &self,
+        room: &Room,
+        row: &Row,
+        event_id: &EventId,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        let _ = (room, row, event_id);
+        async { true }
+    }
 }
 
 /// What a [`Sender`] did with a row.
@@ -458,9 +475,7 @@ impl Policy {
 /// What a [`Outbox::deliver`] round did.
 #[derive(Debug, Default)]
 pub struct Round {
-    /// Rows that went out, as they were before (content and meta still there), with the event;
-    /// after a restart also those sent before whose follow-up was not acknowledged
-    /// ([`Outgoing::follow_up`]), with their `meta`.
+    /// Rows that went out, as they were before (content and meta still there), with the event.
     pub sent: Vec<(Row, OwnedEventId)>,
     /// Rows given up in this round (each reported here once).
     pub failed: Vec<Row>,
@@ -479,9 +494,9 @@ pub struct Outbox<S: Store> {
     files: Option<PathBuf>,
     status: crate::status::Queue,
     wake: Arc<tokio::sync::Notify>,
-    /// Sent rows whose follow-up a restart may have cut off ([`Outbox::reconcile`]): reported
-    /// again by the next round.
-    again: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// Its first round is still to come (or one of its rooms was not ready then): that round
+    /// does the follow-ups a stop may have cut off.
+    first_round: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<S: Store> Clone for Outbox<S> {
@@ -492,7 +507,7 @@ impl<S: Store> Clone for Outbox<S> {
             files: self.files.clone(),
             status: self.status.clone(),
             wake: Arc::clone(&self.wake),
-            again: Arc::clone(&self.again),
+            first_round: Arc::clone(&self.first_round),
         }
     }
 }
@@ -513,7 +528,7 @@ impl<S: Store> Outbox<S> {
             files: None,
             status: crate::status::queue(name),
             wake: Arc::new(tokio::sync::Notify::new()),
-            again: Arc::default(),
+            first_round: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
@@ -592,10 +607,10 @@ impl<S: Store> Outbox<S> {
     }
 
     /// After a start: rows a stop interrupted while they were being sent go again, with their
-    /// transaction ID (posted once), and sent rows whose follow-up was not acknowledged are
-    /// reported again by the next round. The number of the first.
+    /// transaction ID (posted once). The number of them. (The first round of an outbox does
+    /// the follow-ups a stop cut off: [`Sender::after_send`].)
     pub async fn reconcile(&self) -> Result<usize> {
-        let (interrupted, unacked) = self
+        let interrupted = self
             .blocking(|s| {
                 let rows = s.rows(&[State::Sending])?;
                 for row in &rows {
@@ -603,13 +618,7 @@ impl<S: Store> Outbox<S> {
                     row.state = State::Pending;
                     s.update(&row)?;
                 }
-                let unacked: Vec<u64> = s
-                    .rows(&[State::Sent])?
-                    .into_iter()
-                    .filter(|r| r.follow_up && !r.acked)
-                    .map(|r| r.id)
-                    .collect();
-                Ok((rows.len(), unacked))
+                Ok(rows.len())
             })
             .await?;
         if interrupted > 0 {
@@ -618,13 +627,6 @@ impl<S: Store> Outbox<S> {
                 "Outbox: sends a stop interrupted go again with their transaction IDs"
             );
         }
-        if !unacked.is_empty() {
-            info!(
-                count = unacked.len(),
-                "Outbox: sent rows whose follow-up a stop may have cut off are reported again"
-            );
-        }
-        *self.again.lock().unwrap_or_else(|p| p.into_inner()) = unacked;
         self.update_status().await;
         Ok(interrupted)
     }
@@ -661,8 +663,9 @@ impl<S: Store> Outbox<S> {
         self.change(key.to_owned(), cancel_in).await
     }
 
-    /// The follow-up of the sent row of `key` is done: it is not reported again, its `meta`
-    /// goes. Whether there is such a row (done before counts).
+    /// The follow-up of the sent row of `key` is done: it is not done again, its `meta` goes
+    /// ([`Sender::after_send`] returning `true` does this). Whether there is such a row (done
+    /// before counts).
     pub async fn ack(&self, key: &str) -> Result<bool> {
         let row = self
             .blocking({
@@ -761,14 +764,35 @@ impl<S: Store> Outbox<S> {
     /// [`Self::deliver`], a row made when it goes out sent by `sender`.
     pub async fn deliver_with(&self, client: &Client, sender: &impl Sender) -> Result<Round> {
         let mut round = Round::default();
-        let again = std::mem::take(&mut *self.again.lock().unwrap_or_else(|p| p.into_inner()));
-        if !again.is_empty() {
-            let sent = self.blocking(|s| s.rows(&[State::Sent])).await?;
-            for row in sent {
-                if again.contains(&row.id) && row.follow_up && !row.acked {
-                    if let Some(event_id) = row.event_id.clone() {
-                        round.sent.push((row, event_id));
+        if self
+            .first_round
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            // the follow-ups a stop may have cut off (after the send, before the step)
+            let unacked: Vec<Row> = self
+                .blocking(|s| s.rows(&[State::Sent]))
+                .await?
+                .into_iter()
+                .filter(|r| r.follow_up && !r.acked)
+                .collect();
+            if !unacked.is_empty() {
+                info!(
+                    count = unacked.len(),
+                    "Outbox: sent rows whose follow-up a stop may have cut off get it now"
+                );
+            }
+            for row in unacked {
+                let room = client.get_room(&row.room);
+                match (room_readiness(room.as_ref()), room, row.event_id.clone()) {
+                    (Readiness::Ready, Some(room), Some(event_id)) => {
+                        self.follow_up(sender, &room, &row, &event_id).await?;
                     }
+                    // not yet: the next round looks again
+                    (Readiness::Wait(_), _, _) => {
+                        self.first_round
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -857,6 +881,9 @@ impl<S: Store> Outbox<S> {
                         }
                         row.last_error = None;
                         self.save(row).await?;
+                        if sent.follow_up {
+                            self.follow_up(sender, &room, &sent, &event_id).await?;
+                        }
                         round.sent.push((sent, event_id));
                         continue;
                     }
@@ -904,6 +931,24 @@ impl<S: Store> Outbox<S> {
         self.prune().await?;
         self.update_status().await;
         Ok(round)
+    }
+
+    /// The bot's step after `row` went out, acknowledged when it is done.
+    async fn follow_up(
+        &self,
+        sender: &impl Sender,
+        room: &Room,
+        row: &Row,
+        event_id: &EventId,
+    ) -> Result<()> {
+        if sender.after_send(room, row, event_id).await {
+            let key = row.key.clone();
+            self.blocking(move |s| s.modify(&key, &mut ack_in)).await?;
+        } else {
+            warn!(room_id = %row.room, key = %row.key,
+                  "Outbox: the step after a send is not done; again after the next start");
+        }
+        Ok(())
     }
 
     async fn claim(&self, id: u64) -> Result<Option<Row>> {
