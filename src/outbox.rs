@@ -8,10 +8,23 @@
 //!   queued, and the bookkeeping of its tries. A [`crate::format::Message`] itself is not
 //!   stored. A file's bytes wait next to the store ([`Outbox::with_files`]) and are uploaded
 //!   when the row goes out.
-//! * States: [`State::Pending`] → [`State::Sending`] → [`State::Sent`] or [`State::Failed`].
-//!   A row that was being sent when the bot stopped goes again with its transaction ID
-//!   ([`Outbox::reconcile`]): the homeserver answers a repeated transaction ID with the event
-//!   it has, so it is posted once.
+//! * States: [`State::Pending`] → [`State::Sending`] → [`State::Sent`], [`State::Failed`] or
+//!   [`State::Cancelled`]. A row that was being sent when the bot stopped goes again with its
+//!   transaction ID ([`Outbox::reconcile`]): the homeserver answers a repeated transaction ID
+//!   with the event it has, so it is posted once.
+//! * What a row sends is made either when it is queued ([`Outgoing::new`]) or when it goes
+//!   out ([`Outgoing::later`]): then [`Outbox::deliver_with`] asks the bot's [`Sender`], which
+//!   renders it from the bot's own data (a table keyed by the row's key) and sends it with the
+//!   row's transaction ID, or says it is not needed any more.
+//! * A row still waiting and never tried can be changed ([`Outbox::replace`]) or cancelled
+//!   ([`Outbox::cancel`]); once it is being sent, was tried (it may be in the room already)
+//!   or is done, the answer is [`Change::TooLate`] with the row as it is.
+//! * A row may belong to a group ([`Outgoing::group`]): whether all of a group is done
+//!   ([`Outbox::group_done`]), and dropping it as a whole then ([`Outbox::remove_group`]).
+//! * A row may need a step of the bot's after it was sent ([`Outgoing::follow_up`], e.g. the
+//!   reaction buttons under it): it is reported in [`Round::sent`], keeps its `meta` until the
+//!   bot acknowledges the step ([`Outbox::ack`]), and is reported again after a restart until
+//!   then.
 //! * Per room, rows go out in the order they were queued. A row that fails in a way the
 //!   server may get over (5xx, a timeout, no network) waits with a growing pause, and the
 //!   rows behind it in that room wait with it. A refusal that stays (403, the bot was
@@ -75,15 +88,24 @@ pub enum State {
     Sent,
     /// It will not go out (refused for good, or too many tries).
     Failed,
+    /// It will not go out on purpose: cancelled while it waited, or not needed any more when
+    /// its turn came ([`Sent::NotNeeded`]). Not a failure.
+    Cancelled,
 }
 
 impl State {
+    /// Still to go out.
+    pub fn is_open(self) -> bool {
+        matches!(self, State::Pending | State::Sending)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             State::Pending => "pending",
             State::Sending => "sending",
             State::Sent => "sent",
             State::Failed => "failed",
+            State::Cancelled => "cancelled",
         }
     }
 
@@ -93,6 +115,7 @@ impl State {
             "sending" => State::Sending,
             "sent" => State::Sent,
             "failed" => State::Failed,
+            "cancelled" => State::Cancelled,
             _ => return None,
         })
     }
@@ -115,7 +138,8 @@ pub struct Row {
     pub key: String,
     pub room: OwnedRoomId,
     pub event_type: String,
-    /// The event content as sent; `None` once sent (the text is not kept).
+    /// The event content as sent; `None` once sent (the text is not kept), and for a row whose
+    /// content is made when it goes out ([`Outgoing::later`]).
     pub content: Option<Value>,
     /// A file to upload before the send ([`Outbox::with_files`]).
     #[serde(default)]
@@ -137,9 +161,42 @@ pub struct Row {
     #[serde(default)]
     pub last_error: Option<String>,
     /// The bot's own data about the send (what to do once it went out); dropped with the
-    /// content once sent.
+    /// content once sent (once its follow-up is acknowledged, for a row that has one).
     #[serde(default)]
     pub meta: Value,
+    /// The group it belongs to ([`Outgoing::group`]).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// The bot does a step after the send and acknowledges it ([`Outbox::ack`]).
+    #[serde(default)]
+    pub follow_up: bool,
+    /// That step is done.
+    #[serde(default)]
+    pub acked: bool,
+}
+
+impl Row {
+    /// The key to send it with ([`crate::send::post_with`]): its transaction ID, as it is.
+    pub fn send_key(&self) -> SendKey {
+        SendKey::stored(self.txn.clone())
+    }
+
+    /// Waiting and never tried: what it sends can still be changed or cancelled.
+    fn untouched(&self) -> bool {
+        self.state == State::Pending && self.attempts == 0
+    }
+}
+
+/// What became of a change to a waiting row ([`Outbox::replace`], [`Outbox::cancel`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// Done.
+    Made,
+    /// Not done: the row is being sent, was tried already (it may be in the room: a try that
+    /// timed out), or is sent, failed or cancelled. As it is now.
+    TooLate(Box<Row>),
+    /// There is no row with that key.
+    NoRow,
 }
 
 /// A send to queue ([`Outbox::enqueue`]).
@@ -148,10 +205,12 @@ pub struct Outgoing {
     key: String,
     room: OwnedRoomId,
     event_type: String,
-    content: Value,
+    content: Option<Value>,
     file: Option<Arc<Attachment>>,
     txn: OwnedTransactionId,
     meta: Value,
+    group: Option<String>,
+    follow_up: bool,
 }
 
 impl Outgoing {
@@ -163,11 +222,42 @@ impl Outgoing {
             key: key.into(),
             room: room.to_owned(),
             event_type: "m.room.message".to_owned(),
-            content: message.to_json(None),
+            content: Some(message.to_json(None)),
             file: message.attachment().cloned(),
             txn: TransactionId::new(),
             meta: Value::Null,
+            group: None,
+            follow_up: false,
         }
+    }
+
+    /// A message into `room` under `key` that the bot makes when it goes out: its [`Sender`]
+    /// renders it then, from what the bot keeps under `key` ([`Outbox::deliver_with`]).
+    pub fn later(key: impl Into<String>, room: &RoomId) -> Self {
+        Self {
+            key: key.into(),
+            room: room.to_owned(),
+            event_type: "m.room.message".to_owned(),
+            content: None,
+            file: None,
+            txn: TransactionId::new(),
+            meta: Value::Null,
+            group: None,
+            follow_up: false,
+        }
+    }
+
+    /// One of `group`'s rows ([`Outbox::group_done`], [`Outbox::remove_group`]).
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// The bot does a step once it was sent and acknowledges it ([`Outbox::ack`]); until then
+    /// the row keeps its `meta` and is reported again after a restart.
+    pub fn follow_up(mut self) -> Self {
+        self.follow_up = true;
+        self
     }
 
     /// A transaction ID of the port's ([`SendKey::txn_in`]) instead of a random one.
@@ -193,7 +283,7 @@ impl Outgoing {
             key: self.key.clone(),
             room: self.room.clone(),
             event_type: self.event_type.clone(),
-            content: Some(self.content.clone()),
+            content: self.content.clone(),
             file,
             txn: self.txn.clone(),
             state: State::Pending,
@@ -204,6 +294,9 @@ impl Outgoing {
             event_id: None,
             last_error: None,
             meta: self.meta.clone(),
+            group: self.group.clone(),
+            follow_up: self.follow_up,
+            acked: false,
         }
     }
 }
@@ -219,6 +312,97 @@ pub trait Store: Send + Sync + 'static {
     fn update(&self, row: &Row) -> Result<()>;
     /// Drop these rows.
     fn remove(&self, ids: &[u64]) -> Result<()>;
+    /// The row of `key`, changed by `f` in one step (nobody changes it meanwhile) when `f`
+    /// says so: as it is then, `None` without one.
+    fn modify(&self, key: &str, f: &mut dyn FnMut(&mut Row) -> bool) -> Result<Option<Row>>;
+    /// Take the row `id` for a try in one step: one still to go out becomes
+    /// [`State::Sending`] and comes back as it is now (changed since it was read, maybe);
+    /// `None` when it is not open any more (cancelled meanwhile).
+    fn claim(&self, id: u64) -> Result<Option<Row>>;
+}
+
+/// [`Outbox::replace`] on one row: the content and `meta` of `with`, if it is untouched.
+pub(crate) fn replace_in(row: &mut Row, with: &Outgoing) -> bool {
+    if !row.untouched() {
+        return false;
+    }
+    row.event_type = with.event_type.clone();
+    row.content = with.content.clone();
+    row.meta = with.meta.clone();
+    true
+}
+
+/// [`Outbox::cancel`] on one row.
+pub(crate) fn cancel_in(row: &mut Row) -> bool {
+    if !row.untouched() {
+        return false;
+    }
+    row.state = State::Cancelled;
+    row.done_at = Some(unix_now());
+    row.content = None;
+    row.meta = Value::Null;
+    true
+}
+
+/// [`Outbox::ack`] on one row: its follow-up is done (also when it was before).
+pub(crate) fn ack_in(row: &mut Row) -> bool {
+    if row.state != State::Sent || !row.follow_up || row.acked {
+        return false;
+    }
+    row.acked = true;
+    row.meta = Value::Null;
+    true
+}
+
+/// What a change did, from the row after it (`None`: there is none) and whether it was made.
+pub(crate) fn change_of(row: Option<Row>, made: bool) -> Change {
+    match row {
+        None => Change::NoRow,
+        Some(_) if made => Change::Made,
+        Some(row) => Change::TooLate(Box::new(row)),
+    }
+}
+
+/// Sends the rows whose content is made when they go out ([`Outgoing::later`]), for
+/// [`Outbox::deliver_with`].
+pub trait Sender: Sync {
+    /// Send `row` into `room` (joined) now, with its transaction ID ([`Row::send_key`]) and at
+    /// most `retry`'s attempts: render what it says from the bot's data, or say it is not
+    /// needed any more. Called again for the same row after a failure or a restart, so the
+    /// send must not post twice under its key.
+    fn send(
+        &self,
+        room: &Room,
+        row: &Row,
+        retry: Retry,
+    ) -> impl std::future::Future<Output = Sent> + Send;
+}
+
+/// What a [`Sender`] did with a row.
+#[derive(Debug)]
+pub enum Sent {
+    /// It went out as this event.
+    Event(OwnedEventId),
+    /// Not needed any more: the row ends as [`State::Cancelled`], not as a failure.
+    NotNeeded,
+    /// Sending failed: as the outbox's own sends, waits on a failure the server may get over,
+    /// given up on one that stays.
+    Error(matrix_sdk::Error),
+    /// Failed for a reason of the bot's that may pass (its database, a check against the
+    /// server): tried again later, a try counted.
+    Later(String),
+    /// It can never go out (what it would say is gone): given up.
+    Failed(String),
+}
+
+/// The [`Sender`] of [`Outbox::deliver`]: there is none, a row made when it goes out is
+/// given up.
+struct NoSender;
+
+impl Sender for NoSender {
+    async fn send(&self, _room: &Room, _row: &Row, _retry: Retry) -> Sent {
+        Sent::Failed("a row made when it goes out, and no sender for it".to_owned())
+    }
 }
 
 /// How rows are tried.
@@ -234,11 +418,12 @@ pub struct Policy {
     /// How long a row waits for a room that is not ready (not joined yet, upgraded) before it
     /// is looked at again. Not a try.
     pub room_wait: Duration,
-    /// How long a sent row (without its content) is kept, for the dedup key.
+    /// How long a sent or cancelled row (without its content) is kept, for the dedup key
+    /// (`Duration::MAX`: for good, a bot that looks its sent rows up later).
     pub keep_sent: Duration,
     /// How long a failed row (with its content) is kept.
     pub keep_failed: Duration,
-    /// At most this many sent rows are kept (the newest).
+    /// At most this many sent or cancelled rows are kept (the newest).
     pub max_sent: usize,
     /// A row queued longer ago than this is given up instead of tried (news that is stale by
     /// then); `None`: no limit.
@@ -273,10 +458,14 @@ impl Policy {
 /// What a [`Outbox::deliver`] round did.
 #[derive(Debug, Default)]
 pub struct Round {
-    /// Rows that went out, as they were before (content and meta still there), with the event.
+    /// Rows that went out, as they were before (content and meta still there), with the event;
+    /// after a restart also those sent before whose follow-up was not acknowledged
+    /// ([`Outgoing::follow_up`]), with their `meta`.
     pub sent: Vec<(Row, OwnedEventId)>,
     /// Rows given up in this round (each reported here once).
     pub failed: Vec<Row>,
+    /// Rows its [`Sender`] found not needed any more in this round.
+    pub cancelled: Vec<Row>,
     /// Rows still waiting after the round.
     pub waiting: usize,
     /// The last error of a row that waits, briefly.
@@ -290,6 +479,9 @@ pub struct Outbox<S: Store> {
     files: Option<PathBuf>,
     status: crate::status::Queue,
     wake: Arc<tokio::sync::Notify>,
+    /// Sent rows whose follow-up a restart may have cut off ([`Outbox::reconcile`]): reported
+    /// again by the next round.
+    again: Arc<std::sync::Mutex<Vec<u64>>>,
 }
 
 impl<S: Store> Clone for Outbox<S> {
@@ -300,6 +492,7 @@ impl<S: Store> Clone for Outbox<S> {
             files: self.files.clone(),
             status: self.status.clone(),
             wake: Arc::clone(&self.wake),
+            again: Arc::clone(&self.again),
         }
     }
 }
@@ -320,6 +513,7 @@ impl<S: Store> Outbox<S> {
             files: None,
             status: crate::status::queue(name),
             wake: Arc::new(tokio::sync::Notify::new()),
+            again: Arc::default(),
         }
     }
 
@@ -337,6 +531,10 @@ impl<S: Store> Outbox<S> {
 
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
     }
 
     async fn blocking<T, F>(&self, f: F) -> Result<T>
@@ -394,9 +592,10 @@ impl<S: Store> Outbox<S> {
     }
 
     /// After a start: rows a stop interrupted while they were being sent go again, with their
-    /// transaction ID (posted once). Their number.
+    /// transaction ID (posted once), and sent rows whose follow-up was not acknowledged are
+    /// reported again by the next round. The number of the first.
     pub async fn reconcile(&self) -> Result<usize> {
-        let interrupted = self
+        let (interrupted, unacked) = self
             .blocking(|s| {
                 let rows = s.rows(&[State::Sending])?;
                 for row in &rows {
@@ -404,7 +603,13 @@ impl<S: Store> Outbox<S> {
                     row.state = State::Pending;
                     s.update(&row)?;
                 }
-                Ok(rows.len())
+                let unacked: Vec<u64> = s
+                    .rows(&[State::Sent])?
+                    .into_iter()
+                    .filter(|r| r.follow_up && !r.acked)
+                    .map(|r| r.id)
+                    .collect();
+                Ok((rows.len(), unacked))
             })
             .await?;
         if interrupted > 0 {
@@ -413,14 +618,118 @@ impl<S: Store> Outbox<S> {
                 "Outbox: sends a stop interrupted go again with their transaction IDs"
             );
         }
+        if !unacked.is_empty() {
+            info!(
+                count = unacked.len(),
+                "Outbox: sent rows whose follow-up a stop may have cut off are reported again"
+            );
+        }
+        *self.again.lock().unwrap_or_else(|p| p.into_inner()) = unacked;
         self.update_status().await;
         Ok(interrupted)
     }
 
     /// All rows (tests, admin views).
     pub async fn rows(&self) -> Result<Vec<Row>> {
-        self.blocking(|s| s.rows(&[State::Pending, State::Sending, State::Sent, State::Failed]))
-            .await
+        self.blocking(|s| {
+            s.rows(&[
+                State::Pending,
+                State::Sending,
+                State::Sent,
+                State::Failed,
+                State::Cancelled,
+            ])
+        })
+        .await
+    }
+
+    /// The waiting row of `with`'s key says what `with` says (its content and `meta`; the
+    /// transaction ID, group and room stay), if it was never tried. A row made when it goes out
+    /// gets the new `meta`; what the bot renders it from, it changes itself on [`Change::Made`]
+    /// (in the same transaction: [`sqlite::replace`]).
+    pub async fn replace(&self, with: Outgoing) -> Result<Change> {
+        anyhow::ensure!(
+            with.file.is_none(),
+            "a file is not replaced in a waiting row"
+        );
+        let key = with.key.clone();
+        self.change(key, move |row| replace_in(row, &with)).await
+    }
+
+    /// The waiting row of `key` will not go out ([`State::Cancelled`]), if it was never tried.
+    pub async fn cancel(&self, key: &str) -> Result<Change> {
+        self.change(key.to_owned(), cancel_in).await
+    }
+
+    /// The follow-up of the sent row of `key` is done: it is not reported again, its `meta`
+    /// goes. Whether there is such a row (done before counts).
+    pub async fn ack(&self, key: &str) -> Result<bool> {
+        let row = self
+            .blocking({
+                let key = key.to_owned();
+                move |s| s.modify(&key, &mut ack_in)
+            })
+            .await?;
+        Ok(row.is_some_and(|r| r.state == State::Sent && r.follow_up && r.acked))
+    }
+
+    async fn change(
+        &self,
+        key: String,
+        mut f: impl FnMut(&mut Row) -> bool + Send + 'static,
+    ) -> Result<Change> {
+        let changed = self
+            .blocking(move |s| {
+                let mut made = false;
+                let row = s.modify(&key, &mut |row| {
+                    made = f(row);
+                    made
+                })?;
+                Ok(change_of(row, made))
+            })
+            .await?;
+        if changed == Change::Made {
+            self.update_status().await;
+        }
+        Ok(changed)
+    }
+
+    /// Whether every row of `group` is done (sent, failed or cancelled); a group without rows
+    /// is.
+    pub async fn group_done(&self, group: &str) -> Result<bool> {
+        let group = group.to_owned();
+        self.blocking(move |s| {
+            Ok(!s
+                .rows(&[State::Pending, State::Sending])?
+                .iter()
+                .any(|r| r.group.as_deref() == Some(group.as_str())))
+        })
+        .await
+    }
+
+    /// Drop all rows of `group` (and with them who it went to), if every one is done; whether
+    /// it was dropped.
+    pub async fn remove_group(&self, group: &str) -> Result<bool> {
+        let group = group.to_owned();
+        self.blocking(move |s| {
+            let rows: Vec<Row> = s
+                .rows(&[
+                    State::Pending,
+                    State::Sending,
+                    State::Sent,
+                    State::Failed,
+                    State::Cancelled,
+                ])?
+                .into_iter()
+                .filter(|r| r.group.as_deref() == Some(group.as_str()))
+                .collect();
+            if rows.iter().any(|r| r.state.is_open()) {
+                return Ok(false);
+            }
+            s.remove(&rows.iter().map(|r| r.id).collect::<Vec<_>>())?;
+            Ok(true)
+        })
+        .await
     }
 
     /// Rows still to go out, and when the oldest was queued.
@@ -443,8 +752,26 @@ impl<S: Store> Outbox<S> {
         }
     }
 
-    /// Send what is due, room by room in queue order.
+    /// Send what is due, room by room in queue order. A row made when it goes out
+    /// ([`Outgoing::later`]) is given up: that takes [`Self::deliver_with`].
     pub async fn deliver(&self, client: &Client) -> Result<Round> {
+        self.deliver_with(client, &NoSender).await
+    }
+
+    /// [`Self::deliver`], a row made when it goes out sent by `sender`.
+    pub async fn deliver_with(&self, client: &Client, sender: &impl Sender) -> Result<Round> {
+        let mut round = Round::default();
+        let again = std::mem::take(&mut *self.again.lock().unwrap_or_else(|p| p.into_inner()));
+        if !again.is_empty() {
+            let sent = self.blocking(|s| s.rows(&[State::Sent])).await?;
+            for row in sent {
+                if again.contains(&row.id) && row.follow_up && !row.acked {
+                    if let Some(event_id) = row.event_id.clone() {
+                        round.sent.push((row, event_id));
+                    }
+                }
+            }
+        }
         let now = unix_now();
         let open = self
             .blocking(|s| s.rows(&[State::Pending, State::Sending]))
@@ -456,28 +783,33 @@ impl<S: Store> Outbox<S> {
                 None => rooms.push((row.room.clone(), vec![row])),
             }
         }
-        let mut round = Round::default();
+        let stale = |row: &Row| {
+            self.policy
+                .max_age
+                .is_some_and(|age| now.saturating_sub(row.created_at) > age.as_secs())
+        };
         let mut uploads: HashMap<String, Arc<Attachment>> = HashMap::new();
         for (room_id, rows) in rooms {
             let room = client.get_room(&room_id);
-            match room_readiness(room.as_ref()) {
-                Readiness::Ready => {}
+            let (room, mut rows) = match room_readiness(room.as_ref()) {
+                Readiness::Ready => (room.expect("ready rooms are known"), rows.into_iter()),
                 Readiness::Wait(reason) => {
-                    for mut row in rows {
-                        if self
-                            .policy
-                            .max_age
-                            .is_some_and(|age| now.saturating_sub(row.created_at) > age.as_secs())
-                        {
-                            self.give_up(row, "too old to post any more".to_owned(), &mut round)
+                    for row in rows {
+                        if stale(&row) {
+                            self.give_up_open(row, "too old to post any more", &mut round)
                                 .await?;
                             continue;
                         }
                         if row.next_try_at <= now {
-                            row.state = State::Pending;
-                            row.next_try_at = now + self.policy.room_wait.as_secs();
-                            row.last_error = Some(reason.to_owned());
-                            self.save(row).await?;
+                            let at = now + self.policy.room_wait.as_secs();
+                            if let Some(mut row) = self.claim(row.id).await? {
+                                row.state = State::Pending;
+                                row.next_try_at = at;
+                                row.last_error = Some(reason.to_owned());
+                                self.save(row).await?;
+                            } else {
+                                continue;
+                            }
                         }
                         round.waiting += 1;
                     }
@@ -485,74 +817,105 @@ impl<S: Store> Outbox<S> {
                 }
                 Readiness::Gone(reason) => {
                     for row in rows {
-                        self.give_up(row, reason.to_owned(), &mut round).await?;
+                        self.give_up_open(row, reason, &mut round).await?;
                     }
                     continue;
                 }
-            }
-            let (rows, stale): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| {
-                self.policy
-                    .max_age
-                    .is_none_or(|age| now.saturating_sub(row.created_at) <= age.as_secs())
-            });
-            for row in stale {
-                self.give_up(row, "too old to post any more".to_owned(), &mut round)
-                    .await?;
-            }
-            let room = room.expect("ready rooms are known");
-            let mut rows = rows.into_iter();
-            while let Some(mut row) = rows.next() {
+            };
+            while let Some(row) = rows.next() {
+                if stale(&row) {
+                    self.give_up_open(row, "too old to post any more", &mut round)
+                        .await?;
+                    continue;
+                }
                 if row.next_try_at > now {
                     // the head waits: so does the rest of the room (order)
                     round.waiting += 1 + rows.len();
                     break;
                 }
-                row.state = State::Sending;
-                self.save(row.clone()).await?;
-                match self.send_row(&room, &row, &mut uploads).await {
-                    Ok(event_id) => {
+                // as it is now: changed or cancelled since the round read it, maybe
+                let Some(mut row) = self.claim(row.id).await? else {
+                    continue;
+                };
+                let outcome = match &row.content {
+                    Some(_) => match self.send_row(&room, &row, &mut uploads).await {
+                        Ok(event_id) => Sent::Event(event_id),
+                        Err(SendError::Matrix(e)) => Sent::Error(e),
+                        Err(SendError::File(e)) => Sent::Failed(format!("{e:#}")),
+                    },
+                    None => sender.send(&room, &row, self.policy.retry).await,
+                };
+                let (reason, transient, retry_after) = match outcome {
+                    Sent::Event(event_id) => {
                         let sent = row.clone();
                         row.state = State::Sent;
                         row.event_id = Some(event_id.clone());
                         row.done_at = Some(unix_now());
                         row.content = None;
-                        row.meta = Value::Null;
+                        if !row.follow_up {
+                            row.meta = Value::Null;
+                        }
                         row.last_error = None;
                         self.save(row).await?;
                         round.sent.push((sent, event_id));
+                        continue;
                     }
-                    Err(SendError::Matrix(e)) => {
-                        let (transient, retry_after) = classify_error(&e);
-                        row.attempts += 1;
-                        let reason = e.to_string();
-                        let exhausted = self
-                            .policy
-                            .max_attempts
-                            .is_some_and(|max| row.attempts >= max);
-                        if !transient || exhausted {
-                            self.give_up(row, reason, &mut round).await?;
-                            continue;
-                        }
-                        let pause = retry_after.unwrap_or_else(|| self.policy.pause(row.attempts));
-                        warn!(room_id = %row.room, key = %row.key, attempts = row.attempts,
-                              "Outbox: sending failed, trying again in {pause:?}: {reason}");
-                        row.state = State::Pending;
-                        row.next_try_at = unix_now() + pause.as_secs();
-                        row.last_error = Some(short(&reason));
-                        round.error = row.last_error.clone();
+                    Sent::NotNeeded => {
+                        let before = row.clone();
+                        row.state = State::Cancelled;
+                        row.done_at = Some(unix_now());
+                        row.content = None;
+                        row.meta = Value::Null;
                         self.save(row).await?;
-                        round.waiting += 1 + rows.len();
-                        break;
+                        round.cancelled.push(before);
+                        continue;
                     }
-                    Err(SendError::File(e)) => {
-                        self.give_up(row, format!("{e:#}"), &mut round).await?;
+                    Sent::Failed(reason) => {
+                        self.give_up(row, reason, &mut round).await?;
+                        continue;
                     }
+                    Sent::Error(e) => {
+                        let (transient, retry_after) = classify_error(&e);
+                        (e.to_string(), transient, retry_after)
+                    }
+                    Sent::Later(reason) => (reason, true, None),
+                };
+                row.attempts += 1;
+                let exhausted = self
+                    .policy
+                    .max_attempts
+                    .is_some_and(|max| row.attempts >= max);
+                if !transient || exhausted {
+                    self.give_up(row, reason, &mut round).await?;
+                    continue;
                 }
+                let pause = retry_after.unwrap_or_else(|| self.policy.pause(row.attempts));
+                warn!(room_id = %row.room, key = %row.key, attempts = row.attempts,
+                      "Outbox: sending failed, trying again in {pause:?}: {reason}");
+                row.state = State::Pending;
+                row.next_try_at = unix_now() + pause.as_secs();
+                row.last_error = Some(short(&reason));
+                round.error = row.last_error.clone();
+                self.save(row).await?;
+                round.waiting += 1 + rows.len();
+                break;
             }
         }
         self.prune().await?;
         self.update_status().await;
         Ok(round)
+    }
+
+    async fn claim(&self, id: u64) -> Result<Option<Row>> {
+        self.blocking(move |s| s.claim(id)).await
+    }
+
+    /// Give up `row` as read by the round, unless it changed meanwhile (cancelled).
+    async fn give_up_open(&self, row: Row, reason: &str, round: &mut Round) -> Result<()> {
+        match self.claim(row.id).await? {
+            Some(row) => self.give_up(row, reason.to_owned(), round).await,
+            None => Ok(()),
+        }
     }
 
     async fn give_up(&self, mut row: Row, reason: String, round: &mut Round) -> Result<()> {
@@ -609,21 +972,21 @@ impl<S: Store> Outbox<S> {
         Ok(Attachment::new(file.name.clone(), mime, data))
     }
 
-    /// Drop sent and failed rows past their time (and sent ones beyond [`Policy::max_sent`]),
-    /// and the files no open row needs.
+    /// Drop sent, cancelled and failed rows past their time (and sent or cancelled ones beyond
+    /// [`Policy::max_sent`]), and the files no open row needs.
     async fn prune(&self) -> Result<()> {
         let policy = self.policy.clone();
         let now = unix_now();
         let files_needed = self
             .blocking(move |s| {
-                let mut done = s.rows(&[State::Sent, State::Failed])?;
+                let mut done = s.rows(&[State::Sent, State::Cancelled, State::Failed])?;
                 let mut drop = Vec::new();
                 done.sort_by_key(|r| std::cmp::Reverse(r.done_at.unwrap_or(0)));
                 let mut sent_kept = 0;
                 for row in &done {
                     let age = now.saturating_sub(row.done_at.unwrap_or(now));
                     let keep = match row.state {
-                        State::Sent => {
+                        State::Sent | State::Cancelled => {
                             sent_kept += 1;
                             age <= policy.keep_sent.as_secs() && sent_kept <= policy.max_sent
                         }

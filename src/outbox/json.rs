@@ -115,4 +115,23 @@ impl Store for JsonStore {
     fn remove(&self, ids: &[u64]) -> Result<()> {
         self.change(|file| file.rows.retain(|r| !ids.contains(&r.id)))
     }
+
+    fn modify(&self, key: &str, f: &mut dyn FnMut(&mut Row) -> bool) -> Result<Option<Row>> {
+        self.change(|file| {
+            let row = file.rows.iter_mut().find(|r| r.key == key)?;
+            f(row);
+            Some(row.clone())
+        })
+    }
+
+    fn claim(&self, id: u64) -> Result<Option<Row>> {
+        self.change(|file| {
+            let row = file
+                .rows
+                .iter_mut()
+                .find(|r| r.id == id && r.state.is_open())?;
+            row.state = State::Sending;
+            Some(row.clone())
+        })
+    }
 }

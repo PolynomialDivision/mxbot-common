@@ -491,3 +491,319 @@ fn the_pause_doubles_up_to_its_cap() {
     assert_eq!(policy.pause(2), Duration::from_secs(60));
     assert_eq!(policy.pause(30), Duration::from_secs(3600));
 }
+
+// ── Changing a waiting row, cancelling it, groups, rows made when they go out, follow-ups ──
+
+/// A [`Sender`] for rows made when they go out: renders `meta.body`, or answers as `answer`
+/// says; what it was asked for is in `asked`.
+#[derive(Default)]
+struct Render {
+    asked: Mutex<Vec<String>>,
+    /// Per key: not needed, a reason that may pass, or one that stays.
+    answer: Mutex<HashMap<String, &'static str>>,
+    /// Cancel this key while sending (another task does, while the round runs).
+    cancels: Mutex<Option<(Outbox<JsonStore>, String)>>,
+}
+
+impl Sender for Render {
+    async fn send(&self, room: &Room, row: &Row, retry: Retry) -> Sent {
+        self.asked.lock().unwrap().push(row.key.clone());
+        let cancels = self.cancels.lock().unwrap().take();
+        if let Some((outbox, key)) = cancels {
+            assert_eq!(outbox.cancel(&key).await.unwrap(), Change::Made);
+        }
+        let answer = self.answer.lock().unwrap().get(&row.key).copied();
+        match answer {
+            Some("not needed") => return Sent::NotNeeded,
+            Some("later") => return Sent::Later("the bot's database is busy".into()),
+            Some("gone") => return Sent::Failed("what it says is gone".into()),
+            _ => {}
+        }
+        let body = row.meta["body"].as_str().unwrap_or_default().to_owned();
+        match crate::send::post_with(room, &text(&body), &row.send_key(), retry).await {
+            Ok(event_id) => Sent::Event(event_id),
+            Err(e) => Sent::Error(e),
+        }
+    }
+}
+
+fn later(key: &str, room: &str, body: &str) -> Outgoing {
+    Outgoing::later(key, &RoomId::parse(room).unwrap()).meta(json!({ "body": body }))
+}
+
+#[tokio::test]
+async fn a_waiting_row_is_replaced_until_it_was_tried_then_the_answer_says_why_not() {
+    let s = setup(Duration::from_millis(300)).await;
+    let outbox = s.outbox();
+    outbox.enqueue(out("k", A, "first")).await.unwrap();
+    assert_eq!(
+        outbox.replace(out("k", A, "corrected")).await.unwrap(),
+        Change::Made
+    );
+    assert_eq!(
+        outbox.replace(out("none", A, "x")).await.unwrap(),
+        Change::NoRow
+    );
+    // tried once and timed out: it may be in the room already, so it is not changed
+    s.fake.answer(Answer::Hang(Duration::from_secs(5)));
+    outbox.deliver(&s.client).await.unwrap();
+    let Change::TooLate(row) = outbox.replace(out("k", A, "again")).await.unwrap() else {
+        panic!("a tried row was replaced");
+    };
+    assert_eq!((row.state, row.attempts), (State::Pending, 1));
+    s.fake.answer(Answer::Ok);
+    outbox.deliver(&s.client).await.unwrap();
+    assert_eq!(s.fake.bodies(), ["corrected", "corrected"]);
+    // sent: the answer has its event, to edit instead
+    let Change::TooLate(row) = outbox.replace(out("k", A, "late")).await.unwrap() else {
+        panic!("a sent row was replaced");
+    };
+    assert_eq!(row.state, State::Sent);
+    assert_eq!(
+        row.event_id.unwrap().as_str(),
+        format!("$ev-{}", s.fake.seen()[1].1)
+    );
+    assert_eq!(s.fake.bodies().len(), 2, "nothing more went out");
+}
+
+#[tokio::test]
+async fn a_row_being_sent_is_not_replaced_or_cancelled() {
+    let s = setup(Duration::from_secs(30)).await;
+    let outbox = s.outbox();
+    outbox.enqueue(out("k", A, "hello")).await.unwrap();
+    s.fake.answer(Answer::Hang(Duration::from_secs(20)));
+    let round = outbox.deliver(&s.client);
+    let other = outbox.clone();
+    let check = async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let replaced = other.replace(out("k", A, "changed")).await.unwrap();
+        let cancelled = other.cancel("k").await.unwrap();
+        (replaced, cancelled)
+    };
+    let (_, (replaced, cancelled)) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(600), round),
+        check
+    );
+    for change in [replaced, cancelled] {
+        let Change::TooLate(row) = change else {
+            panic!("a row being sent was changed: {change:?}");
+        };
+        assert_eq!(row.state, State::Sending);
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_row_is_not_sent_not_a_failure_and_its_key_stays_taken() {
+    let s = setup(Duration::from_secs(5)).await;
+    let outbox = s.outbox();
+    outbox.enqueue(out("k", A, "never")).await.unwrap();
+    outbox.enqueue(out("next", A, "after")).await.unwrap();
+    assert_eq!(outbox.cancel("k").await.unwrap(), Change::Made);
+    assert_eq!(outbox.backlog().await.unwrap().0, 1);
+    let round = outbox.deliver(&s.client).await.unwrap();
+    assert!(round.failed.is_empty() && round.cancelled.is_empty());
+    assert_eq!(s.fake.bodies(), ["after"]);
+    let row = outbox.rows().await.unwrap().remove(0);
+    assert_eq!(row.state, State::Cancelled);
+    assert!(row.content.is_none(), "the text goes with it");
+    assert!(!outbox.enqueue(out("k", A, "again")).await.unwrap());
+    assert!(matches!(
+        outbox.cancel("k").await.unwrap(),
+        Change::TooLate(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_row_cancelled_while_the_round_runs_is_not_sent() {
+    let s = setup(Duration::from_secs(5)).await;
+    let outbox = s.outbox();
+    outbox.enqueue(later("first", A, "one")).await.unwrap();
+    outbox.enqueue(out("second", A, "two")).await.unwrap();
+    let render = Render::default();
+    *render.cancels.lock().unwrap() = Some((outbox.clone(), "second".into()));
+    let round = outbox.deliver_with(&s.client, &render).await.unwrap();
+    assert_eq!(round.sent.len(), 1);
+    assert_eq!(s.fake.bodies(), ["one"], "the round had read it before");
+}
+
+#[tokio::test]
+async fn a_row_made_when_it_goes_out_asks_the_sender_with_its_transaction_id() {
+    let s = setup(Duration::from_secs(5)).await;
+    let outbox = s.outbox();
+    for (key, body) in [("a", "made late"), ("b", "x"), ("c", "y"), ("d", "z")] {
+        outbox.enqueue(later(key, B, body)).await.unwrap();
+    }
+    let render = Render::default();
+    render
+        .answer
+        .lock()
+        .unwrap()
+        .extend([("b".to_owned(), "not needed"), ("c".to_owned(), "gone")]);
+    let round = outbox.deliver_with(&s.client, &render).await.unwrap();
+    assert_eq!(s.fake.bodies(), ["made late", "z"]);
+    let txn = &outbox.rows().await.unwrap()[0].txn;
+    assert_eq!(s.fake.seen()[0].1, txn.as_str(), "sent under the row's ID");
+    let keys = |rows: &[Row]| rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(&round.cancelled), ["b"]);
+    assert_eq!(keys(&round.failed), ["c"]);
+    assert_eq!(round.sent.len(), 2);
+    let states: Vec<State> = outbox
+        .rows()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.state)
+        .collect();
+    assert_eq!(
+        states,
+        [State::Sent, State::Cancelled, State::Failed, State::Sent]
+    );
+
+    // a reason of the bot's that may pass: a try counted, the room waits behind it
+    outbox.enqueue(later("e", A, "e")).await.unwrap();
+    outbox.enqueue(later("f", A, "f")).await.unwrap();
+    render
+        .answer
+        .lock()
+        .unwrap()
+        .insert("e".to_owned(), "later");
+    let round = outbox.deliver_with(&s.client, &render).await.unwrap();
+    assert_eq!(round.waiting, 2);
+    assert!(round.error.unwrap().contains("busy"));
+    let e = outbox
+        .rows()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.key == "e")
+        .unwrap();
+    assert_eq!((e.state, e.attempts), (State::Pending, 1));
+
+    // without a sender such a row cannot go out (e and f were due again, too)
+    outbox.enqueue(later("g", B, "g")).await.unwrap();
+    let round = outbox.deliver(&s.client).await.unwrap();
+    assert_eq!(keys(&round.failed), ["e", "f", "g"]);
+    assert_eq!(s.fake.bodies().len(), 2, "f never went");
+}
+
+#[tokio::test]
+async fn a_group_is_done_once_every_row_is_and_then_goes_as_a_whole() {
+    let s = setup(Duration::from_secs(5)).await;
+    let outbox = s.outbox();
+    for (key, room) in [("n1", A), ("n2", B)] {
+        outbox
+            .enqueue(out(key, room, key).group("notice:7"))
+            .await
+            .unwrap();
+    }
+    outbox.enqueue(out("other", A, "o")).await.unwrap();
+    assert!(!outbox.group_done("notice:7").await.unwrap());
+    assert!(!outbox.remove_group("notice:7").await.unwrap());
+    s.fake.down_rooms.lock().unwrap().push(B.to_owned());
+    outbox.deliver(&s.client).await.unwrap();
+    assert!(!outbox.group_done("notice:7").await.unwrap(), "n2 waits");
+    s.fake.down_rooms.lock().unwrap().clear();
+    outbox.deliver(&s.client).await.unwrap();
+    assert!(outbox.group_done("notice:7").await.unwrap());
+    assert!(outbox.remove_group("notice:7").await.unwrap());
+    let left: Vec<String> = outbox
+        .rows()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(left, ["other"]);
+    assert!(outbox.group_done("no such group").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_follow_up_not_acknowledged_is_reported_again_after_a_restart() {
+    let s = setup(Duration::from_secs(5)).await;
+    let outbox = s.outbox();
+    let buttons = json!({ "buttons": ["✅", "❌"] });
+    outbox
+        .enqueue(out("q", A, "question").follow_up().meta(buttons.clone()))
+        .await
+        .unwrap();
+    outbox.enqueue(out("plain", A, "no step")).await.unwrap();
+    let round = outbox.deliver(&s.client).await.unwrap();
+    assert_eq!(round.sent.len(), 2);
+    // the bot stops before its step (the buttons) is done
+    drop(outbox);
+
+    let again = s.outbox();
+    again.reconcile().await.unwrap();
+    let round = again.deliver(&s.client).await.unwrap();
+    assert_eq!(round.sent.len(), 1, "{:?}", round.sent);
+    let (row, event_id) = &round.sent[0];
+    assert_eq!((row.key.as_str(), &row.meta), ("q", &buttons));
+    assert_eq!(event_id.as_str(), format!("$ev-{}", s.fake.seen()[0].1));
+    assert_eq!(s.fake.bodies().len(), 2, "not sent again");
+    // reported once per start
+    assert!(again.deliver(&s.client).await.unwrap().sent.is_empty());
+    assert!(again.ack("q").await.unwrap());
+    assert!(again.ack("q").await.unwrap(), "done before counts");
+    assert!(!again.ack("plain").await.unwrap());
+    drop(again);
+
+    let third = s.outbox();
+    third.reconcile().await.unwrap();
+    assert!(third.deliver(&s.client).await.unwrap().sent.is_empty());
+    let row = third.rows().await.unwrap().remove(0);
+    assert!(row.acked && row.meta.is_null());
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn the_sqlite_store_replaces_cancels_and_acknowledges_in_the_callers_transaction() {
+    use super::sqlite::{self, SqliteStore};
+    static MIGRATIONS: &crate::sqlite::Migrations = &[(1, sqlite::SCHEMA)];
+    let s = setup(Duration::from_secs(5)).await;
+    let db = crate::sqlite::Db::open(
+        &s.dir.path().join("bot.sqlite3"),
+        MIGRATIONS,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    db.with(|c| {
+        let tx = c.transaction()?;
+        sqlite::enqueue(&tx, &later("deal", A, "3,99 €").group("g").follow_up())?;
+        sqlite::enqueue(&tx, &out("drop", A, "never"))?;
+        tx.commit()?;
+        // a change rolled back changes nothing
+        let tx = c.transaction()?;
+        assert_eq!(sqlite::cancel(&tx, "drop")?, Change::Made);
+        drop(tx);
+        let tx = c.transaction()?;
+        assert_eq!(
+            sqlite::replace(&tx, &later("deal", A, "2,99 €"))?,
+            Change::Made
+        );
+        tx.commit()?;
+        Ok(())
+    })
+    .unwrap();
+    let outbox = Outbox::new("test outbox", SqliteStore(db.clone())).with_policy(fast());
+    let render = Render::default();
+    let round = outbox.deliver_with(&s.client, &render).await.unwrap();
+    assert_eq!(s.fake.bodies(), ["2,99 €", "never"]);
+    let row = &round.sent[0].0;
+    assert_eq!((row.group.as_deref(), row.follow_up), (Some("g"), true));
+    db.with(|c| {
+        assert!(matches!(
+            sqlite::replace(c, &later("deal", A, "1,99 €"))?,
+            Change::TooLate(row) if row.state == State::Sent
+        ));
+        assert_eq!(sqlite::cancel(c, "none")?, Change::NoRow);
+        let tx = c.transaction()?;
+        assert!(sqlite::ack(&tx, "deal")?);
+        tx.commit()?;
+        Ok(())
+    })
+    .unwrap();
+    let row = db.with(|c| sqlite::by_key(c, "deal")).unwrap().unwrap();
+    assert!(row.acked && row.meta.is_null());
+    assert!(outbox.group_done("g").await.unwrap());
+}

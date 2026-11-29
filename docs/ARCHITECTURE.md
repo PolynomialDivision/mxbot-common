@@ -114,7 +114,8 @@ setting on `parse_as`, metrics from `supervise`/`send` once the network question
 - **Compatible by default.** Existing functions keep their signatures and behaviour. Changes
   in behaviour are bug or security fixes, named in the changelog of the commit.
 - **Business logic stays in the bot.** Plenum's meeting engine, cleaning's rotation,
-  kummerkasten's outbox and screens, game input, the deals chat: bespoke on purpose.
+  kummerkasten's screens, game input, the deals chat: bespoke on purpose. (Their outboxes
+  moved onto the shared `outbox` module later; what they send stays theirs, in a `Sender`.)
 - **Configuration stays declarative** in house-infra (matrix.yml → rendered `config.toml`).
 - **No new heavy crates.** rusqlite (already in every bot through the SDK), chrono/chrono-tz,
   `subtle` (already through vodozemac) are reused. Rejected: tokio-cron-scheduler, apalis,
@@ -296,7 +297,8 @@ setting on `parse_as`, metrics from `supervise`/`send` once the network question
 
 ## Not planned (and why)
 
-- **A fleet-wide persistent outbox.** Scheduled posts get at-least-once delivery from the
+- **A fleet-wide persistent outbox** (since built after all: the `outbox` module, one per
+  bot that needs it, not a central one). Scheduled posts get at-least-once delivery from the
   schedule ledger plus stable transaction IDs (tuwunel remembers them per device), without a
   second store per bot. Live replies (commands, translations, games) are not worth queuing.
 - **Per-user language in chat**, case-insensitive commands, one refusal wording everywhere,

@@ -407,12 +407,39 @@ outbox.enqueue(Outgoing::new(key, &room_id, &message).meta(json!({ "text": text 
 let round = outbox.deliver(&bot.client).await?;          // round.sent / failed / waiting
 ```
 
-* States `pending` → `sending` → `sent` / `failed`. Per room in queue order; a row that
+A bot with its own table (keyed by the row's `dedup_key`) queues `Outgoing::later(key, &room)`
+in the transaction of its decision and sends with `outbox.deliver_with(&client, &sender)`:
+its `Sender` renders the row from that table when it goes out and sends it with
+`row.send_key()`, or answers `Sent::NotNeeded`.
+
+```rust
+sqlite::enqueue(&tx, &Outgoing::later(&key, &room_id).group("notice:7").follow_up())?;
+match sqlite::replace(&tx, &Outgoing::later(&key, &room_id))? {   // a correction
+    Change::Made => { /* change what it is rendered from, in the same transaction */ }
+    Change::TooLate(row) => { /* being sent, tried or sent: edit row.event_id later */ }
+    Change::NoRow => {}
+}
+let round = outbox.deliver_with(&bot.client, &sender).await?;
+for (row, event_id) in &round.sent {                        // the step after the send
+    add_buttons(event_id).await;
+    outbox.ack(&row.key).await?;                             // else reported again after a restart
+}
+if outbox.group_done("notice:7").await? { outbox.remove_group("notice:7").await?; }
+```
+
+* States `pending` → `sending` → `sent` / `failed` / `cancelled`. Per room in queue order; a row that
   fails for now (5xx, timeout, no network) waits with a doubling pause (30 s up to 1 h),
   and the rows behind it in that room with it. A refusal that stays (403, the bot left or
   was kicked) fails the row once (`Round::failed`), the next one goes. A room not joined
   yet or upgraded holds its rows without counting a try. `Policy`: attempts (12),
   `max_age`, how long sent and failed rows are kept.
+* A row never tried can be replaced (`replace`) or cancelled (`cancel`, state `cancelled`,
+  not a failure); being sent, tried once (it may be in the room) or done, the answer is
+  `Change::TooLate` with the row. A `Sender` answering `Sent::NotNeeded` cancels it too
+  (`Round::cancelled`).
+* Groups (`Outgoing::group`): `group_done`, then `remove_group` drops its rows at once.
+* A follow-up (`Outgoing::follow_up`): the sent row keeps its `meta` until `ack`; one not
+  acknowledged when the bot stopped is in `Round::sent` again after `reconcile`.
 * The status file shows the queue (`pending`, `oldest_age_s`).
 * On disk: a row's content (the message text, in clear) only until it is sent; sent rows
   keep key, room, event ID and times for 7 days (dedup), at most 1000; failed rows keep
