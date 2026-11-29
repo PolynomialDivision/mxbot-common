@@ -164,9 +164,9 @@ pub enum Rooms {
     All,
     /// These rooms.
     Only(HashSet<OwnedRoomId>),
-    /// The bot decides, per event (a configured room, or a resident's private chat the server
-    /// confirms).
-    Check(Arc<dyn Fn(Event) -> BoxFuture<bool> + Send + Sync>),
+    /// The bot decides, per event and its kind (a configured room, or a resident's private
+    /// chat the server confirms).
+    Check(Arc<dyn Fn(Event, Kind) -> BoxFuture<bool> + Send + Sync>),
 }
 
 impl Rooms {
@@ -179,14 +179,24 @@ impl Rooms {
         F: Fn(Event) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
-        Rooms::Check(Arc::new(move |event| Box::pin(check(event))))
+        Rooms::Check(Arc::new(move |event, _| Box::pin(check(event))))
     }
 
-    async fn allow(&self, event: &Event) -> bool {
+    /// [`Self::check`] that also gets the event's kind: where a bot takes messages from more
+    /// rooms than reactions or member events, say.
+    pub fn check_kind<F, Fut>(check: F) -> Self
+    where
+        F: Fn(Event, Kind) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        Rooms::Check(Arc::new(move |event, kind| Box::pin(check(event, kind))))
+    }
+
+    async fn allow(&self, event: &Event, kind: Kind) -> bool {
         match self {
             Rooms::All => true,
             Rooms::Only(rooms) => rooms.contains(event.room.room_id()),
-            Rooms::Check(check) => check(event.clone()).await,
+            Rooms::Check(check) => check(event.clone(), kind).await,
         }
     }
 }
@@ -1003,7 +1013,7 @@ impl Core {
                 "Ignoring an unencrypted message in an encrypted room");
             return Outcome::Done;
         }
-        if !event.console && !self.options.rooms.allow(&event).await {
+        if !event.console && !self.options.rooms.allow(&event, kind).await {
             return Outcome::Done;
         }
 

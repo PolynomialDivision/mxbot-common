@@ -304,6 +304,186 @@ pub async fn deliver_after_gap(
     inbound.settled().await;
 }
 
+/// `events` in the timeline of `room` as one sync response to `client`, waiting for nothing:
+/// for a bot's handlers that do not receive through the pipeline (the test that pins a bot's
+/// behaviour before it moves). Handlers it spawned may still run: [`Homeserver::settle`].
+pub async fn sync_timeline(
+    server: &MatrixMockServer,
+    client: &Client,
+    room: &RoomId,
+    events: impl IntoIterator<Item = Raw<AnySyncTimelineEvent>>,
+) {
+    let room = sdk_test::JoinedRoomBuilder::new(room).add_timeline_bulk(events);
+    sync_with(server, client, |builder| {
+        builder.add_joined_room(room);
+    })
+    .await;
+}
+
+/// What the bot sent ([`Homeserver::sent`]).
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub room: OwnedRoomId,
+    /// The event type (`m.room.message`, `m.reaction`, …; `m.room.redaction` for a redaction).
+    pub event_type: String,
+    /// The content as sent.
+    pub content: Value,
+}
+
+impl Sent {
+    /// The plain body (of an edit: the `* …` fallback).
+    pub fn body(&self) -> &str {
+        self.content["body"].as_str().unwrap_or_default()
+    }
+
+    /// The body's first line.
+    pub fn first_line(&self) -> &str {
+        self.body().lines().next().unwrap_or_default()
+    }
+
+    /// `m.relates_to.rel_type` (`m.replace` for an edit, `m.annotation`, `m.thread`).
+    pub fn rel_type(&self) -> Option<&str> {
+        self.content["m.relates_to"]["rel_type"].as_str()
+    }
+
+    /// The event it relates to (an edit's or a reaction's target, a thread's root).
+    pub fn relates_to(&self) -> Option<&str> {
+        self.content["m.relates_to"]["event_id"].as_str()
+    }
+
+    /// The event a reply answers.
+    pub fn in_reply_to(&self) -> Option<&str> {
+        self.content["m.relates_to"]["m.in_reply_to"]["event_id"].as_str()
+    }
+
+    /// A reaction's key.
+    pub fn key(&self) -> Option<&str> {
+        self.content["m.relates_to"]["key"].as_str()
+    }
+
+    /// The event a redaction removes.
+    pub fn redacts(&self) -> Option<&str> {
+        self.content["redacts"].as_str()
+    }
+}
+
+/// Answers each send or redaction with an event ID of its own.
+#[derive(Clone)]
+struct NewEventIds(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl wiremock::Respond for NewEventIds {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ResponseTemplate::new(200).set_body_json(json!({"event_id": format!("$sent-{n}")}))
+    }
+}
+
+impl Homeserver {
+    /// From now on every send and redaction succeeds, each with an event ID of its own
+    /// (`$sent-1`, `$sent-2`, …), the rooms say they are not encrypted, and their member
+    /// lists add nothing to what the syncs said.
+    pub async fn accept_sends(&self) {
+        let ids = NewEventIds(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)));
+        for (verb, path) in [
+            ("PUT", r"/send/[^/]+/[^/]+$"),
+            ("PUT", r"/redact/[^/]+/[^/]+$"),
+        ] {
+            Mock::given(method(verb))
+                .and(path_regex(path))
+                .respond_with(ids.clone())
+                .mount(self.server.server())
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path_regex(r"/state/m\.room\.encryption/?$"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"errcode": "M_NOT_FOUND", "error": "no encryption"})),
+            )
+            .mount(self.server.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/members$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": []})))
+            .mount(self.server.server())
+            .await;
+    }
+
+    /// What the bot sent and redacted, oldest first.
+    pub async fn sent(&self) -> Vec<Sent> {
+        self.server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|request| request.method.as_str() == "PUT")
+            .filter_map(|request| {
+                let parts: Vec<&str> = request.url.path().split('/').collect();
+                let rooms = parts.iter().position(|p| *p == "rooms")?;
+                let room = urlencoding_decode(parts.get(rooms + 1)?);
+                let (event_type, mut content) = match *parts.get(rooms + 2)? {
+                    "send" => (
+                        urlencoding_decode(parts.get(rooms + 3)?),
+                        serde_json::from_slice(&request.body).ok()?,
+                    ),
+                    "redact" => (
+                        "m.room.redaction".to_owned(),
+                        serde_json::from_slice(&request.body).unwrap_or(json!({})),
+                    ),
+                    _ => return None,
+                };
+                if event_type == "m.room.redaction" {
+                    content["redacts"] = Value::from(urlencoding_decode(parts.get(rooms + 3)?));
+                }
+                Some(Sent {
+                    room: OwnedRoomId::try_from(room).ok()?,
+                    event_type,
+                    content,
+                })
+            })
+            .collect()
+    }
+
+    /// Wait until the server has had no request for 300 ms (at most 10 s): what a bot's
+    /// spawned handlers send is in then.
+    pub async fn settle(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = usize::MAX;
+        while std::time::Instant::now() < deadline {
+            let now = self
+                .server
+                .server()
+                .received_requests()
+                .await
+                .map_or(0, |r| r.len());
+            if now == seen {
+                return;
+            }
+            seen = now;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
+}
+
+fn urlencoding_decode(part: &str) -> String {
+    let bytes = part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&part[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `[security]` from TOML, for tests (`allowed_inviters` and `allowed_rooms` default to `[]`).
 pub fn security(toml: &str) -> SecurityConfig {
     let mut table: toml::Table = toml::from_str(toml).expect("a [security] table");

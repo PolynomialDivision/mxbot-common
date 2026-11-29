@@ -211,6 +211,63 @@ async fn what_reaches_the_handlers_and_what_does_not() {
 }
 
 #[tokio::test]
+async fn a_room_check_can_take_messages_from_more_rooms_than_other_kinds() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = recording(
+        setup
+            .builder()
+            .rooms(Rooms::check_kind(|event: Event, kind: Kind| async move {
+                event.room.room_id() == "!room:example.org" || kind == Kind::Message
+            })),
+        &seen,
+    )
+    .start()
+    .await
+    .unwrap();
+    let other = room_id!("!other:example.org");
+    let alice = from(other, "@alice:example.org");
+    setup
+        .deliver(
+            &inbound,
+            other,
+            vec![
+                alice
+                    .text_msg("hello")
+                    .event_id(event_id!("$said"))
+                    .into_raw_sync(),
+                alice
+                    .reaction(event_id!("$said"), "👍")
+                    .event_id(event_id!("$tap"))
+                    .into_raw_sync(),
+                alice
+                    .redaction(event_id!("$tap"))
+                    .event_id(event_id!("$untap"))
+                    .into_raw_sync(),
+                alice
+                    .member(user_id!("@alice:example.org"))
+                    .event_id(event_id!("$left"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    setup
+        .deliver(
+            &inbound,
+            room_id!("!room:example.org"),
+            vec![from(room_id!("!room:example.org"), "@alice:example.org")
+                .reaction(event_id!("$said"), "✅")
+                .event_id(event_id!("$here"))
+                .into_raw_sync()],
+        )
+        .await;
+    assert_eq!(
+        seen.lines(),
+        ["message $said hello", "reaction $here on $said ✅"]
+    );
+}
+
+#[tokio::test]
 async fn the_bots_own_events_go_only_to_their_handler() {
     let setup = setup().await;
     let seen = Seen::default();
