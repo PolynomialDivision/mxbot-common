@@ -17,7 +17,7 @@ New modules (features in brackets; everything else is always built):
 |---|---|---|
 | `supervise` | background loops: an ending/failing/panicking loop ends the bot (Docker restarts it); `Alive::tick` for hangs, `ok`/`failed` for loops that fail every round | plain `tokio::spawn`, email's `spawn_task` |
 | `heartbeat` (extended) | withheld while a loop is unhealthy; `<file>.reason` names it, the house-infra healthcheck prints it | sync-only liveness |
-| `events` | `is_replayed`: history from the first sync of an empty store is not a command | old commands run again after a store restore |
+| `events` (removed 2026-11-29: `Bot::start` makes an empty store's first sync, `dispatch`) | `is_replayed`: history from the first sync of an empty store is not a command | old commands run again after a store restore |
 | `send` (extended) | `txn_for(key)` stable transaction IDs, `send_until(deadline)` | ten-plus ad-hoc transaction-ID formats, 4 attempts and lost |
 | `media` | files/images encrypted in encrypted rooms, uploads retried, re-checked before the send | plaintext uploads in email, geoguessr, quiz |
 | `persist` (extended) | unique temp file, flush + fsync, `load_json_or_quarantine` | a race and silent truncation |
@@ -113,8 +113,8 @@ event once; unfinished events
 taken up at the next start; retries a handler asks for, on time; kept 30 days or what the bot
 says, with only the event IDs if it asks), late decryption on the room-key
 stream, gaps filled in for a bot that asks, the queues worked off at SIGTERM. A store's first
-sync runs inside `Bot::start`, before any handler exists, so `events::is_replayed` is always
-false now (kept for one phase). `health` is one verdict (session, last sync, unhealthy loops)
+sync runs inside `Bot::start`, before any handler exists, so no handler sees its history (this
+replaced `events::is_replayed`, removed once the last bot had moved). `health` is one verdict (session, last sync, unhealthy loops)
 for the status file, the heartbeat (written by the status writer, no longer by the sync) and
 `<bot> --healthcheck`. The bots move onto the pipeline one by one (heating-bot first).
 

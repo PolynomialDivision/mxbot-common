@@ -412,13 +412,6 @@ impl AdminConsole {
         {
             return Dispatch::Continue;
         }
-        // History from the first sync of an empty store: not a command (also for the bot's own
-        // commands behind the console). Since that sync runs inside `Bot::start`, before any
-        // handler exists, this is never true for a bot started that way (`events`).
-        if crate::events::is_replayed(event.origin_server_ts) {
-            info!(user_id = %event.sender, room_id = %room.room_id(), "Ignoring a command sent before this store existed");
-            return Dispatch::Handled;
-        }
         self.handle_text(room, &event.sender, &text.body, encryption)
             .await
     }

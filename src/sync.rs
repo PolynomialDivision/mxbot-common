@@ -2,7 +2,7 @@
 
 use std::{
     sync::OnceLock,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use matrix_sdk::{
@@ -136,7 +136,6 @@ pub(crate) async fn sync_empty_store(client: &Client, stop: &Stop, backoff: Back
 pub(crate) async fn initial_sync_until(client: &Client, stop: &Stop, backoff: Backoff) {
     if !has_sync_position(client).await {
         // not after `Bot::start` (which made this sync): history may reach handlers here
-        crate::events::starting_from_empty_store(SystemTime::now());
         info!("Starting from an empty store: messages sent before now are history, not commands");
     }
     sync_once_until(client, stop, backoff, "Initial Matrix sync").await;
@@ -396,8 +395,7 @@ mod tests {
     async fn the_first_sync_is_retried_until_it_succeeds() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        // a store with a sync position: an empty one would mark history as replayed for every
-        // test of this binary (`events`)
+        // a store with a sync position
         server.mock_sync().ok_and_run(&client, |_| {}).await;
         server
             .mock_sync()

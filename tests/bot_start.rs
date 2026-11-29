@@ -1,7 +1,4 @@
 //! `Bot::start` and the first sync against a mock homeserver (`mxbot_common::testing`).
-//!
-//! A test binary of its own: a first sync from an empty store marks history as replayed for
-//! the whole process (`events`), which the library's unit tests must not see.
 
 use mxbot_common::testing::{security, Homeserver, BOT_DEVICE, BOT_USER};
 

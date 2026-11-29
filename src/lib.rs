@@ -16,7 +16,6 @@
 //! * [`dispatch`]: the inbound pipeline: typed handlers, guards, per-room queues off the sync
 //!   loop, a ledger (each event once), late decryption, gaps filled in, a drained stop.
 //! * [`health`]: one verdict for the status file, the heartbeat and `--healthcheck`.
-//! * [`events`]: deprecated; an empty store's history reaches no handler (`Bot::start`).
 //! * [`heartbeat`]: optional liveness file for container health checks.
 //! * [`supervise`]: background loops whose end restarts the bot, and whose
 //!   missing rounds stop the heartbeat.
@@ -51,7 +50,6 @@ pub mod config;
 #[cfg(feature = "directory")]
 pub mod directory;
 pub mod dispatch;
-pub mod events;
 pub mod format;
 pub mod health;
 pub mod heartbeat;
