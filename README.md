@@ -391,6 +391,38 @@ let n: i64 = db.run(|c| Ok(c.query_row("SELECT count(*) FROM things", [], |r| r.
   as `sqlite::rusqlite`); a bot that compiles SQLite in keeps rusqlite's
   `bundled` in its own `Cargo.toml`.
 
+## Outbox (`outbox`)
+
+Messages that must reach a room across a restart or a homeserver that is away: one row
+per logical send under a dedup key, sent through the port with the transaction ID chosen
+when it was queued (a send a stop interrupted goes again and is posted once).
+
+```rust
+use mxbot_common::outbox::{json::JsonStore, Outbox, Outgoing};
+
+let outbox = Outbox::new("heating posts", JsonStore::open(store.join("outbox.json"))?)
+    .with_files(store.join("outbox-files"));           // only for messages with a file
+outbox.reconcile().await?;                              // once, after the first sync
+outbox.enqueue(Outgoing::new(key, &room_id, &message).meta(json!({ "text": text }))).await?;
+let round = outbox.deliver(&bot.client).await?;          // round.sent / failed / waiting
+```
+
+* States `pending` → `sending` → `sent` / `failed`. Per room in queue order; a row that
+  fails for now (5xx, timeout, no network) waits with a doubling pause (30 s up to 1 h),
+  and the rows behind it in that room with it. A refusal that stays (403, the bot left or
+  was kicked) fails the row once (`Round::failed`), the next one goes. A room not joined
+  yet or upgraded holds its rows without counting a try. `Policy`: attempts (12),
+  `max_age`, how long sent and failed rows are kept.
+* The status file shows the queue (`pending`, `oldest_age_s`).
+* On disk: a row's content (the message text, in clear) only until it is sent; sent rows
+  keep key, room, event ID and times for 7 days (dedup), at most 1000; failed rows keep
+  their content 7 days. A file's bytes wait in the files directory until no open row needs
+  them.
+* `json::JsonStore` (one file, rewritten atomically on every change) for the small bots;
+  `sqlite::SqliteStore` (feature `sqlite`) on the bot's database, its table `SCHEMA` added
+  as the bot's next migration, `sqlite::enqueue(&tx, …)` inside the caller's transaction,
+  then `outbox.wake()`.
+
 ## Developing against a local checkout
 
 Cargo resolves the git dependency from GitHub. To build a bot against local

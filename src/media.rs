@@ -98,6 +98,11 @@ impl Attachment {
         &self.file_name
     }
 
+    /// The bytes.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
     /// The size in bytes.
     pub fn len(&self) -> usize {
         self.data.len()

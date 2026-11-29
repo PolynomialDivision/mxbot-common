@@ -56,6 +56,7 @@ pub mod logging;
 pub mod media;
 #[cfg(feature = "directory")]
 pub mod membership;
+pub mod outbox;
 pub mod persist;
 pub mod pins;
 pub mod private;

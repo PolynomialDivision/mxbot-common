@@ -52,6 +52,12 @@ pub async fn load_json_or_quarantine<T: DeserializeOwned + Default>(path: &Path)
 /// reach the disk before the rename (fsync), so a power cut leaves the old or
 /// the new file, never an empty one.
 pub async fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    let data = serde_json::to_string_pretty(value)?;
+    save_bytes_atomic(path, data.as_bytes()).await
+}
+
+/// [`save_json_atomic`] for bytes.
+pub async fn save_bytes_atomic(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -64,10 +70,9 @@ pub async fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> 
             NEXT.fetch_add(1, Ordering::Relaxed)
         ),
     );
-    let data = serde_json::to_string_pretty(value)?;
     let written = async {
         let mut file = tokio::fs::File::create(&tmp).await?;
-        tokio::io::AsyncWriteExt::write_all(&mut file, data.as_bytes()).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, data).await?;
         // tokio writes in the background: only flush reports a failed write (a full disk);
         // sync_all would keep it to itself and the rename would put a short file in place.
         tokio::io::AsyncWriteExt::flush(&mut file).await?;
@@ -86,6 +91,44 @@ pub async fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(dir) = tokio::fs::File::open(parent).await {
             let _ = dir.sync_all().await;
+        }
+    }
+    Ok(())
+}
+
+/// [`save_json_atomic`] for code that blocks anyway (a store behind a lock, in
+/// `spawn_blocking`): the same temporary file, fsync and rename.
+pub fn save_json_atomic_blocking<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = sidecar(
+        path,
+        &format!(
+            "tmp-{}-b{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ),
+    );
+    let data = serde_json::to_vec_pretty(value)?;
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&data)?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("Writing {}", tmp.display()));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("Replacing {}", path.display()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
     }
     Ok(())
