@@ -614,9 +614,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1578,9 +1578,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "itertools"
@@ -1936,7 +1936,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "anymap3",
  "as_variant",
@@ -1992,7 +1992,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-base"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "as_variant",
  "assert_matches",
@@ -2024,7 +2024,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-common"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "eyeball-im",
  "futures-core",
@@ -2047,7 +2047,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-crypto"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "aes",
  "as_variant",
@@ -2086,7 +2086,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-indexeddb"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2118,7 +2118,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-sqlite"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "as_variant",
  "async-trait",
@@ -2146,7 +2146,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-store-encryption"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2168,7 +2168,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-test"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "as_variant",
  "ctor",
@@ -2191,7 +2191,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-test-macros"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "quote",
  "syn 3.0.10",

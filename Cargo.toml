@@ -55,10 +55,10 @@ pulldown-cmark     = { version = "0.13", default-features = false, features = ["
 # tools/bots/bot-local.sh`. The fork update switches these branch names and the lock
 # (`tools/bots/update-sdk-fork.sh --push`).
 # automatic-room-key-forwarding is a default of the SDK and stays on.
-matrix-sdk         = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0", features = ["e2e-encryption", "sqlite"] }
-matrix-sdk-crypto  = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0" }
+matrix-sdk         = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0", features = ["e2e-encryption", "sqlite"] }
+matrix-sdk-crypto  = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0" }
 # Sync responses and events for the mock homeserver (testing).
-matrix-sdk-test    = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0", optional = true }
+matrix-sdk-test    = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0", optional = true }
 # SQLite stores (sqlite): the version the SDK's sqlite store already links; no bundled build here.
 rusqlite           = { version = "0.41", default-features = false, optional = true }
 serde              = { version = "1", features = ["derive"] }
@@ -82,8 +82,8 @@ required-features = ["calendar"]
 
 [dev-dependencies]
 # The mock homeserver in the unit tests, whatever the features (src/testing.rs).
-matrix-sdk      = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0", features = ["testing"] }
-matrix-sdk-test = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-mentions-0.20.0" }
+matrix-sdk      = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0", features = ["testing"] }
+matrix-sdk-test = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0" }
 tempfile        = "3"
 wiremock        = "0.6"
 tokio           = { version = "1", features = ["macros", "rt-multi-thread"] }
