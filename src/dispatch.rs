@@ -63,7 +63,7 @@ use matrix_sdk::{
     room::{IncludeRelations, MessagesOptions, RelationsOptions},
     ruma::{
         events::{relation::RelationType, TimelineEventType},
-        OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt,
+        OwnedEventId, OwnedRoomId, OwnedUserId, UInt,
     },
     sync::RoomUpdates,
     Client, Room, RoomState,
@@ -205,8 +205,9 @@ impl Rooms {
 }
 
 /// The events a bot follows after a gap: for each room, the bot's messages whose reactions
-/// count (its buttons, its questions).
-pub type Tracked = Arc<dyn Fn(&RoomId) -> Vec<OwnedEventId> + Send + Sync>;
+/// count (its buttons, its questions). Asked when it is needed (at the start, after a gap),
+/// so it may wait for the bot's state.
+pub type Tracked = Arc<dyn Fn(OwnedRoomId) -> BoxFuture<Vec<OwnedEventId>> + Send + Sync>;
 
 type Handler<T> = Arc<dyn Fn(Event, T) -> BoxFuture<Outcome> + Send + Sync>;
 
@@ -404,12 +405,15 @@ impl InboundBuilder {
     }
 
     /// After a gap in a room's sync, and once at the start, read the reactions on the bot's
-    /// `tracked` messages there (`/relations`) and hand on the ones not handled yet.
-    pub fn recover_reactions(
-        mut self,
-        tracked: impl Fn(&RoomId) -> Vec<OwnedEventId> + Send + Sync + 'static,
-    ) -> Self {
-        self.options.recover_reactions = Some(Arc::new(tracked));
+    /// `tracked` messages there (`/relations`) and hand on the ones not handled yet. `tracked`
+    /// is asked for each room then, from the bot's state as it is at that moment; it should
+    /// name only the messages whose reactions the bot still waits for, one request each.
+    pub fn recover_reactions<F, Fut>(mut self, tracked: F) -> Self
+    where
+        F: Fn(OwnedRoomId) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<OwnedEventId>> + Send + 'static,
+    {
+        self.options.recover_reactions = Some(Arc::new(move |room| Box::pin(tracked(room))));
         self
     }
 
@@ -1221,7 +1225,7 @@ impl Core {
         let Some(tracked) = &self.options.recover_reactions else {
             return;
         };
-        for target in tracked(room.room_id()) {
+        for target in tracked(room.room_id().to_owned()).await {
             let mut from = None;
             let mut found = Vec::new();
             for _ in 0..MAX_PAGES {

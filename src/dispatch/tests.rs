@@ -853,10 +853,13 @@ async fn a_gap_with_a_reaction_on_a_tracked_message_ends_with_the_reaction_count
         .builder()
         .ledger_started(SystemTime::now() - Duration::from_secs(3600))
         .recover_reactions(move |room| {
-            if room == room_id!("!room:example.org") {
-                vec![tracked.clone()]
-            } else {
-                Vec::new()
+            let tracked = tracked.clone();
+            async move {
+                if room == room_id!("!room:example.org") {
+                    vec![tracked]
+                } else {
+                    Vec::new()
+                }
             }
         })
         .on_reaction({
@@ -924,6 +927,83 @@ async fn a_gap_with_a_reaction_on_a_tracked_message_ends_with_the_reaction_count
     )
     .await;
     assert_eq!(counted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_tracked_messages_are_asked_for_when_a_gap_comes_from_the_bots_state() {
+    let setup = setup().await;
+    let counted = Seen::default();
+    let question: OwnedEventId = owned_event_id!("$question");
+    // the bot's state, behind an async lock: nothing tracked yet at the start
+    let state = Arc::new(tokio::sync::Mutex::new(Vec::<OwnedEventId>::new()));
+    let inbound = setup
+        .builder()
+        .ledger_started(SystemTime::now() - Duration::from_secs(3600))
+        .recover_reactions({
+            let state = Arc::clone(&state);
+            move |_| {
+                let state = Arc::clone(&state);
+                async move { state.lock().await.clone() }
+            }
+        })
+        .on_reaction({
+            let counted = counted.clone();
+            move |ev: Event, reaction: Reaction| {
+                let counted = counted.clone();
+                async move { counted.push(format!("{} {}", ev.event_id, reaction.key)) }
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    inbound.settled().await;
+    assert!(
+        setup
+            .server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.url.path().contains("/relations/")),
+        "nothing tracked at the start: nothing asked"
+    );
+    // the bot posts its question later; its state is busy for a moment when the gap comes
+    state.lock().await.push(question.clone());
+    setup
+        .server
+        .mock_room_relations()
+        .match_target_event(question.clone())
+        .ok(RoomRelationsResponseTemplate::default().events(vec![from(
+            room_id!("!room:example.org"),
+            "@alice:example.org",
+        )
+        .server_ts(u64::from(
+            matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0,
+        ))
+        .reaction(&question, "✅")
+        .event_id(event_id!("$tap"))
+        .into_raw_timeline()]))
+        .mount()
+        .await;
+    let busy = Arc::clone(&state).lock_owned().await;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(busy);
+    });
+    deliver_after_gap(
+        &setup.server,
+        &setup.client,
+        &inbound,
+        room_id!("!room:example.org"),
+        "before-the-gap",
+        vec![from(room_id!("!room:example.org"), "@bob:example.org")
+            .text_msg("later")
+            .event_id(event_id!("$later"))
+            .into_raw_sync()],
+    )
+    .await;
+    assert_eq!(counted.lines(), ["$tap ✅"]);
 }
 
 #[tokio::test]
@@ -1241,7 +1321,10 @@ async fn a_recovery_leaves_alone_what_came_before_the_ledger_or_was_handled_befo
         .builder()
         .ledger_started(SystemTime::now() - Duration::from_secs(50 * 60))
         .handled_before([owned_event_id!("$in-the-old-register")])
-        .recover_reactions(move |_| vec![tracked.clone()])
+        .recover_reactions(move |_| {
+            let tracked = tracked.clone();
+            async move { vec![tracked] }
+        })
         .on_reaction({
             let counted = counted.clone();
             move |ev: Event, _: Reaction| {
@@ -1431,7 +1514,10 @@ async fn the_ledger_keeps_a_handled_event_as_long_as_the_bot_says_and_only_its_i
                 owned_event_id!("$in-the-old-register"),
                 SystemTime::now() - Duration::from_secs(20 * 60),
             )])
-            .recover_reactions(move |_| vec![tracked.clone()]),
+            .recover_reactions(move |_| {
+                let tracked = tracked.clone();
+                async move { vec![tracked] }
+            }),
         &seen,
     )
     .start()

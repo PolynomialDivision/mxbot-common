@@ -89,7 +89,7 @@ comes again, and takes up at the next start what a stop or a crash cut off. An e
 arrives without its room key waits for it (`late_decryption_window`, an hour by default). After
 a gap in the sync, `recover_messages(window)` reads the room's events of the gap back and
 `recover_reactions(tracked)` the reactions on the bot's tracked messages (also once at the
-start). Tests: `testing::deliver`, `deliver_after_gap`, `events`, `Homeserver::join`,
+start; `tracked` is an async closure asked per room at that moment). Tests: `testing::deliver`, `deliver_after_gap`, `events`, `Homeserver::join`,
 `admin_dm` and `Inbound::settled`.
 
 A bot that still has its own handlers starts each message handler with the admin console:
