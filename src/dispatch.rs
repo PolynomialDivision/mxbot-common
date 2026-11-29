@@ -1,0 +1,1281 @@
+//! The inbound pipeline: how a bot receives events.
+//!
+//! A bot registers typed handlers on [`crate::Bot::inbound`] instead of calling
+//! `Client::add_event_handler`, and the pipeline does what every bot did at the top of its
+//! handlers, once:
+//!
+//! * **Normalise** ([`Event`] plus [`Said`], [`Edit`], [`Reaction`], [`Redaction`], [`Member`]):
+//!   the same way for an event from a sync, after a gap, decrypted late or fetched again.
+//! * **Guard**, in this order: the room is joined; the bot's own events go only to
+//!   [`InboundBuilder::on_own`]; the admin console answers its commands and marks what an
+//!   admin sends in their console chat ([`Event::console`]); events older than a kind's
+//!   [`InboundBuilder::max_age`] are dropped; with [`InboundBuilder::require_encryption`] a
+//!   message sent in the clear into an encrypted room is dropped (reactions and redactions
+//!   are never encrypted by clients: they count); the bot's [`Rooms`] decide the rest (what
+//!   the console passed always counts).
+//! * **Queue per lane** ([`Lanes`], per room by default): the sync loop never waits for a
+//!   handler. Events of one lane are handled one after another, in order; lanes run side by
+//!   side. A panicking handler is counted (`inbound_panics` in the status file) and the next
+//!   event goes on.
+//! * **Ledger** (`inbound.sqlite3` in the bot's store directory, `ledger.rs`): every event is
+//!   handled once, whichever way it comes again. One whose handler a stop or a crash cut off
+//!   is fetched and handled at the next start; a handler can ask to see an event again later
+//!   ([`Outcome::RetryIn`]), and that survives a restart too.
+//! * **Late decryption**: an event that arrives without its room key waits in the ledger;
+//!   when the key comes (or at a sweep every few minutes) it is fetched again and handled
+//!   like any other, once ([`InboundBuilder::late_decryption_window`]).
+//! * **Gaps**: a sync that skipped events in a room (`limited`) is filled in for a bot that
+//!   asked ([`InboundBuilder::recover_messages`], [`InboundBuilder::recover_reactions`]),
+//!   before the newer events of that room, through the same guards and ledger.
+//! * **Stop**: [`crate::Bot::run`] stops syncing at SIGTERM, then waits up to
+//!   [`crate::sync::STOP_GRACE`] for the queues ([`Inbound::drain`]); what is left is taken up
+//!   at the next start.
+//!
+//! The pipeline reads every sync response (`Client::subscribe_to_all_room_updates`), whoever
+//! drives the sync. A store's first sync is made inside [`crate::BotBuilder::start`], before
+//! the pipeline exists: no handler ever sees the history an empty store brings along.
+
+mod event;
+mod ledger;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    panic::AssertUnwindSafe,
+    path::Path,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::Result;
+use futures_util::{FutureExt, StreamExt};
+use matrix_sdk::{
+    deserialized_responses::TimelineEvent,
+    room::{IncludeRelations, MessagesOptions, RelationsOptions},
+    ruma::{
+        events::{relation::RelationType, TimelineEventType},
+        OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt,
+    },
+    sync::RoomUpdates,
+    Client, Room, RoomState,
+};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tracing::{debug, error, info, warn};
+
+use event::{normalise, Normalised, What};
+pub use event::{Edit, Event, Kind, Member, Origin, Reaction, Redaction, Said, Undecryptable};
+use ledger::{Claim, Ledger};
+
+use crate::{
+    admin::{AdminConsole, Dispatch},
+    command::{Commands, Parsed, Spec},
+};
+
+/// What a handler says when it is done with an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    /// Hand it over again after this long (fetched from the server then; kept across a
+    /// restart), up to [`InboundBuilder::retries`] times in all.
+    RetryIn(Duration),
+}
+
+impl From<()> for Outcome {
+    fn from((): ()) -> Self {
+        Outcome::Done
+    }
+}
+
+/// A command of the bot's table ([`InboundBuilder::commands`]) and the message it came in.
+#[derive(Clone, Debug)]
+pub struct Command {
+    pub call: Call,
+    pub said: Said,
+}
+
+/// What the table made of a command.
+#[derive(Clone, Debug)]
+pub enum Call {
+    /// A command the sender may run: its spec, the word as written (an alias, other case) and
+    /// what follows it (trimmed).
+    Run {
+        spec: &'static Spec,
+        word: String,
+        rest: String,
+    },
+    /// A command for admins from someone else (the bot answers in its own words).
+    Refused(&'static Spec),
+    /// The bot's family with a verb it does not know (`""`: the family word alone).
+    Unknown(String),
+}
+
+impl Command {
+    /// Whether this runs the spec named `name`.
+    pub fn is(&self, name: &str) -> bool {
+        matches!(&self.call, Call::Run { spec, .. } if spec.name == name)
+    }
+
+    /// What follows the command (empty unless it runs).
+    pub fn rest(&self) -> &str {
+        match &self.call {
+            Call::Run { rest, .. } => rest,
+            _ => "",
+        }
+    }
+}
+
+/// Which events go to one queue (handled in order, one after another).
+#[derive(Clone)]
+pub enum Lanes {
+    /// One queue per room: rooms side by side.
+    PerRoom,
+    /// One queue for the whole bot (its state is one, across rooms).
+    One,
+    /// A queue per key (per room and sender, say).
+    By(Arc<dyn Fn(&Event) -> String + Send + Sync>),
+}
+
+impl Lanes {
+    pub fn by(key: impl Fn(&Event) -> String + Send + Sync + 'static) -> Self {
+        Lanes::By(Arc::new(key))
+    }
+
+    fn key(&self, event: &Event) -> String {
+        match self {
+            Lanes::PerRoom => event.room.room_id().to_string(),
+            Lanes::One => String::new(),
+            Lanes::By(key) => key(event),
+        }
+    }
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Which events a bot's handlers get (besides what the admin console passed).
+#[derive(Clone)]
+pub enum Rooms {
+    /// Every joined room.
+    All,
+    /// These rooms.
+    Only(HashSet<OwnedRoomId>),
+    /// The bot decides, per event (a configured room, or a resident's private chat the server
+    /// confirms).
+    Check(Arc<dyn Fn(Event) -> BoxFuture<bool> + Send + Sync>),
+}
+
+impl Rooms {
+    pub fn only(rooms: impl IntoIterator<Item = OwnedRoomId>) -> Self {
+        Rooms::Only(rooms.into_iter().collect())
+    }
+
+    pub fn check<F, Fut>(check: F) -> Self
+    where
+        F: Fn(Event) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        Rooms::Check(Arc::new(move |event| Box::pin(check(event))))
+    }
+
+    async fn allow(&self, event: &Event) -> bool {
+        match self {
+            Rooms::All => true,
+            Rooms::Only(rooms) => rooms.contains(event.room.room_id()),
+            Rooms::Check(check) => check(event.clone()).await,
+        }
+    }
+}
+
+/// The events a bot follows after a gap: for each room, the bot's messages whose reactions
+/// count (its buttons, its questions).
+pub type Tracked = Arc<dyn Fn(&RoomId) -> Vec<OwnedEventId> + Send + Sync>;
+
+type Handler<T> = Arc<dyn Fn(Event, T) -> BoxFuture<Outcome> + Send + Sync>;
+
+fn handler<T, F, Fut, O>(f: F) -> Handler<T>
+where
+    F: Fn(Event, T) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = O> + Send + 'static,
+    O: Into<Outcome>,
+    T: 'static,
+{
+    Arc::new(move |event, what| {
+        let fut = f(event, what);
+        Box::pin(async move { fut.await.into() })
+    })
+}
+
+#[derive(Clone, Default)]
+struct Handlers {
+    message: Option<Handler<Said>>,
+    command: Option<Handler<Command>>,
+    edit: Option<Handler<Edit>>,
+    reaction: Option<Handler<Reaction>>,
+    redaction: Option<Handler<Redaction>>,
+    member: Option<Handler<Member>>,
+    own: Option<Handler<OwnEvent>>,
+    undecryptable: Option<Handler<Undecryptable>>,
+}
+
+/// One of the bot's own events ([`InboundBuilder::on_own`]).
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum OwnEvent {
+    Said(Said),
+    Edit(Edit),
+    Reaction(Reaction),
+    Redaction(Redaction),
+    Member(Member),
+}
+
+impl From<What> for OwnEvent {
+    fn from(what: What) -> Self {
+        match what {
+            What::Said(x) => OwnEvent::Said(x),
+            What::Edit(x) => OwnEvent::Edit(x),
+            What::Reaction(x) => OwnEvent::Reaction(x),
+            What::Redaction(x) => OwnEvent::Redaction(x),
+            What::Member(x) => OwnEvent::Member(x),
+        }
+    }
+}
+
+/// How long an undecryptable event waits for its key by default.
+pub const LATE_DECRYPTION_WINDOW: Duration = Duration::from_secs(3600);
+/// How often undecryptable events are tried again without a key arriving, and old rows go.
+const SWEEP_EVERY: Duration = Duration::from_secs(300);
+/// How often due retries are looked for.
+const RETRY_CHECK: Duration = Duration::from_secs(30);
+/// Events one lane holds before the reader waits for it.
+const LANE_CAPACITY: usize = 1000;
+/// A lane without an event for this long ends (a new event starts it again).
+const LANE_IDLE: Duration = Duration::from_secs(60);
+/// A request of a gap's fill or a fetch gives up after this long.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pages of `/messages` read back at most in one gap.
+const MAX_PAGES: usize = 20;
+
+struct Options {
+    commands: Option<Commands>,
+    rooms: Rooms,
+    lanes: Lanes,
+    require_encryption: bool,
+    max_age: HashMap<Kind, Duration>,
+    console: bool,
+    recover_messages: Option<Duration>,
+    recover_reactions: Option<Tracked>,
+    late_window: Duration,
+    retries: i64,
+}
+
+/// The pipeline of one bot, before it starts ([`crate::Bot::inbound`]).
+pub struct InboundBuilder {
+    client: Client,
+    store: std::path::PathBuf,
+    admin: Option<AdminConsole>,
+    slot: Option<Arc<std::sync::OnceLock<Inbound>>>,
+    handlers: Handlers,
+    options: Options,
+    clock: Clock,
+}
+
+type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+impl InboundBuilder {
+    pub(crate) fn new(
+        client: Client,
+        store: &Path,
+        admin: Option<AdminConsole>,
+        slot: Option<Arc<std::sync::OnceLock<Inbound>>>,
+    ) -> Self {
+        Self {
+            client,
+            store: store.to_owned(),
+            admin,
+            slot,
+            handlers: Handlers::default(),
+            options: Options {
+                commands: None,
+                rooms: Rooms::All,
+                lanes: Lanes::PerRoom,
+                require_encryption: false,
+                max_age: HashMap::new(),
+                console: true,
+                recover_messages: None,
+                recover_reactions: None,
+                late_window: LATE_DECRYPTION_WINDOW,
+                retries: 3,
+            },
+            clock: Arc::new(SystemTime::now),
+        }
+    }
+
+    /// The bot's command table: a text message it names goes to [`Self::on_command`], the
+    /// rest to [`Self::on_message`]. Who may run an admin command: the bot's admins, and
+    /// anyone the console passed.
+    pub fn commands(mut self, commands: Commands) -> Self {
+        self.options.commands = Some(commands);
+        self
+    }
+
+    /// Which events the handlers get; [`Rooms::All`] by default.
+    pub fn rooms(mut self, rooms: Rooms) -> Self {
+        self.options.rooms = rooms;
+        self
+    }
+
+    /// Which events wait for each other; [`Lanes::PerRoom`] by default.
+    pub fn lanes(mut self, lanes: Lanes) -> Self {
+        self.options.lanes = lanes;
+        self
+    }
+
+    /// A message, command or edit sent in the clear into an encrypted room is dropped.
+    pub fn require_encryption(mut self) -> Self {
+        self.options.require_encryption = true;
+        self
+    }
+
+    /// Events of `kind` sent longer ago than `age` are dropped (commands sent while the bot
+    /// was down that are stale by now).
+    pub fn max_age(mut self, kind: Kind, age: Duration) -> Self {
+        self.options.max_age.insert(kind, age);
+        self
+    }
+
+    /// Whether what passed the admin console in an admin's direct chat reaches the handlers
+    /// (marked [`Event::console`]) whatever [`Rooms`] says; on by default. Off: such events
+    /// count only where [`Rooms`] lets them; the console's own commands are answered either
+    /// way.
+    pub fn console(mut self, on: bool) -> Self {
+        self.options.console = on;
+        self
+    }
+
+    /// After a gap in a room's sync, read the room's events of the gap back (`/messages`) up
+    /// to `window` old and hand them on (messages and the reactions, redactions and member
+    /// events among them), oldest first, before the newer ones.
+    pub fn recover_messages(mut self, window: Duration) -> Self {
+        self.options.recover_messages = Some(window);
+        self
+    }
+
+    /// After a gap in a room's sync, and once at the start, read the reactions on the bot's
+    /// `tracked` messages there (`/relations`) and hand on the ones not handled yet.
+    pub fn recover_reactions(
+        mut self,
+        tracked: impl Fn(&RoomId) -> Vec<OwnedEventId> + Send + Sync + 'static,
+    ) -> Self {
+        self.options.recover_reactions = Some(Arc::new(tracked));
+        self
+    }
+
+    /// How long an undecryptable event waits for its key; an hour by default.
+    pub fn late_decryption_window(mut self, window: Duration) -> Self {
+        self.options.late_window = window;
+        self
+    }
+
+    /// How often a handler sees one event in all when it keeps asking again
+    /// ([`Outcome::RetryIn`]); 3 by default.
+    pub fn retries(mut self, tries: u32) -> Self {
+        self.options.retries = i64::from(tries.max(1));
+        self
+    }
+
+    /// Messages (and, with a table, the text that is none of its commands).
+    pub fn on_message<F, Fut, O>(mut self, f: F) -> Self
+    where
+        F: Fn(Event, Said) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Into<Outcome>,
+    {
+        self.handlers.message = Some(handler(f));
+        self
+    }
+
+    /// The commands of the table ([`Self::commands`]).
+    pub fn on_command<F, Fut, O>(mut self, f: F) -> Self
+    where
+        F: Fn(Event, Command) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Into<Outcome>,
+    {
+        self.handlers.command = Some(handler(f));
+        self
+    }
+
+    pub fn on_edit<F, Fut, O>(mut self, f: F) -> Self
+    where
+        F: Fn(Event, Edit) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Into<Outcome>,
+    {
+        self.handlers.edit = Some(handler(f));
+        self
+    }
+
+    pub fn on_reaction<F, Fut, O>(mut self, f: F) -> Self
+    where
+        F: Fn(Event, Reaction) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Into<Outcome>,
+    {
+        self.handlers.reaction = Some(handler(f));
+        self
+    }
+
+    pub fn on_redaction<F, Fut, O>(mut self, f: F) -> Self
+    where
+        F: Fn(Event, Redaction) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Into<Outcome>,
+    {
+        self.handlers.redaction = Some(handler(f));
+        self
+    }
+
+    /// Membership changes of others (joins, leaves, invites, profile changes).
+    pub fn on_member<F, Fut, O>(mut self, f: F) -> Self
+    where
+        F: Fn(Event, Member) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Into<Outcome>,
+    {
+        self.handlers.member = Some(handler(f));
+        self
+    }
+
+    /// The bot's own events as the server echoes them (its messages' event IDs, its edits).
+    /// No other handler sees them.
+    pub fn on_own<F, Fut, O>(mut self, f: F) -> Self
+    where
+        F: Fn(Event, OwnEvent) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Into<Outcome>,
+    {
+        self.handlers.own = Some(handler(f));
+        self
+    }
+
+    /// Told when an event arrives that cannot be read yet (for the bot's numbers); the event
+    /// itself comes to its handler once it can be read. [`Event::raw`] is the encrypted event.
+    pub fn on_undecryptable<F, Fut, O>(mut self, f: F) -> Self
+    where
+        F: Fn(Event, Undecryptable) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: Into<Outcome>,
+    {
+        self.handlers.undecryptable = Some(handler(f));
+        self
+    }
+
+    /// The clock the guards and the ledger go by (tests).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn clock(mut self, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Open the ledger and start: from now on every sync response is read, and what the last
+    /// run left unfinished is taken up. Call before [`crate::Bot::initial_sync`].
+    pub async fn start(self) -> Result<Inbound> {
+        let ledger = Ledger::open(&self.store.join("inbound.sqlite3")).await?;
+        self.start_with(ledger).await
+    }
+
+    async fn start_with(self, ledger: Ledger) -> Result<Inbound> {
+        let own = self
+            .client
+            .user_id()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("the pipeline needs a logged-in client"))?;
+        let updates = self.client.subscribe_to_all_room_updates();
+        let (flush_tx, flush_rx) = mpsc::channel(8);
+        let core = Arc::new(Core {
+            client: self.client,
+            own,
+            admin: self.admin,
+            handlers: self.handlers,
+            options: self.options,
+            ledger,
+            lanes: Mutex::new(HashMap::new()),
+            work: Work::default(),
+            clock: self.clock,
+            backlog: crate::status::queue("inbound"),
+            panics: crate::status::gauge("inbound_panics"),
+            panics_total: AtomicU64::new(0),
+            waiting: crate::status::gauge("inbound_undecrypted"),
+            flush: flush_tx,
+            tasks: Mutex::new(Vec::new()),
+        });
+        core.spawn(Arc::clone(&core).read(updates, flush_rx));
+        core.take_up_unfinished().await;
+        Arc::clone(&core).watch_keys().await;
+        core.spawn(Arc::clone(&core).sweep());
+        if core.options.recover_reactions.is_some() {
+            let core = Arc::clone(&core);
+            let work = core.start();
+            core.clone().spawn(async move {
+                let _work = work;
+                for room in core.client.joined_rooms() {
+                    core.recover_reactions(&room).await;
+                }
+            });
+        }
+        let inbound = Inbound { core };
+        if let Some(slot) = self.slot {
+            if slot.set(inbound.clone()).is_err() {
+                warn!("A second inbound pipeline started; the bot's stop drains only the first");
+            }
+        }
+        Ok(inbound)
+    }
+}
+
+/// A running pipeline. Cheap to clone.
+#[derive(Clone)]
+pub struct Inbound {
+    core: Arc<Core>,
+}
+
+impl Inbound {
+    /// Resolves once everything read so far is handled (the queues are empty, no handler
+    /// runs, no fetch is under way).
+    pub async fn settled(&self) {
+        self.core.flush().await;
+        self.core.work.idle().await;
+    }
+
+    /// [`Self::settled`], waiting at most `grace`: whether it got there. Events left are
+    /// handled at the next start.
+    pub async fn drain(&self, grace: Duration) -> bool {
+        tokio::time::timeout(grace, self.settled()).await.is_ok()
+    }
+
+    /// Events taken and not handled yet.
+    pub fn backlog(&self) -> usize {
+        self.core.work.count()
+    }
+
+    /// End the pipeline's tasks now, a running handler included, as the end of the process
+    /// would (tests: a restart over the same ledger).
+    pub fn abort(&self) {
+        let tasks = std::mem::take(&mut *self.core.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for task in tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Work in flight (queued events, running handlers, fetches): counted, so a stop can wait.
+#[derive(Default)]
+struct Work {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+struct WorkGuard(Arc<Core>);
+
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        if self.0.work.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.work.idle.notify_waiters();
+        }
+        self.0.report_backlog();
+    }
+}
+
+impl Work {
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    async fn idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Core {
+    /// Count one piece of work until the guard drops.
+    fn start(self: &Arc<Self>) -> WorkGuard {
+        self.work.count.fetch_add(1, Ordering::SeqCst);
+        self.report_backlog();
+        WorkGuard(Arc::clone(self))
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Job {
+    Event(Box<Event>, What, WorkGuard),
+    Undecryptable(Box<Event>, Undecryptable, WorkGuard),
+}
+
+struct Core {
+    client: Client,
+    own: OwnedUserId,
+    admin: Option<AdminConsole>,
+    handlers: Handlers,
+    options: Options,
+    ledger: Ledger,
+    lanes: Mutex<HashMap<String, mpsc::Sender<Job>>>,
+    work: Work,
+    clock: Clock,
+    backlog: crate::status::Queue,
+    panics: crate::status::Gauge,
+    panics_total: AtomicU64,
+    waiting: crate::status::Gauge,
+    flush: mpsc::Sender<oneshot::Sender<()>>,
+    /// The pipeline's tasks, to end them together ([`Inbound::abort`]).
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+fn unix(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Core {
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let handle = tokio::spawn(task).abort_handle();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
+    fn now(&self) -> SystemTime {
+        (self.clock)()
+    }
+
+    fn report_backlog(&self) {
+        self.backlog.set(self.work.count() as u64, None);
+    }
+
+    /// The reader: every sync response, in order, into the lanes.
+    async fn read(
+        self: Arc<Self>,
+        mut updates: broadcast::Receiver<RoomUpdates>,
+        mut flush: mpsc::Receiver<oneshot::Sender<()>>,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                update = updates.recv() => match update {
+                    Ok(update) => self.accept_updates(update).await,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        error!(missed, "The inbound pipeline fell behind the sync: filling in every room");
+                        for room in self.client.joined_rooms() {
+                            self.fill_gap(&room, None).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                Some(done) = flush.recv() => {
+                    // what the sync handed over before the flush was asked for
+                    while let Ok(update) = updates.try_recv() {
+                        self.accept_updates(update).await;
+                    }
+                    let _ = done.send(());
+                }
+            }
+        }
+    }
+
+    async fn flush(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.flush.send(tx).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    async fn accept_updates(self: &Arc<Self>, updates: RoomUpdates) {
+        for (room_id, update) in updates.joined {
+            let Some(room) = self.client.get_room(&room_id) else {
+                continue;
+            };
+            if update.timeline.limited {
+                self.fill_gap(&room, update.timeline.prev_batch.clone())
+                    .await;
+            }
+            for event in &update.timeline.events {
+                self.accept(&room, event, Origin::Live).await;
+            }
+        }
+    }
+
+    /// One timeline event, from wherever: into the ledger and its lane, or waiting for its key.
+    async fn accept(self: &Arc<Self>, room: &Room, event: &TimelineEvent, origin: Origin) {
+        let now = unix(self.now());
+        match normalise(room, event, origin) {
+            Normalised::Ignored => {}
+            Normalised::Undecryptable {
+                event_id,
+                sender,
+                sent_at,
+                session_id,
+            } => {
+                if sender.as_deref() == Some(&*self.own)
+                    || !matches!(origin, Origin::Live | Origin::Recovered)
+                {
+                    // still unreadable when fetched again: it keeps waiting
+                    return;
+                }
+                let room_id = room.room_id().to_owned();
+                let sent = sent_at.map(|t| u64::from(t.0) / 1000);
+                match self
+                    .ledger
+                    .undecrypted(&event_id, &room_id, session_id.as_deref(), sent, now)
+                    .await
+                {
+                    Ok(true) => {
+                        info!(room_id = %room_id, %event_id, "An event arrived that cannot be read yet; waiting for its key");
+                        if self.handlers.undecryptable.is_some() {
+                            if let (Some(sender), Some(sent_at)) = (sender, sent_at) {
+                                let header = Event {
+                                    room: room.clone(),
+                                    event_id,
+                                    sender,
+                                    sent_at,
+                                    encryption: None,
+                                    origin,
+                                    console: false,
+                                    raw: event.raw().clone(),
+                                };
+                                let key = self.options.lanes.key(&header);
+                                let work = self.start();
+                                self.enqueue(
+                                    key,
+                                    Job::Undecryptable(
+                                        Box::new(header),
+                                        Undecryptable { session_id },
+                                        work,
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => error!(%event_id, "The inbound ledger could not be written: {e:#}"),
+                }
+            }
+            Normalised::Event(event, what) => {
+                if event.sender == self.own && self.handlers.own.is_none() {
+                    return;
+                }
+                let room_id = room.room_id().to_owned();
+                let sent = u64::from(event.sent_at.0) / 1000;
+                match self
+                    .ledger
+                    .claim(&event.event_id, &room_id, Some(sent), origin, now)
+                    .await
+                {
+                    Ok(Claim::Take) => {
+                        let key = self.options.lanes.key(&event);
+                        let work = self.start();
+                        self.enqueue(key, Job::Event(event, what, work)).await;
+                    }
+                    Ok(Claim::Seen) => {
+                        debug!(event_id = %event.event_id, ?origin, "Seen before");
+                    }
+                    Err(e) => {
+                        // without the ledger, at most once is the safe side (as the sync was)
+                        error!(event_id = %event.event_id, "The inbound ledger could not be read: {e:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn enqueue(self: &Arc<Self>, key: String, mut job: Job) {
+        loop {
+            let sender = {
+                let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+                lanes
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        let (tx, rx) = mpsc::channel(LANE_CAPACITY);
+                        self.spawn(Arc::clone(self).lane(key.clone(), rx));
+                        tx
+                    })
+                    .clone()
+            };
+            match sender.send(job).await {
+                Ok(()) => return,
+                // the lane just ended: a new one
+                Err(mpsc::error::SendError(back)) => {
+                    let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+                    if lanes.get(&key).is_some_and(|s| s.same_channel(&sender)) {
+                        lanes.remove(&key);
+                    }
+                    job = back;
+                }
+            }
+        }
+    }
+
+    async fn lane(self: Arc<Self>, key: String, mut rx: mpsc::Receiver<Job>) {
+        loop {
+            match tokio::time::timeout(LANE_IDLE, rx.recv()).await {
+                Ok(Some(job)) => self.run(job).await,
+                Ok(None) => return,
+                Err(_) => {
+                    {
+                        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+                        if !rx.is_empty() {
+                            continue;
+                        }
+                        lanes.remove(&key);
+                    }
+                    // a send that got its sender before the removal still lands here
+                    rx.close();
+                    while let Some(job) = rx.recv().await {
+                        self.run(job).await;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn run(self: &Arc<Self>, job: Job) {
+        match job {
+            Job::Event(event, what, _work) => {
+                let event_id = event.event_id.clone();
+                let outcome = self.caught(self.guarded(*event, what)).await;
+                self.finish(&event_id, outcome).await;
+            }
+            Job::Undecryptable(event, what, _work) => {
+                if let Some(handler) = &self.handlers.undecryptable {
+                    self.caught(handler(*event, what)).await;
+                }
+            }
+        }
+    }
+
+    /// A handler's future, a panic in it counted instead of ending the lane.
+    async fn caught(&self, fut: impl Future<Output = Outcome>) -> Outcome {
+        match AssertUnwindSafe(fut).catch_unwind().await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let total = self.panics_total.fetch_add(1, Ordering::SeqCst) + 1;
+                self.panics.set(total as f64);
+                error!("An event handler panicked; going on with the next event");
+                Outcome::Done
+            }
+        }
+    }
+
+    async fn finish(&self, event_id: &OwnedEventId, outcome: Outcome) {
+        let written = match outcome {
+            Outcome::Done => self.ledger.done(event_id).await,
+            Outcome::RetryIn(after) => {
+                let due = unix(self.now() + after);
+                match self.ledger.retry(event_id, due, self.options.retries).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        warn!(%event_id, "A handler asked for an event again too often; giving it up");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        if let Err(e) = written {
+            error!(%event_id, "The inbound ledger could not be written: {e:#}");
+        }
+    }
+
+    /// The guards, then the bot's handler.
+    async fn guarded(self: &Arc<Self>, mut event: Event, what: What) -> Outcome {
+        if event.room.state() != RoomState::Joined {
+            return Outcome::Done;
+        }
+        if event.sender == self.own {
+            return match &self.handlers.own {
+                Some(own) => own(event, what.into()).await,
+                None => Outcome::Done,
+            };
+        }
+        if let Some(admin) = &self.admin {
+            match &what {
+                What::Said(said) if said.is_text() && said.raw_body().trim().starts_with('!') => {
+                    match admin
+                        .handle_text(
+                            &event.room,
+                            &event.sender,
+                            said.raw_body(),
+                            event.encryption.as_deref(),
+                        )
+                        .await
+                    {
+                        Dispatch::Handled => return Outcome::Done,
+                        Dispatch::AdminDm => event.console = true,
+                        Dispatch::Continue => {}
+                    }
+                }
+                What::Said(_) | What::Edit(_) if admin.is_admin_dm(&event.room) => {
+                    event.console = admin
+                        .is_console(&event.room, &event.sender, event.encryption.as_deref())
+                        .await;
+                }
+                What::Reaction(_) if admin.is_admin_dm(&event.room) => {
+                    event.console = admin
+                        .is_console_reaction(
+                            &event.room,
+                            &event.sender,
+                            event.encryption.as_deref(),
+                        )
+                        .await;
+                }
+                _ => {}
+            }
+        }
+        if !self.options.console {
+            event.console = false;
+        }
+
+        let (kind, what) = self.classify(&event, what);
+        if let Some(max) = self.options.max_age.get(&kind) {
+            let sent = event.sent_at.to_system_time().unwrap_or(UNIX_EPOCH);
+            if self.now().duration_since(sent).unwrap_or_default() > *max {
+                info!(room_id = %event.room.room_id(), event_id = %event.event_id, ?kind,
+                    "Ignoring an event older than its kind may be");
+                return Outcome::Done;
+            }
+        }
+        if self.options.require_encryption
+            && matches!(kind, Kind::Message | Kind::Command | Kind::Edit)
+            && event.encryption.is_none()
+            && event.room_is_encrypted()
+        {
+            info!(room_id = %event.room.room_id(), event_id = %event.event_id,
+                "Ignoring an unencrypted message in an encrypted room");
+            return Outcome::Done;
+        }
+        if !event.console && !self.options.rooms.allow(&event).await {
+            return Outcome::Done;
+        }
+
+        let handlers = &self.handlers;
+        match what {
+            Classified::Command(command) => match &handlers.command {
+                Some(h) => h(event, command).await,
+                None => Outcome::Done,
+            },
+            Classified::What(What::Said(said)) => match &handlers.message {
+                Some(h) => h(event, said).await,
+                None => Outcome::Done,
+            },
+            Classified::What(What::Edit(edit)) => match &handlers.edit {
+                Some(h) => h(event, edit).await,
+                None => Outcome::Done,
+            },
+            Classified::What(What::Reaction(reaction)) => match &handlers.reaction {
+                Some(h) => h(event, reaction).await,
+                None => Outcome::Done,
+            },
+            Classified::What(What::Redaction(redaction)) => match &handlers.redaction {
+                Some(h) => h(event, redaction).await,
+                None => Outcome::Done,
+            },
+            Classified::What(What::Member(member)) => match &handlers.member {
+                Some(h) => h(event, member).await,
+                None => Outcome::Done,
+            },
+        }
+    }
+
+    fn classify(&self, event: &Event, what: What) -> (Kind, Classified) {
+        match what {
+            What::Said(said) => {
+                if let (Some(table), true) = (&self.options.commands, said.is_text()) {
+                    let is_admin = || {
+                        event.console
+                            || self
+                                .admin
+                                .as_ref()
+                                .is_some_and(|admin| admin.is_admin(&event.sender))
+                    };
+                    let call = match table.parse_as(said.raw_body(), is_admin) {
+                        Parsed::Run(invocation) => Some(Call::Run {
+                            spec: invocation.spec,
+                            word: invocation.word.to_owned(),
+                            rest: invocation.rest.to_owned(),
+                        }),
+                        Parsed::Refused(spec) => Some(Call::Refused(spec)),
+                        Parsed::Unknown(word) => Some(Call::Unknown(word.to_owned())),
+                        Parsed::NotOurs => None,
+                    };
+                    if let Some(call) = call {
+                        return (Kind::Command, Classified::Command(Command { call, said }));
+                    }
+                }
+                (Kind::Message, Classified::What(What::Said(said)))
+            }
+            What::Edit(x) => (Kind::Edit, Classified::What(What::Edit(x))),
+            What::Reaction(x) => (Kind::Reaction, Classified::What(What::Reaction(x))),
+            What::Redaction(x) => (Kind::Redaction, Classified::What(What::Redaction(x))),
+            What::Member(x) => (Kind::Member, Classified::What(What::Member(x))),
+        }
+    }
+
+    // ── Gaps ──────────────────────────────────────────────────────────────────
+
+    /// A gap in `room` before `prev_batch` (none: the newest events): what the bot asked for.
+    async fn fill_gap(self: &Arc<Self>, room: &Room, prev_batch: Option<String>) {
+        if let Some(window) = self.options.recover_messages {
+            info!(room_id = %room.room_id(), "A gap in the sync: reading the room's newest events back");
+            let cutoff = self.now() - window;
+            let mut found = Vec::new();
+            let mut from = prev_batch;
+            'pages: for _ in 0..MAX_PAGES {
+                let mut options = MessagesOptions::backward().from(from.as_deref());
+                options.limit = UInt::from(50u32);
+                let page = match tokio::time::timeout(FETCH_TIMEOUT, room.messages(options)).await {
+                    Ok(Ok(page)) => page,
+                    Ok(Err(e)) => {
+                        warn!(room_id = %room.room_id(), "Could not read the gap back: {e}");
+                        break;
+                    }
+                    Err(_) => {
+                        warn!(room_id = %room.room_id(), "Reading the gap back timed out");
+                        break;
+                    }
+                };
+                for event in page.chunk {
+                    let sent = event
+                        .timestamp()
+                        .and_then(|t| t.to_system_time())
+                        .unwrap_or(UNIX_EPOCH);
+                    if sent < cutoff {
+                        break 'pages;
+                    }
+                    if let Some(id) = event.event_id() {
+                        if self.ledger.knows(&id.to_owned()).await.unwrap_or(false) {
+                            break 'pages;
+                        }
+                    }
+                    found.push(event);
+                }
+                match page.end {
+                    Some(end) => from = Some(end),
+                    None => break,
+                }
+            }
+            for event in found.iter().rev() {
+                self.accept(room, event, Origin::Recovered).await;
+            }
+        }
+        self.recover_reactions(room).await;
+    }
+
+    /// The reactions on the bot's tracked messages in `room`, from the server.
+    async fn recover_reactions(self: &Arc<Self>, room: &Room) {
+        let Some(tracked) = &self.options.recover_reactions else {
+            return;
+        };
+        for target in tracked(room.room_id()) {
+            let mut from = None;
+            let mut found = Vec::new();
+            for _ in 0..MAX_PAGES {
+                let options = RelationsOptions {
+                    from: from.clone(),
+                    include_relations: IncludeRelations::RelationsOfTypeAndEventType(
+                        RelationType::Annotation,
+                        TimelineEventType::Reaction,
+                    ),
+                    limit: Some(UInt::from(50u32)),
+                    ..Default::default()
+                };
+                let page = match tokio::time::timeout(
+                    FETCH_TIMEOUT,
+                    room.relations(target.clone(), options),
+                )
+                .await
+                {
+                    Ok(Ok(page)) => page,
+                    Ok(Err(e)) => {
+                        warn!(room_id = %room.room_id(), event_id = %target, "Could not read the reactions back: {e}");
+                        break;
+                    }
+                    Err(_) => {
+                        warn!(room_id = %room.room_id(), event_id = %target, "Reading the reactions back timed out");
+                        break;
+                    }
+                };
+                found.extend(page.chunk);
+                match page.next_batch_token {
+                    Some(next) => from = Some(next),
+                    None => break,
+                }
+            }
+            // the server sends the newest first
+            for event in found.iter().rev() {
+                self.accept(room, event, Origin::Recovered).await;
+            }
+        }
+    }
+
+    // ── Fetched again: unfinished, late decrypted, retried ────────────────────
+
+    /// Fetch `event_id` in `room` and hand it on as `origin`, in a task of its own.
+    fn refetch(self: &Arc<Self>, room_id: OwnedRoomId, event_id: OwnedEventId, origin: Origin) {
+        let core = Arc::clone(self);
+        let work = self.start();
+        self.spawn(async move {
+            let _work = work;
+            let Some(room) = core.client.get_room(&room_id) else {
+                return;
+            };
+            match tokio::time::timeout(FETCH_TIMEOUT, room.event(&event_id, None)).await {
+                Ok(Ok(event)) => core.accept(&room, &event, origin).await,
+                Ok(Err(e)) => {
+                    warn!(%room_id, %event_id, ?origin, "Could not fetch an event again: {e}")
+                }
+                Err(_) => warn!(%room_id, %event_id, ?origin, "Fetching an event again timed out"),
+            }
+        });
+    }
+
+    /// What the last run took and did not finish, and the retries that are due.
+    async fn take_up_unfinished(self: &Arc<Self>) {
+        match self.ledger.pending("queued", 0).await {
+            Ok(rows) => {
+                if !rows.is_empty() {
+                    info!(
+                        count = rows.len(),
+                        "Taking up the events the last run did not finish"
+                    );
+                }
+                for row in rows {
+                    self.refetch(row.room_id, row.event_id, Origin::Resumed);
+                }
+            }
+            Err(e) => error!("The inbound ledger could not be read: {e:#}"),
+        }
+        self.due_retries().await;
+    }
+
+    async fn due_retries(self: &Arc<Self>) {
+        match self.ledger.pending("retry", unix(self.now())).await {
+            Ok(rows) => {
+                for row in rows {
+                    self.refetch(row.room_id, row.event_id, Origin::Retry);
+                }
+            }
+            Err(e) => error!("The inbound ledger could not be read: {e:#}"),
+        }
+    }
+
+    /// Room keys as they arrive: the events that waited for them.
+    async fn watch_keys(self: Arc<Self>) {
+        let Some(keys) = self.client.encryption().room_keys_received_stream().await else {
+            return;
+        };
+        let core = Arc::clone(&self);
+        core.spawn(async move {
+            tokio::pin!(keys);
+            while let Some(update) = keys.next().await {
+                match update {
+                    Ok(infos) => {
+                        for info in infos {
+                            match self
+                                .ledger
+                                .waiting_for(&info.room_id, &info.session_id)
+                                .await
+                            {
+                                Ok(rows) => {
+                                    for row in rows {
+                                        self.refetch(
+                                            row.room_id,
+                                            row.event_id,
+                                            Origin::LateDecrypted,
+                                        );
+                                    }
+                                }
+                                Err(e) => error!("The inbound ledger could not be read: {e:#}"),
+                            }
+                        }
+                    }
+                    // missed some: try every waiting event
+                    Err(_) => self.try_undecrypted().await,
+                }
+            }
+        });
+    }
+
+    async fn try_undecrypted(self: &Arc<Self>) {
+        if let Ok(rows) = self.ledger.pending("undecrypted", 0).await {
+            for row in rows {
+                self.refetch(row.room_id, row.event_id, Origin::LateDecrypted);
+            }
+        }
+    }
+
+    /// Every few minutes: undecryptable events tried again (a key from a backup, a missed
+    /// notice), expired ones and old rows tidied; every half minute: due retries.
+    async fn sweep(self: Arc<Self>) {
+        let mut ticks = 0u64;
+        loop {
+            tokio::time::sleep(RETRY_CHECK).await;
+            self.due_retries().await;
+            ticks += 1;
+            if ticks.is_multiple_of(SWEEP_EVERY.as_secs() / RETRY_CHECK.as_secs()) {
+                self.tidy().await;
+                self.try_undecrypted().await;
+            }
+        }
+    }
+
+    async fn tidy(&self) {
+        let now = self.now();
+        match self
+            .ledger
+            .tidy(
+                unix(now - self.options.late_window),
+                unix(now - ledger::KEEP_FINISHED),
+            )
+            .await
+        {
+            Ok(waiting) => self.waiting.set(waiting as f64),
+            Err(e) => error!("The inbound ledger could not be tidied: {e:#}"),
+        }
+    }
+}
+
+enum Classified {
+    Command(Command),
+    What(What),
+}
+
+#[cfg(test)]
+impl Inbound {
+    pub(crate) fn ledger(&self) -> &Ledger {
+        &self.core.ledger
+    }
+
+    pub(crate) async fn tidy_now(&self) {
+        self.core.tidy().await;
+    }
+
+    pub(crate) async fn retry_due_now(&self) {
+        self.core.due_retries().await;
+    }
+
+    pub(crate) async fn try_undecrypted_now(&self) {
+        self.core.try_undecrypted().await;
+    }
+}

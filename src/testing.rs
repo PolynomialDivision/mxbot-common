@@ -13,6 +13,12 @@
 //!
 //! [`FakeChat`] is the outbound port ([`crate::send::Chat`]) without a homeserver, for a
 //! bot's own tests: it keeps what was sent as the events a homeserver would store.
+//!
+//! For a bot's inbound pipeline ([`crate::dispatch`]): [`deliver`] hands events to the bot as
+//! one sync response and waits until its handlers are through, [`deliver_after_gap`] does so
+//! after a gap; [`events`] makes the events (the SDK's `EventFactory`, sent now), and
+//! [`Homeserver::join`] / [`Homeserver::admin_dm`] put the bot into a room or an admin's direct
+//! chat.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -20,9 +26,14 @@ use std::{
     sync::Mutex,
 };
 
-use matrix_sdk::ruma::{
-    events::room::MediaSource, DeviceId, EventId, OwnedEventId, OwnedMxcUri, OwnedRoomId,
-    OwnedTransactionId, RoomId, UserId,
+use matrix_sdk::{
+    ruma::{
+        events::{room::MediaSource, AnySyncTimelineEvent},
+        serde::Raw,
+        DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedMxcUri, OwnedRoomId,
+        OwnedTransactionId, RoomId, UserId,
+    },
+    Client,
 };
 use serde_json::{json, Value};
 use wiremock::{
@@ -180,6 +191,117 @@ impl Homeserver {
             .mount(self.server.server())
             .await;
     }
+}
+
+impl Homeserver {
+    /// The bot is in `room` from now on (one sync).
+    pub async fn join(&self, bot: &Bot, room: &RoomId) {
+        sync_with(&self.server, &bot.client, |builder| {
+            builder.add_joined_room(sdk_test::JoinedRoomBuilder::new(room));
+        })
+        .await;
+    }
+
+    /// The bot is in `room`, its direct chat with `admin` (one sync: both joined, `m.direct`
+    /// names the room).
+    pub async fn admin_dm(&self, bot: &Bot, room: &RoomId, admin: &UserId) {
+        let factory = sdk_test::event_factory::EventFactory::new().room(room);
+        sync_with(&self.server, &bot.client, |builder| {
+            builder
+                .add_joined_room(
+                    sdk_test::JoinedRoomBuilder::new(room)
+                        .add_state_event(factory.member(&bot.user_id).into_raw_sync_state())
+                        .add_state_event(factory.member(admin).into_raw_sync_state())
+                        .set_joined_members_count(2),
+                )
+                .add_global_account_data(
+                    factory.direct().add_user(admin.to_owned(), room.to_owned()),
+                );
+        })
+        .await;
+    }
+}
+
+/// One sync of `client` answered with what `build` puts in, ahead of every other answer, under
+/// a sync token of its own (the SDK leaves a response alone whose token is the one it syncs
+/// from).
+///
+/// The answer is mounted for one request, not scoped: wiremock 0.6.5 sorts its mocks by
+/// priority in place on every request, so the guard of a scoped mock mounted after one of
+/// another priority ([`Homeserver`]'s default answers) later switches off a different mock.
+async fn sync_with(
+    server: &MatrixMockServer,
+    client: &Client,
+    build: impl FnOnce(&mut sdk_test::SyncResponseBuilder),
+) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut builder = sdk_test::SyncResponseBuilder::new();
+    build(&mut builder);
+    let mut response = builder.build_json_sync_response();
+    response["next_batch"] = format!(
+        "mxbot-test-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+    .into();
+    Mock::given(method("GET"))
+        .and(path_regex(r"/sync$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(server.server())
+        .await;
+    client
+        .sync_once(Default::default())
+        .await
+        .expect("the mock homeserver's sync");
+}
+
+/// Events for a test, in `room`, from `sender`, sent now (the SDK's `EventFactory`:
+/// `.text_msg("…")`, `.reaction(target, key)`, `.redaction(target)`, `.member(user)` …, each
+/// finished with `.event_id(..)` and `.into_raw_sync()`).
+pub fn events(room: &RoomId, sender: &UserId) -> sdk_test::event_factory::EventFactory {
+    sdk_test::event_factory::EventFactory::new()
+        .room(room)
+        .sender(sender)
+        .server_ts(u64::from(MilliSecondsSinceUnixEpoch::now().0))
+}
+
+/// `events` in the timeline of `room` as one sync response to `client`, then wait until the
+/// pipeline has handled them ([`crate::dispatch::Inbound::settled`]).
+pub async fn deliver(
+    server: &MatrixMockServer,
+    client: &Client,
+    inbound: &crate::dispatch::Inbound,
+    room: &RoomId,
+    events: impl IntoIterator<Item = Raw<AnySyncTimelineEvent>>,
+) {
+    let room = sdk_test::JoinedRoomBuilder::new(room).add_timeline_bulk(events);
+    sync_with(server, client, |builder| {
+        builder.add_joined_room(room);
+    })
+    .await;
+    inbound.settled().await;
+}
+
+/// [`deliver`] with a gap before `events`: the sync says it left events out (`limited`), and
+/// where to read back from (`prev_batch`).
+pub async fn deliver_after_gap(
+    server: &MatrixMockServer,
+    client: &Client,
+    inbound: &crate::dispatch::Inbound,
+    room: &RoomId,
+    prev_batch: &str,
+    events: impl IntoIterator<Item = Raw<AnySyncTimelineEvent>>,
+) {
+    let room = sdk_test::JoinedRoomBuilder::new(room)
+        .add_timeline_bulk(events)
+        .set_timeline_limited()
+        .set_timeline_prev_batch(prev_batch);
+    sync_with(server, client, |builder| {
+        builder.add_joined_room(room);
+    })
+    .await;
+    inbound.settled().await;
 }
 
 /// `[security]` from TOML, for tests (`allowed_inviters` and `allowed_rooms` default to `[]`).

@@ -39,6 +39,7 @@ SDK's sync and event builders (`testing::sdk_test`).
 ## Starting a bot
 
 ```rust
+mxbot_common::health::check_if_asked();   // `<bot> --healthcheck`: answer and exit
 let config: Config = mxbot_common::config::load_toml(&mxbot_common::config::config_path_from_args())?;
 mxbot_common::logging::init("my_bot");
 
@@ -46,11 +47,17 @@ let bot = Bot::builder("my-bot", env!("CARGO_PKG_VERSION"))
     .settings(settings.store().clone())   // optional runtime settings
     .admin_help("!mycommand: …")         // optional, listed by `!admin`
     .start(&config.matrix, &config.security)
-    .await?;                               // session, verification, invites, admin console
+    .await?;                               // session, verification, invites, admin console;
+                                           // an empty store's first sync (history: no handler sees it)
 
-bot.client.add_event_handler(/* bot handlers, see below */);
+bot.inbound()                              // the inbound pipeline (below)
+    .commands(COMMANDS)
+    .rooms(Rooms::only([room_id]))
+    .on_command(|event, command| async move { /* … */ })
+    .start()
+    .await?;
 bot.initial_sync().await;                  // retried; also joins pending invites
-bot.run().await                            // sync until SIGTERM/SIGINT (finishes the batch in hand)
+bot.run().await                            // sync until SIGTERM/SIGINT, then work off the queues
 ```
 
 `start` checks the session before it sends anything with it: a token the homeserver rejects,
@@ -59,7 +66,33 @@ keys for each end the start with an error naming why (also in the status file,
 `matrix.fatal_reason`). A homeserver that does not answer is asked again. Once the token is
 rejected while the bot runs, `run` returns that error.
 
-A message handler starts with the admin console:
+## Receiving: the inbound pipeline (`dispatch`)
+
+A bot registers typed handlers instead of calling `Client::add_event_handler`:
+`on_message(Event, Said)`, `on_command(Event, Command)` (the text its `Commands` table names),
+`on_edit`, `on_reaction`, `on_redaction`, `on_member`, `on_own` (the bot's own events, which
+no other handler sees) and `on_undecryptable` (told only; the event comes to its handler once
+it can be read). A handler returns `()` or an `Outcome` (`RetryIn(d)`: hand it over again
+later, kept across a restart).
+
+The pipeline does once what every handler did at its top: the room is joined; the bot's own
+events go only to `on_own`; the admin console answers its commands and marks what an admin
+sends in their console chat (`Event::console`: such a command runs as the admin's, whatever
+`rooms` says); `max_age(kind, d)` drops what is older; `require_encryption()` drops a
+message sent in the clear into an encrypted room (reactions and redactions count: clients
+never encrypt them); `rooms(..)` decides the rest (`All`, `Only`, `Check` per event).
+
+Events of one lane (`Lanes::PerRoom` by default, `One`, `by(key)`) are handled one after
+another, lanes side by side, never inside the sync loop. A ledger (`inbound.sqlite3` in the
+store directory: IDs and states, no content) hands every event over once, whatever way it
+comes again, and takes up at the next start what a stop or a crash cut off. An event that
+arrives without its room key waits for it (`late_decryption_window`, an hour by default). After
+a gap in the sync, `recover_messages(window)` reads the room's events of the gap back and
+`recover_reactions(tracked)` the reactions on the bot's tracked messages (also once at the
+start). Tests: `testing::deliver`, `deliver_after_gap`, `events`, `Homeserver::join`,
+`admin_dm` and `Inbound::settled`.
+
+A bot that still has its own handlers starts each message handler with the admin console:
 
 ```rust
 move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| async move {
@@ -355,7 +388,7 @@ let lang = web::lang::pick(&headers, query.as_deref(), web::lang::Lang::De);
   cookie, Accept-Language by weight then order, else the website's default),
   and `text` / `fill` over a website's own `(key, de, en, uk)` table.
 
-## SQLite stores (feature `sqlite`)
+## SQLite stores (`sqlite`; the feature `sqlite` adds the outbox's SQLite store)
 
 A bot's own database (kummerkasten-bot, schnaeppchenjaeger-bot): one
 connection behind a mutex, used from `spawn_blocking`, and numbered

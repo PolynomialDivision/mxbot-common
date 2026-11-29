@@ -13,7 +13,10 @@
 //! * [`private`]: private 1:1 chats and fresh membership checks.
 //! * [`matrix_sdk`]: the fleet's (forked) Matrix SDK; bots use this
 //!   re-export instead of depending on the SDK themselves.
-//! * [`events`]: history from the first sync of an empty store is not acted on.
+//! * [`dispatch`]: the inbound pipeline: typed handlers, guards, per-room queues off the sync
+//!   loop, a ledger (each event once), late decryption, gaps filled in, a drained stop.
+//! * [`health`]: one verdict for the status file, the heartbeat and `--healthcheck`.
+//! * [`events`]: deprecated; an empty store's history reaches no handler (`Bot::start`).
 //! * [`heartbeat`]: optional liveness file for container health checks.
 //! * [`supervise`]: background loops whose end restarts the bot, and whose
 //!   missing rounds stop the heartbeat.
@@ -47,8 +50,10 @@ pub mod command;
 pub mod config;
 #[cfg(feature = "directory")]
 pub mod directory;
+pub mod dispatch;
 pub mod events;
 pub mod format;
+pub mod health;
 pub mod heartbeat;
 #[cfg(feature = "directory")]
 pub mod link;
@@ -70,7 +75,6 @@ pub mod schedule;
 pub mod send;
 pub mod session;
 pub mod settings;
-#[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod status;
 pub mod supervise;

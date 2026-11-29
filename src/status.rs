@@ -77,28 +77,34 @@ fn started_at() -> SystemTime {
 }
 
 /// Start writing the status file named by [`STATUS_ENV`] for `bot`: now and every
-/// [`WRITE_EVERY`]. Nothing without the variable; a second call does nothing. Write errors
-/// are logged once and never stop the bot. [`crate::Bot`] calls this at start.
+/// [`WRITE_EVERY`], and with it the heartbeat file ([`crate::heartbeat`]) from the same
+/// verdict ([`crate::health`]). Nothing without either variable; a second call does nothing.
+/// Write errors are logged once and never stop the bot. [`crate::Bot`] calls this at start.
 pub fn start(bot: impl Into<String>) {
     static STARTED: OnceLock<()> = OnceLock::new();
     started_at();
-    let Some(path) = std::env::var_os(STATUS_ENV)
+    let path = std::env::var_os(STATUS_ENV)
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-    else {
+        .map(PathBuf::from);
+    if path.is_none() && !crate::heartbeat::configured() {
         return;
-    };
+    }
     let bot = bot.into();
-    let _ = TARGET.set((path.clone(), bot.clone()));
+    if let Some(path) = &path {
+        let _ = TARGET.set((path.clone(), bot.clone()));
+    }
     STARTED.get_or_init(|| {
         tokio::spawn(async move {
             let warned = AtomicBool::new(false);
             loop {
-                if let Err(error) = write(&path, &bot).await {
-                    if !warned.swap(true, Ordering::Relaxed) {
-                        warn!(path = %path.display(), "Failed to write the status file (further errors suppressed): {error:#}");
+                if let Some(path) = &path {
+                    if let Err(error) = write(path, &bot).await {
+                        if !warned.swap(true, Ordering::Relaxed) {
+                            warn!(path = %path.display(), "Failed to write the status file (further errors suppressed): {error:#}");
+                        }
                     }
                 }
+                crate::heartbeat::record(&crate::health::now()).await;
                 tokio::time::sleep(WRITE_EVERY).await;
             }
         });
@@ -301,6 +307,10 @@ pub struct Document {
     pub tasks: Vec<TaskDoc>,
     pub queues: Vec<QueueDoc>,
     pub gauges: Vec<GaugeDoc>,
+    /// Healthy now, or why not ([`crate::health`]).
+    pub health: crate::health::Verdict,
+    /// The binary answers `--healthcheck` ([`crate::health::check_if_asked`]).
+    pub healthcheck: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -381,6 +391,8 @@ pub fn document(bot: &str, now: SystemTime) -> Document {
         tasks: supervise::snapshot().into_iter().map(task_doc).collect(),
         queues,
         gauges,
+        health: crate::health::now(),
+        healthcheck: crate::health::answers_flag(),
     }
 }
 

@@ -53,6 +53,7 @@ use matrix_sdk::{
 use tracing::{info, warn};
 
 use crate::{
+    command::{Commands, Parsed, Spec},
     config::{AdminDmConfig, Trust},
     rooms::admin_dm_partner,
     settings::SettingsStore,
@@ -395,6 +396,8 @@ impl AdminConsole {
 
     /// Inspect a room message. Call this first in the bot's message handler
     /// and stop when it returns [`Dispatch::Handled`].
+    ///
+    /// For a bot that receives through [`crate::dispatch`] the pipeline does this itself.
     pub async fn handle(
         &self,
         room: &Room,
@@ -404,16 +407,34 @@ impl AdminConsole {
         let MessageType::Text(text) = &event.content.msgtype else {
             return Dispatch::Continue;
         };
-        let body = text.body.trim();
-        if !body.starts_with('!') || self.inner.client.user_id() == Some(event.sender.as_ref()) {
+        if !text.body.trim().starts_with('!')
+            || self.inner.client.user_id() == Some(event.sender.as_ref())
+        {
             return Dispatch::Continue;
         }
-        let sender = event.sender.as_ref();
         // History from the first sync of an empty store: not a command (also for the bot's own
-        // commands behind the console).
+        // commands behind the console). Since that sync runs inside `Bot::start`, before any
+        // handler exists, this is never true for a bot started that way (`events`).
         if crate::events::is_replayed(event.origin_server_ts) {
-            info!(user_id = %sender, room_id = %room.room_id(), "Ignoring a command sent before this store existed");
+            info!(user_id = %event.sender, room_id = %room.room_id(), "Ignoring a command sent before this store existed");
             return Dispatch::Handled;
+        }
+        self.handle_text(room, &event.sender, &text.body, encryption)
+            .await
+    }
+
+    /// [`Self::handle`] for the text `body` of a message `sender` sent in `room` (the
+    /// pipeline's way in: it has guarded the event already).
+    pub(crate) async fn handle_text(
+        &self,
+        room: &Room,
+        sender: &UserId,
+        body: &str,
+        encryption: Option<&EncryptionInfo>,
+    ) -> Dispatch {
+        let body = body.trim();
+        if !body.starts_with('!') || self.inner.client.user_id() == Some(sender) {
+            return Dispatch::Continue;
         }
         let command = parse(body);
 
@@ -631,42 +652,61 @@ fn required(flag: bool) -> &'static str {
     }
 }
 
+/// The console's commands: `!admin <verb>`, and the two trust commands also on their own.
+/// Spelled exactly as here (case-sensitive); a reply (its quoted fallback first) is no command.
+const CONSOLE: Commands = Commands::family(
+    "admin",
+    &[
+        Spec::new("", "", "help").aliases(&["help"]),
+        Spec::new("status", "", "health and trust"),
+        Spec::new("verify", "", "verify each other"),
+        Spec::new("settings", "", "show settings"),
+        Spec::new("set", "", "change a setting"),
+        Spec::new("unset", "", "back to the config"),
+        Spec::new("reset-trust", "", "allow one new verification"),
+        Spec::new("verify-device", "", "verify a device"),
+    ],
+)
+.case_sensitive()
+.raw_body();
+
+const TRUST: Commands = Commands::flat(&[
+    Spec::new("reset-trust", "", "allow one new verification"),
+    Spec::new("verify-device", "", "verify a device"),
+])
+.case_sensitive()
+.raw_body();
+
 /// Parse a console command; `None` when `body` is not one.
 fn parse(body: &str) -> Option<Command> {
-    let mut parts = body.split_whitespace();
-    let head = parts.next()?;
-    let command = match head {
-        "!admin" => match parts.next() {
-            None | Some("help") => Command::Help,
-            Some("status") => Command::Status,
-            Some("verify") => Command::Verify,
-            Some("settings") => Command::Settings,
-            Some("set") => {
-                let rest = body
-                    .splitn(3, char::is_whitespace)
-                    .nth(2)
-                    .map(str::trim)
-                    .unwrap_or("");
-                match rest.split_once(char::is_whitespace) {
-                    Some((key, value)) if !value.trim().is_empty() => {
-                        Command::Set(key.to_owned(), value.trim().to_owned())
-                    }
-                    _ => Command::Invalid("usage: !admin set <key> <value>"),
-                }
-            }
-            Some("unset") => match (parts.next(), parts.next()) {
-                (Some(key), None) => Command::Unset(key.to_owned()),
-                _ => Command::Invalid("usage: !admin unset <key>"),
-            },
-            Some("reset-trust") => return Some(parse_reset_trust(parts)),
-            Some("verify-device") => return Some(parse_verify_device(parts)),
-            Some(_) => Command::Invalid("unknown admin command"),
+    let invocation = match CONSOLE.parse(body) {
+        Parsed::Run(invocation) => invocation,
+        Parsed::Unknown(_) => return Some(Command::Invalid("unknown admin command")),
+        Parsed::NotOurs | Parsed::Refused(_) => match TRUST.parse(body) {
+            Parsed::Run(invocation) => invocation,
+            _ => return None,
         },
-        "!reset-trust" => parse_reset_trust(parts),
-        "!verify-device" => parse_verify_device(parts),
-        _ => return None,
     };
-    Some(command)
+    let mut args = invocation.args();
+    Some(match invocation.spec.name {
+        "" => Command::Help,
+        "status" => Command::Status,
+        "verify" => Command::Verify,
+        "settings" => Command::Settings,
+        "set" => match invocation.rest.split_once(char::is_whitespace) {
+            Some((key, value)) if !value.trim().is_empty() => {
+                Command::Set(key.to_owned(), value.trim().to_owned())
+            }
+            _ => Command::Invalid("usage: !admin set <key> <value>"),
+        },
+        "unset" => match (args.next(), args.next()) {
+            (Some(key), None) => Command::Unset(key.to_owned()),
+            _ => Command::Invalid("usage: !admin unset <key>"),
+        },
+        "reset-trust" => parse_reset_trust(args),
+        "verify-device" => parse_verify_device(args),
+        _ => return None,
+    })
 }
 
 fn parse_reset_trust<'a>(mut parts: impl Iterator<Item = &'a str>) -> Command {

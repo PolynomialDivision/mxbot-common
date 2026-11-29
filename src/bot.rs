@@ -73,7 +73,9 @@ impl BotBuilder {
     /// backoff, until it does or the bot is stopped. From then on a token the homeserver
     /// rejects stops the bot ([`Bot::run`] returns the error).
     ///
-    /// Call before the first sync so no startup events are missed.
+    /// A store without a sync position (a new device, a lost store) makes its first sync
+    /// here, before the shared handlers or the bot's own exist: the history it brings is
+    /// handed to no handler ([`crate::dispatch`]).
     pub async fn start(self, matrix: &MatrixConfig, security: &SecurityConfig) -> Result<Bot> {
         // Fail closed: a forgotten allow-list must not open the bot up.
         security.validate()?;
@@ -110,6 +112,9 @@ impl BotBuilder {
             session::bootstrap_cross_signing(&client, &user_id).await;
         }
         session::watch_token(&client);
+        // An empty store's first sync, before any handler exists (the shared ones below
+        // included): its history reaches none of them.
+        sync::sync_empty_store(&client, &sync::Stop::bot(), sync::reconnect_backoff()).await;
         crate::trust::set(security.trust);
         if crate::trust::follows_new_identities() {
             crate::trust::watch(client.clone()).await;
@@ -173,6 +178,8 @@ impl BotBuilder {
         Ok(Bot {
             client,
             user_id,
+            store_path: self.store_path,
+            inbound: Arc::new(std::sync::OnceLock::new()),
             recovery_key: matrix.recovery_passphrase().map(str::to_owned),
             identity_based: matches!(
                 security.encryption_strategy,
@@ -200,6 +207,10 @@ fn session_end() -> anyhow::Result<()> {
 pub struct Bot {
     pub client: Client,
     pub user_id: OwnedUserId,
+    /// The directory of the bot's own files ([`BotBuilder::store_path`]).
+    pub store_path: PathBuf,
+    /// The inbound pipeline once started ([`Bot::inbound`]): drained at the stop.
+    inbound: Arc<std::sync::OnceLock<crate::dispatch::Inbound>>,
     pub verification: VerificationService,
     pub admin: AdminConsole,
     recovery_key: Option<String>,
@@ -270,6 +281,17 @@ impl Bot {
         &self.invites.dm_accounts
     }
 
+    /// The inbound pipeline ([`crate::dispatch`]): register the bot's handlers on it, then
+    /// `start()` it before [`Bot::initial_sync`]. Its ledger lives in the store directory.
+    pub fn inbound(&self) -> crate::dispatch::InboundBuilder {
+        crate::dispatch::InboundBuilder::new(
+            self.client.clone(),
+            &self.store_path,
+            Some(self.admin.clone()),
+            Some(Arc::clone(&self.inbound)),
+        )
+    }
+
     /// Sync until SIGTERM/SIGINT, then return so `main` can exit cleanly
     /// (instead of being killed by `docker stop` after its timeout). Once the homeserver
     /// rejects the bot's token, returns that as the error (`main` exits non-zero).
@@ -279,11 +301,10 @@ impl Bot {
 
     /// [`Bot::run`], calling `on_reconnect` whenever the sync loop restarts.
     ///
-    /// On SIGTERM the batch of events being handled is finished (up to
-    /// [`sync::STOP_GRACE`]), so no tap or message is half done and lost:
-    /// the SDK has already moved its sync position past that batch. Idle,
-    /// waiting for the server, there is nothing to finish and the wait
-    /// simply runs out.
+    /// On SIGTERM the sync stops (between two responses), then the inbound pipeline's queues
+    /// are worked off for up to [`sync::STOP_GRACE`]: a handler that runs finishes. What is
+    /// still queued then is taken up at the next start (its ledger). A bot without the
+    /// pipeline waits as before for the batch its own handlers are on.
     pub async fn run_with(&self, on_reconnect: impl FnMut()) -> anyhow::Result<()> {
         let sync = sync::sync_until_stopped(&self.client, on_reconnect);
         tokio::pin!(sync);
@@ -291,13 +312,22 @@ impl Bot {
             () = &mut sync => return session_end(),
             () = sync::stop_requested() => {}
         }
-        if tokio::time::timeout(sync::STOP_GRACE, &mut sync)
-            .await
-            .is_ok()
-        {
+        let deadline = tokio::time::Instant::now() + sync::STOP_GRACE;
+        if tokio::time::timeout_at(deadline, &mut sync).await.is_ok() {
             info!("Stopped after the last sync batch");
         } else {
             info!("Stopped: no sync batch finished in time (idle, or a handler still busy)");
+        }
+        if let Some(inbound) = self.inbound.get() {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if inbound.drain(left).await {
+                info!("Every event taken was handled");
+            } else {
+                warn!(
+                    left = inbound.backlog(),
+                    "Stopping with events not handled yet; the next start takes them up"
+                );
+            }
         }
         session_end()
     }

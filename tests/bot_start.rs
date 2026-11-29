@@ -16,31 +16,40 @@ async fn a_bot_starts_with_its_session_and_a_restart_resumes_the_sync() {
         .expect("the start");
     assert_eq!(bot.user_id.as_str(), BOT_USER);
     assert_eq!(bot.client.device_id().unwrap().as_str(), BOT_DEVICE);
-    bot.initial_sync().await;
+    // an empty store makes its first sync inside the start, before any handler exists
     let first = server.requests_to("/sync").await;
     assert_eq!(first.len(), 1);
     assert!(
         !first[0].url.query().unwrap_or_default().contains("since="),
         "an empty store syncs from the start"
     );
+    bot.initial_sync().await;
+    let syncs = server.requests_to("/sync").await;
+    assert_eq!(syncs.len(), 2);
+    assert!(syncs[1]
+        .url
+        .query()
+        .unwrap_or_default()
+        .contains("since=batch-0"));
     drop(bot);
 
-    // the same store: the session and the sync position are restored
+    // the same store: the session and the sync position are restored, the start syncs nothing
     let bot = server
         .start_bot(store.path(), &security(""))
         .await
         .expect("the restart");
+    assert_eq!(server.requests_to("/sync").await.len(), 2);
     bot.initial_sync().await;
     let syncs = server.requests_to("/sync").await;
-    assert_eq!(syncs.len(), 2);
+    assert_eq!(syncs.len(), 3);
     assert!(
-        syncs[1]
+        syncs[2]
             .url
             .query()
             .unwrap_or_default()
             .contains("since=batch-0"),
         "the restart goes on from the stored position: {:?}",
-        syncs[1].url
+        syncs[2].url
     );
 }
 

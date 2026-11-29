@@ -1,23 +1,23 @@
 //! Optional liveness file for container health checks.
 //!
 //! When the environment variable [`HEARTBEAT_ENV`] names a file, the bot
-//! writes the current Unix time (seconds) into it after every successful sync
-//! response. A health check can then tell "connected and syncing" apart from
-//! "process alive but not talking to the homeserver":
+//! writes the current Unix time (seconds) into it every [`crate::status::WRITE_EVERY`] while it
+//! is healthy ([`crate::health`]: a sync answered lately, no loop unhealthy, the session not
+//! given up), from the same verdict as the status file. A health check can then tell
+//! "connected and syncing" apart from "process alive but not talking to the homeserver":
 //!
 //! ```sh
 //! f="$MXBOT_HEARTBEAT_FILE"; [ -f "$f" ] && [ $(( $(date +%s) - $(cat "$f") )) -lt 120 ]
 //! ```
 //!
-//! Long-polling sync returns at least every sync timeout (30 s by default),
-//! so the file stays fresh even when nothing happens. Without the variable
-//! nothing is written. Write errors are logged once and never stop the bot.
+//! Without the variable nothing is written. Write errors are logged once and never stop the
+//! bot.
 //!
-//! While a loop started with [`crate::supervise::supervise_ticking`] has not
-//! ticked in its time, or has failed every round for longer than that, the file
-//! is not refreshed: the health check fails as for a dead sync, and
-//! `<file>.reason` names the loop and why (the check can print it). Logged when
-//! the set of unhealthy loops changes.
+//! While the verdict is "unhealthy" (no sync answered for 2 minutes, a loop started with
+//! [`crate::supervise::supervise_ticking`] has not ticked in its time or has failed every
+//! round for longer than that) the file is not refreshed: the health check fails, and
+//! `<file>.reason` says why (the check can print it). Logged when the set of unhealthy loops
+//! changes.
 
 use std::{
     path::{Path, PathBuf},
@@ -45,22 +45,28 @@ fn configured_path() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
-/// Record a successful sync, if a heartbeat file is configured and no supervised loop is
-/// unhealthy. While one is, the file is left alone and `<file>.reason` says which and why
-/// (for the health check's output); it is removed once all are healthy again.
+/// Whether a heartbeat file is configured.
+pub(crate) fn configured() -> bool {
+    configured_path().is_some()
+}
+
+/// Deprecated (kept for one phase): the status writer records the heartbeat
+/// ([`record`]); this records the verdict of now.
 pub async fn beat() {
-    let unhealthy = crate::supervise::unhealthy();
-    log_change(&unhealthy);
+    record(&crate::health::now()).await;
+}
+
+/// Write the heartbeat for `verdict`: the time while healthy (and `<file>.reason` removed),
+/// otherwise only `<file>.reason`, naming why.
+pub(crate) async fn record(verdict: &crate::health::Verdict) {
+    log_change(&crate::supervise::unhealthy());
     let Some(path) = configured_path() else {
         return;
     };
     let reason = sibling(path, "reason");
-    if !unhealthy.is_empty() {
-        let text: Vec<String> = unhealthy
-            .iter()
-            .map(|u| format!("{}: {}", u.name, u.why))
-            .collect();
-        if let Err(error) = write(&reason, &text.join("; ")).await {
+    if !verdict.ok {
+        let text = verdict.reason.as_deref().unwrap_or("unhealthy");
+        if let Err(error) = write(&reason, text).await {
             warn_once(path, &error);
         }
         return;

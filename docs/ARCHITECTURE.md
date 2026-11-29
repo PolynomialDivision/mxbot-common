@@ -104,6 +104,18 @@ the slot before the round), cleaning/plenum/kummerkasten private chats onto one 
 `command` tables for calendar, radar and translate, a `[security] room_admin_commands`
 setting on `parse_as`, metrics from `supervise`/`send` once the network question is decided.
 
+## The inbound pipeline (2026-11-29)
+
+`dispatch` is how a bot receives: typed handlers on `Bot::inbound`, the guards once (joined,
+own sender, admin console, age, encryption with the reaction exception, rooms), queues per
+lane off the sync loop, a ledger in the store directory (every event once; unfinished events
+taken up at the next start; retries a handler asks for), late decryption on the room-key
+stream, gaps filled in for a bot that asks, the queues worked off at SIGTERM. A store's first
+sync runs inside `Bot::start`, before any handler exists, so `events::is_replayed` is always
+false now (kept for one phase). `health` is one verdict (session, last sync, unhealthy loops)
+for the status file, the heartbeat (written by the status writer, no longer by the sync) and
+`<bot> --healthcheck`. The bots move onto the pipeline one by one (heating-bot first).
+
 ## Principles
 
 - **A library, not a runtime.** Every bot stays its own process with its own account, store

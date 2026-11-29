@@ -18,9 +18,9 @@ directory = ["dep:chrono", "dep:reqwest"]
 markdown = ["dep:pulldown-cmark"]
 # Time zone and DST rule (src/clock.rs), scheduled jobs (src/schedule.rs): calendar-bot, radar-bot.
 schedule = ["dep:chrono", "dep:chrono-tz"]
-# SQLite stores with numbered migrations (src/sqlite.rs): kummerkasten-bot, radar-bot,
-# schnaeppchenjaeger-bot.
-sqlite = ["dep:rusqlite"]
+# The outbox's SQLite store (outbox::sqlite). The `sqlite` module itself is always built: the
+# inbound pipeline keeps its ledger in it (src/dispatch/ledger.rs).
+sqlite = []
 # Forward-auth identity and the page language of the bots' websites (src/web.rs):
 # cleaning-bot, schnaeppchenjaeger-bot.
 web = ["dep:http", "dep:subtle"]
@@ -59,8 +59,9 @@ matrix-sdk         = { git = "https://github.com/PolynomialDivision/matrix-rust-
 matrix-sdk-crypto  = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0" }
 # Sync responses and events for the mock homeserver (testing).
 matrix-sdk-test    = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0", optional = true }
-# SQLite stores (sqlite): the version the SDK's sqlite store already links; no bundled build here.
-rusqlite           = { version = "0.41", default-features = false, optional = true }
+# SQLite stores (sqlite, the inbound ledger): the version the SDK's sqlite store already links;
+# no bundled build here.
+rusqlite           = { version = "0.41", default-features = false }
 serde              = { version = "1", features = ["derive"] }
 # Stable transaction IDs (send::txn_for); the SDK has it already.
 sha2               = "0.10"
@@ -114,4 +115,12 @@ required-features = ["testing", "sqlite"]
 
 [[test]]
 name = "unsigned_device"
+required-features = ["testing"]
+
+[[test]]
+name = "inbound_bot"
+required-features = ["testing"]
+
+[[test]]
+name = "inbound_stop"
 required-features = ["testing"]

@@ -105,39 +105,56 @@ pub fn sync_settings() -> SyncSettings {
 /// while the homeserver is unreachable, and the bot catches up once it is
 /// back.
 ///
-/// From an empty store (no sync position yet) the first sync brings each
-/// room's recent history along: [`crate::events::is_replayed`] marks those
-/// events, so old commands are not run again.
+/// [`crate::BotBuilder::start`] has made an empty store's first sync already
+/// ([`sync_empty_store`]), so this one brings only what happened since.
 pub async fn initial_sync(client: &Client) {
     initial_sync_until(client, &Stop::bot(), reconnect_backoff()).await;
 }
 
-/// [`initial_sync`] with the stop and backoff given.
-pub(crate) async fn initial_sync_until(client: &Client, stop: &Stop, mut backoff: Backoff) {
-    let empty_store = matches!(
+async fn has_sync_position(client: &Client) -> bool {
+    !matches!(
         client
             .state_store()
             .get_kv_data(StateStoreDataKey::SyncToken)
             .await,
         Ok(None)
-    );
-    if empty_store {
+    )
+}
+
+/// An empty store's first sync (none: the store has a sync position), retried until it
+/// succeeds or the stop: what it brings is history, and nothing hands it to a handler. Made
+/// by [`crate::BotBuilder::start`] before the bot registers any.
+pub(crate) async fn sync_empty_store(client: &Client, stop: &Stop, backoff: Backoff) {
+    if has_sync_position(client).await {
+        return;
+    }
+    info!("Starting from an empty store: its first sync is history, no handler sees it");
+    sync_once_until(client, stop, backoff, "First sync of an empty store").await;
+}
+
+/// [`initial_sync`] with the stop and backoff given.
+pub(crate) async fn initial_sync_until(client: &Client, stop: &Stop, backoff: Backoff) {
+    if !has_sync_position(client).await {
+        // not after `Bot::start` (which made this sync): history may reach handlers here
         crate::events::starting_from_empty_store(SystemTime::now());
         info!("Starting from an empty store: messages sent before now are history, not commands");
     }
+    sync_once_until(client, stop, backoff, "Initial Matrix sync").await;
+}
+
+async fn sync_once_until(client: &Client, stop: &Stop, mut backoff: Backoff, what: &str) {
     let mut attempt = 1u32;
     loop {
         match client.sync_once(sync_settings()).await {
             Ok(_) => {
-                info!(attempt, "Initial Matrix sync completed");
+                info!(attempt, "{what} completed");
                 crate::status::sync_ok();
-                crate::heartbeat::beat().await;
                 return;
             }
             Err(error) => {
                 crate::status::sync_failed();
                 let delay = backoff.next_delay();
-                warn!(attempt, retry_in_secs = delay.as_secs(), %error, "Initial Matrix sync failed");
+                warn!(attempt, retry_in_secs = delay.as_secs(), %error, "{what} failed");
                 tokio::select! {
                     () = sleep(delay) => {}
                     () = stop.wait() => return,
@@ -165,7 +182,6 @@ pub async fn sync_forever_with(client: &Client, mut on_reconnect: impl FnMut()) 
         let result = client
             .sync_with_callback(sync_settings(), |_| async {
                 crate::status::sync_ok();
-                crate::heartbeat::beat().await;
                 LoopCtrl::Continue
             })
             .await;
@@ -188,10 +204,11 @@ pub async fn sync_forever_with(client: &Client, mut on_reconnect: impl FnMut()) 
 }
 
 /// [`sync_forever_with`], but ends once the bot is asked to stop, always
-/// between two sync batches: the SDK saves the sync position *before* the
-/// event handlers run, so an event whose handler is cut off is never
-/// delivered again. A batch being handled finishes first (the next one is
-/// not started); see [`crate::Bot::run_with`] for the time limit.
+/// between two sync batches. The SDK saves the sync position *before* event
+/// handlers run: a bot's own `add_event_handler` handler cut off is never
+/// handed its event again, while the inbound pipeline ([`crate::dispatch`])
+/// keeps what it took in its ledger and takes it up at the next start. See
+/// [`crate::Bot::run_with`] for the time limit.
 pub async fn sync_until_stopped(client: &Client, on_reconnect: impl FnMut()) {
     sync_until(client, &Stop::bot(), reconnect_backoff(), on_reconnect).await;
 }
@@ -208,7 +225,6 @@ pub(crate) async fn sync_until(
         let result = client
             .sync_with_callback(sync_settings(), |_| async {
                 crate::status::sync_ok();
-                crate::heartbeat::beat().await;
                 if stop.is_set() {
                     LoopCtrl::Break
                 } else {

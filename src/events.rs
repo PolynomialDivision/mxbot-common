@@ -1,20 +1,17 @@
-//! Telling new events from replayed ones.
+//! Telling new events from replayed ones (deprecated, kept for one phase; it goes in Phase 7).
 //!
 //! A bot started with an empty store (a new device, a restored or repaired store) gets each
-//! room's recent timeline in its first sync, and its handlers would run old commands again,
-//! `!admin` commands included. [`crate::sync::initial_sync`] notes when it starts from an empty
-//! store; from then on [`is_replayed`] is true for events sent before that moment. A normal
-//! restart keeps the store's sync position, gets only what is new, and replays nothing: there
-//! [`is_replayed`] is always false, so commands sent while the bot was down still run.
-//!
-//! The admin console ([`crate::admin::Admin::handle`]) skips replayed commands itself, which
-//! covers every bot command behind it; bots that read other messages (no `!`) can ask too.
+//! room's recent timeline in its first sync. [`crate::BotBuilder::start`] now makes that sync
+//! itself, before the bot can register a handler, so no handler sees that history, of any
+//! kind ([`crate::dispatch`]). [`is_replayed`] is therefore always false for a bot started
+//! that way; it stays for the bots that still call it.
 
 use std::{sync::OnceLock, time::SystemTime};
 
 use matrix_sdk::ruma::MilliSecondsSinceUnixEpoch;
 
-/// Events sent before this moment are replays (set once, by the first sync of an empty store).
+/// Events sent before this moment are replays (set once, only by a first sync of an empty
+/// store that runs after handlers were registered: none since `Bot::start` makes it).
 static REPLAY_CUTOFF: OnceLock<SystemTime> = OnceLock::new();
 
 /// Called by the initial sync when the store had no sync position.
@@ -24,6 +21,9 @@ pub(crate) fn starting_from_empty_store(now: SystemTime) {
 
 /// Whether an event sent at `sent` is old history the first sync of an empty store brought
 /// along, not something that happened since the bot runs.
+///
+/// Deprecated (kept for one phase): always false for a bot started with
+/// [`crate::BotBuilder::start`].
 pub fn is_replayed(sent: MilliSecondsSinceUnixEpoch) -> bool {
     REPLAY_CUTOFF
         .get()
