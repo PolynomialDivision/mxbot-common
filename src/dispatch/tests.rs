@@ -1170,3 +1170,239 @@ async fn a_recovery_leaves_alone_what_came_before_the_ledger_or_was_handled_befo
     inbound.settled().await;
     assert_eq!(counted.lines(), ["$new"]);
 }
+
+/// A clock that goes with tokio's, which [`pass`] moves on.
+fn tokio_clock() -> impl Fn() -> SystemTime + Clone + Send + Sync + 'static {
+    let (base, start) = (SystemTime::now(), tokio::time::Instant::now());
+    move || base + start.elapsed()
+}
+
+/// Let `secs` seconds pass on tokio's clock at once (paused meanwhile), and the tasks they
+/// wake run.
+async fn pass(secs: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(secs)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+}
+
+/// Until `seen` has `n` lines (at most 5 s).
+async fn seen_lines(seen: &Seen, n: usize) -> Vec<String> {
+    for _ in 0..100 {
+        if seen.lines().len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    seen.lines()
+}
+
+/// A handler that asks for each live message again after 20 s and notes when (seconds after
+/// `start` on `clock`) it saw what.
+fn again_in_twenty_seconds(
+    builder: InboundBuilder,
+    seen: &Seen,
+    clock: impl Fn() -> SystemTime + Clone + Send + Sync + 'static,
+    start: SystemTime,
+) -> InboundBuilder {
+    let seen = seen.clone();
+    builder
+        .clock(clock.clone())
+        .on_message(move |ev: Event, said: Said| {
+            let (seen, clock) = (seen.clone(), clock.clone());
+            async move {
+                let at = clock().duration_since(start).unwrap().as_secs();
+                seen.push(format!("{} {:?} {at}", said.body, ev.origin));
+                if ev.origin == Origin::Live {
+                    Outcome::RetryIn(Duration::from_secs(20))
+                } else {
+                    Outcome::Done
+                }
+            }
+        })
+}
+
+async fn serve_busy(setup: &Setup) -> Raw<AnySyncTimelineEvent> {
+    let event = from(room_id!("!room:example.org"), "@alice:example.org")
+        .text_msg("busy")
+        .event_id(event_id!("$busy"))
+        .into_raw_sync();
+    setup
+        .server
+        .mock_room_event()
+        .match_event_id()
+        .ok(TimelineEvent::from_plaintext(event.clone()))
+        .mount()
+        .await;
+    event
+}
+
+fn second_of(line: &str) -> u64 {
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_retry_comes_when_it_is_due_not_at_the_next_check() {
+    let setup = setup().await;
+    let (clock, seen) = (tokio_clock(), Seen::default());
+    let start = clock();
+    let inbound = again_in_twenty_seconds(setup.builder(), &seen, clock, start)
+        .start()
+        .await
+        .unwrap();
+    let event = serve_busy(&setup).await;
+    setup
+        .deliver(&inbound, room_id!("!room:example.org"), vec![event])
+        .await;
+    // the timer took the retry in
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pass(19).await;
+    assert_eq!(seen.lines(), ["busy Live 0"], "not before it is due");
+    pass(3).await;
+    let lines = seen_lines(&seen, 2).await;
+    assert_eq!(lines.len(), 2, "it came: {lines:?}");
+    assert!(lines[1].starts_with("busy Retry "), "{lines:?}");
+    assert!(
+        (20..=22).contains(&second_of(&lines[1])),
+        "after 20 s, not at a check every 30 s: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_asked_for_before_a_restart_comes_on_time_after_it() {
+    let setup = setup().await;
+    let (clock, seen) = (tokio_clock(), Seen::default());
+    let start = clock();
+    let inbound = again_in_twenty_seconds(setup.builder(), &seen, clock.clone(), start)
+        .start()
+        .await
+        .unwrap();
+    let event = serve_busy(&setup).await;
+    setup
+        .deliver(&inbound, room_id!("!room:example.org"), vec![event])
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // the process ends, and starts again 5 s later
+    inbound.abort();
+    drop(inbound);
+    pass(5).await;
+    let restarted = again_in_twenty_seconds(setup.builder(), &seen, clock, start)
+        .start()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pass(13).await;
+    assert_eq!(seen.lines(), ["busy Live 0"], "not before it is due");
+    pass(4).await;
+    let lines = seen_lines(&seen, 2).await;
+    assert_eq!(lines.len(), 2, "it came: {lines:?}");
+    assert!(lines[1].starts_with("busy Retry "), "{lines:?}");
+    assert!(
+        (20..=22).contains(&second_of(&lines[1])),
+        "20 s after it was asked for, across the restart: {lines:?}"
+    );
+    drop(restarted);
+}
+
+#[tokio::test]
+async fn the_ledger_keeps_a_handled_event_as_long_as_the_bot_says_and_only_its_id() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let clock = Arc::new(Mutex::new(SystemTime::now()));
+    let question: OwnedEventId = owned_event_id!("$question");
+    let tracked = question.clone();
+    let now = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let tap = |id: &str, minutes_ago: u64| {
+        from(room_id!("!room:example.org"), "@alice:example.org")
+            .server_ts(now - minutes_ago * 60_000)
+            .reaction(&question, "✅")
+            .event_id(OwnedEventId::try_from(id).unwrap())
+            .into_raw_timeline()
+    };
+    // what a recovery at the start finds: one tap older than the ledger keeps anything
+    setup
+        .server
+        .mock_room_relations()
+        .match_target_event(question.clone())
+        .ok(RoomRelationsResponseTemplate::default().events(vec![
+            tap("$two-hours-ago", 120),
+            tap("$ten-minutes-ago", 10),
+        ]))
+        .mount()
+        .await;
+    let inbound = recording(
+        setup
+            .builder()
+            .clock({
+                let clock = Arc::clone(&clock);
+                move || *clock.lock().unwrap()
+            })
+            .ledger_started(SystemTime::now() - Duration::from_secs(24 * 3600))
+            .keep_handled(Duration::from_secs(3600))
+            .keep_ids_only()
+            .handled_before_at([(
+                owned_event_id!("$in-the-old-register"),
+                SystemTime::now() - Duration::from_secs(20 * 60),
+            )])
+            .recover_reactions(move |_| vec![tracked.clone()]),
+        &seen,
+    )
+    .start()
+    .await
+    .unwrap();
+    inbound.settled().await;
+    assert_eq!(
+        seen.lines(),
+        ["reaction $ten-minutes-ago on $question ✅"],
+        "a recovery leaves alone what is older than the ledger keeps"
+    );
+
+    let hi = || {
+        from(room_id!("!room:example.org"), "@alice:example.org")
+            .text_msg("hi")
+            .event_id(event_id!("$hi"))
+            .into_raw_sync()
+    };
+    setup
+        .deliver(&inbound, room_id!("!room:example.org"), vec![hi()])
+        .await;
+    let (room, sent, session, _) = inbound.ledger().row(&owned_event_id!("$hi")).await.unwrap();
+    assert_eq!(
+        (room.as_str(), sent, session),
+        ("", None, None),
+        "handled: only its ID and when it was seen"
+    );
+    *clock.lock().unwrap() += Duration::from_secs(30 * 60);
+    inbound.tidy_now().await;
+    setup
+        .deliver(&inbound, room_id!("!room:example.org"), vec![hi()])
+        .await;
+    assert_eq!(
+        seen.lines().len(),
+        2,
+        "known within its time: {:?}",
+        seen.lines()
+    );
+    assert_eq!(
+        inbound
+            .ledger()
+            .state(&owned_event_id!("$in-the-old-register"))
+            .await
+            .as_deref(),
+        Some("done")
+    );
+    *clock.lock().unwrap() += Duration::from_secs(31 * 60);
+    inbound.tidy_now().await;
+    for gone in ["$hi", "$ten-minutes-ago", "$in-the-old-register"] {
+        assert_eq!(
+            inbound
+                .ledger()
+                .state(&OwnedEventId::try_from(gone).unwrap())
+                .await,
+            None,
+            "{gone} is forgotten an hour after it was seen"
+        );
+    }
+}

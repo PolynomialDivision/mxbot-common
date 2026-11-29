@@ -109,7 +109,8 @@ setting on `parse_as`, metrics from `supervise`/`send` once the network question
 `dispatch` is how a bot receives: typed handlers on `Bot::inbound`, the guards once (joined,
 own sender, admin console, age, encryption with the reaction exception, rooms), queues per
 lane off the sync loop, a ledger in the store directory (every event once; unfinished events
-taken up at the next start; retries a handler asks for), late decryption on the room-key
+taken up at the next start; retries a handler asks for, on time; kept 30 days or what the bot
+says, with only the event IDs if it asks), late decryption on the room-key
 stream, gaps filled in for a bot that asks, the queues worked off at SIGTERM. A store's first
 sync runs inside `Bot::start`, before any handler exists, so `events::is_replayed` is always
 false now (kept for one phase). `health` is one verdict (session, last sync, unhealthy loops)

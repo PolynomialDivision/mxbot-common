@@ -15,9 +15,12 @@
 //! * `expired`: an undecrypted event whose window ran out; skipped if it turns up decrypted
 //!   later.
 //!
-//! Finished rows are kept [`KEEP_FINISHED`] (a recovery never reaches further back), then
-//! deleted. `inbound_meta.created_at` is when the ledger was made: what a recovery finds from
-//! before that was the business of the image before it (see [`Ledger::created_at`]).
+//! Finished rows are kept [`KEEP_FINISHED`] by default (a bot can say less: a recovery never
+//! reaches further back), then deleted. A ledger that keeps only IDs ([`Ledger::open`]) blanks a
+//! row's room, sending time and key session as soon as it is finished, and overwrites what it
+//! deletes (`secure_delete`). `inbound_meta.created_at` is when the ledger was made: what a
+//! recovery finds from before that was the business of the image before it (see
+//! [`Ledger::created_at`]).
 
 use std::{path::Path, time::Duration};
 
@@ -30,7 +33,7 @@ use crate::sqlite::{Db, Migrations, Options};
 /// How often a `queued` row is taken up again at a start before it is given up.
 pub const MAX_TRIES: i64 = 3;
 
-/// How long finished rows are kept.
+/// How long finished rows are kept unless the bot says otherwise.
 pub const KEEP_FINISHED: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const MIGRATIONS: &Migrations = &[(
@@ -80,7 +83,12 @@ pub(crate) enum Claim {
 #[derive(Clone)]
 pub(crate) struct Ledger {
     db: Db,
+    /// Finished rows keep only the event ID and when it was seen.
+    ids_only: bool,
 }
+
+/// What a finished row forgets in a ledger that keeps only IDs.
+const FORGET_WHERE: &str = "room_id = '', sent_at = NULL, session_id = NULL";
 
 /// A row the pipeline goes back to: a `queued` one at the start, a `retry` that is due, an
 /// `undecrypted` one whose key may have come.
@@ -91,10 +99,26 @@ pub(crate) struct Pending {
 }
 
 impl Ledger {
-    pub(crate) async fn open(path: &Path) -> Result<Self> {
+    /// `ids_only`: finished rows keep only the event ID and when it was seen, and SQLite
+    /// overwrites what is deleted.
+    pub(crate) async fn open(path: &Path, ids_only: bool) -> Result<Self> {
+        let options = Options {
+            secure_delete: ids_only,
+        };
         Ok(Self {
-            db: Db::open(path, MIGRATIONS, Options::default()).await?,
+            db: Db::open(path, MIGRATIONS, options).await?,
+            ids_only,
         })
+    }
+
+    /// `UPDATE inbound_events SET <set>` for a row that is finished now: in a ledger that keeps
+    /// only IDs, with what it forgets.
+    fn finishing(&self, set: &str) -> String {
+        if self.ids_only {
+            format!("UPDATE inbound_events SET {set}, {FORGET_WHERE}")
+        } else {
+            format!("UPDATE inbound_events SET {set}")
+        }
     }
 
     /// When this ledger was made (Unix seconds; set by the first call, `now`). A bot handled
@@ -117,21 +141,22 @@ impl Ledger {
     }
 
     /// `events` were handled before the ledger knew them (a bot's own register, taken over):
-    /// done, whatever way they come again. Returns how many were new to it.
+    /// done, whatever way they come again, seen when the register says (`None`: `now`).
+    /// Returns how many were new to it.
     pub(crate) async fn handled_before(
         &self,
-        events: Vec<OwnedEventId>,
+        events: Vec<(OwnedEventId, Option<u64>)>,
         now: u64,
     ) -> Result<usize> {
         self.db
             .run(move |conn| {
                 let tx = conn.transaction()?;
                 let mut added = 0;
-                for event in events {
+                for (event, seen) in events {
                     added += tx.execute(
                         "INSERT OR IGNORE INTO inbound_events (event_id, room_id, state, seen_at)
                          VALUES (?1, '', 'done', ?2)",
-                        params![event.as_str(), now as i64],
+                        params![event.as_str(), seen.unwrap_or(now) as i64],
                     )?;
                 }
                 tx.commit()?;
@@ -144,6 +169,15 @@ impl Ledger {
     pub(crate) fn memory() -> Self {
         Self {
             db: Db::from_connection(crate::sqlite::memory_connection(MIGRATIONS).unwrap()),
+            ids_only: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_ids_only() -> Self {
+        Self {
+            ids_only: true,
+            ..Self::memory()
         }
     }
 
@@ -158,6 +192,7 @@ impl Ledger {
         now: u64,
     ) -> Result<Claim> {
         let (event, room) = (event.to_string(), room.to_string());
+        let give_up = self.finishing("state = 'done'") + " WHERE event_id = ?1";
         self.db
             .run(move |conn| {
                 let tx = conn.transaction()?;
@@ -193,10 +228,7 @@ impl Ledger {
                             Claim::Take
                         }
                         ("queued", Origin::Resumed) => {
-                            tx.execute(
-                                "UPDATE inbound_events SET state = 'done' WHERE event_id = ?1",
-                                [&event],
-                            )?;
+                            tx.execute(&give_up, [&event])?;
                             tracing::warn!(event_id = %event, tries,
                                 "Giving up an event whose handler never finished");
                             Claim::Seen
@@ -247,12 +279,10 @@ impl Ledger {
     /// The handler of `event` finished (or a guard left it).
     pub(crate) async fn done(&self, event: &OwnedEventId) -> Result<()> {
         let event = event.to_string();
+        let done = self.finishing("state = 'done', due_at = NULL") + " WHERE event_id = ?1";
         self.db
             .run(move |conn| {
-                conn.execute(
-                    "UPDATE inbound_events SET state = 'done', due_at = NULL WHERE event_id = ?1",
-                    [&event],
-                )?;
+                conn.execute(&done, [&event])?;
                 Ok(())
             })
             .await
@@ -262,6 +292,7 @@ impl Ledger {
     /// then it is done. Returns whether it will come again.
     pub(crate) async fn retry(&self, event: &OwnedEventId, due: u64, max: i64) -> Result<bool> {
         let event = event.to_string();
+        let give_up = self.finishing("state = 'done', due_at = NULL") + " WHERE event_id = ?1";
         self.db
             .run(move |conn| {
                 let tx = conn.transaction()?;
@@ -281,13 +312,24 @@ impl Ledger {
                         params![event, due as i64],
                     )?;
                 } else {
-                    tx.execute(
-                        "UPDATE inbound_events SET state = 'done', due_at = NULL WHERE event_id = ?1",
-                        [&event],
-                    )?;
+                    tx.execute(&give_up, [&event])?;
                 }
                 tx.commit()?;
                 Ok(again)
+            })
+            .await
+    }
+
+    /// When the next retry falls due after `after` (Unix seconds), if one is waiting.
+    pub(crate) async fn next_due(&self, after: u64) -> Result<Option<u64>> {
+        self.db
+            .run(move |conn| {
+                let due: Option<i64> = conn.query_row(
+                    "SELECT min(due_at) FROM inbound_events WHERE state = 'retry' AND due_at > ?1",
+                    [after as i64],
+                    |r| r.get(0),
+                )?;
+                Ok(due.map(|due| due as u64))
             })
             .await
     }
@@ -370,13 +412,11 @@ impl Ledger {
     /// Undecrypted rows seen before `cutoff` expire; finished rows seen before `forget` go.
     /// Returns the undecrypted rows still waiting.
     pub(crate) async fn tidy(&self, cutoff: u64, forget: u64) -> Result<u64> {
+        let expire =
+            self.finishing("state = 'expired'") + " WHERE state = 'undecrypted' AND seen_at < ?1";
         self.db
             .run(move |conn| {
-                let expired = conn.execute(
-                    "UPDATE inbound_events SET state = 'expired'
-                     WHERE state = 'undecrypted' AND seen_at < ?1",
-                    [cutoff as i64],
-                )?;
+                let expired = conn.execute(&expire, [cutoff as i64])?;
                 if expired > 0 {
                     tracing::info!(expired, "Events that never became readable are given up");
                 }
@@ -406,6 +446,29 @@ impl Ledger {
                         "SELECT state FROM inbound_events WHERE event_id = ?1",
                         [&event],
                         |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// What the row of `event` holds besides its state, for tests: room, sending time, key
+    /// session, when it was seen.
+    #[cfg(test)]
+    pub(crate) async fn row(
+        &self,
+        event: &OwnedEventId,
+    ) -> Option<(String, Option<i64>, Option<String>, i64)> {
+        let event = event.to_string();
+        self.db
+            .run(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT room_id, sent_at, session_id, seen_at FROM inbound_events
+                         WHERE event_id = ?1",
+                        [&event],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?)
             })
@@ -527,12 +590,33 @@ mod tests {
         );
         let (old, room) = (owned_event_id!("$old"), owned_room_id!("!r:example.org"));
         assert_eq!(
-            ledger.handled_before(vec![old.clone()], 100).await.unwrap(),
+            ledger
+                .handled_before(vec![(old.clone(), None)], 100)
+                .await
+                .unwrap(),
             1
         );
         assert_eq!(
-            ledger.handled_before(vec![old.clone()], 101).await.unwrap(),
+            ledger
+                .handled_before(vec![(old.clone(), Some(50))], 101)
+                .await
+                .unwrap(),
             0
+        );
+        assert_eq!(
+            ledger.row(&old).await.unwrap().3,
+            100,
+            "seen when first taken"
+        );
+        let dated = owned_event_id!("$dated");
+        ledger
+            .handled_before(vec![(dated.clone(), Some(40))], 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            ledger.row(&dated).await.unwrap().3,
+            40,
+            "seen when the register says"
         );
         assert_eq!(
             ledger
@@ -552,6 +636,12 @@ mod tests {
             .await
             .unwrap();
         assert!(ledger.retry(&event, 50, 3).await.unwrap());
+        assert_eq!(ledger.next_due(10).await.unwrap(), Some(50));
+        assert_eq!(
+            ledger.next_due(50).await.unwrap(),
+            None,
+            "only what is later"
+        );
         assert!(ledger.pending("retry", 49).await.unwrap().is_empty());
         assert_eq!(ledger.pending("retry", 50).await.unwrap().len(), 1);
         assert_eq!(
@@ -571,5 +661,60 @@ mod tests {
             "three tries in all"
         );
         assert_eq!(ledger.state(&event).await.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn a_ledger_of_ids_forgets_where_and_when_once_an_event_is_finished() {
+        let room = owned_room_id!("!r:example.org");
+        let (done, given_up, expired) = (
+            owned_event_id!("$done"),
+            owned_event_id!("$given-up"),
+            owned_event_id!("$expired"),
+        );
+        for (ledger, ids_only) in [(Ledger::memory(), false), (Ledger::memory_ids_only(), true)] {
+            for event in [&done, &given_up] {
+                ledger
+                    .claim(event, &room, Some(5), Origin::Live, 10)
+                    .await
+                    .unwrap();
+            }
+            ledger
+                .undecrypted(&expired, &room, Some("s1"), Some(5), 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                ledger.row(&done).await.unwrap(),
+                (room.to_string(), Some(5), None, 10),
+                "while it is handled the room is needed"
+            );
+            ledger.done(&done).await.unwrap();
+            assert!(!ledger.retry(&given_up, 50, 1).await.unwrap());
+            ledger.tidy(11, 0).await.unwrap();
+            assert_eq!(ledger.state(&expired).await.as_deref(), Some("expired"));
+            for event in [&done, &given_up, &expired] {
+                let (room_id, sent, session, seen) = ledger.row(event).await.unwrap();
+                if ids_only {
+                    assert_eq!(
+                        (room_id.as_str(), sent, session),
+                        ("", None, None),
+                        "{event}"
+                    );
+                } else {
+                    assert_eq!(room_id, room.as_str(), "{event}");
+                    assert_eq!(sent, Some(5), "{event}");
+                }
+                assert_eq!(seen, 10, "{event}: when it was seen stays");
+            }
+            assert_eq!(
+                ledger
+                    .claim(&done, &room, Some(5), Origin::Live, 20)
+                    .await
+                    .unwrap(),
+                Claim::Seen,
+                "still known by its ID"
+            );
+            ledger.tidy(11, 11).await.unwrap();
+            assert_eq!(ledger.state(&done).await, None, "gone after its time");
+        }
     }
 }

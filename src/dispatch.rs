@@ -20,7 +20,9 @@
 //! * **Ledger** (`inbound.sqlite3` in the bot's store directory, `ledger.rs`): every event is
 //!   handled once, whichever way it comes again. One whose handler a stop or a crash cut off
 //!   is fetched and handled at the next start; a handler can ask to see an event again later
-//!   ([`Outcome::RetryIn`]), and that survives a restart too.
+//!   ([`Outcome::RetryIn`]), on time, and that survives a restart too. Handled events are kept
+//!   [`InboundBuilder::keep_handled`] (30 days unless the bot says less), with their room only
+//!   while they are handled if the bot asks ([`InboundBuilder::keep_ids_only`]).
 //! * **Late decryption**: an event that arrives without its room key waits in the ledger;
 //!   when the key comes (or at a sweep every few minutes) it is fetched again and handled
 //!   like any other, once ([`InboundBuilder::late_decryption_window`]).
@@ -259,7 +261,8 @@ impl From<What> for OwnEvent {
 pub const LATE_DECRYPTION_WINDOW: Duration = Duration::from_secs(3600);
 /// How often undecryptable events are tried again without a key arriving, and old rows go.
 const SWEEP_EVERY: Duration = Duration::from_secs(300);
-/// How often due retries are looked for.
+/// The longest the retry timer sleeps before it looks at the ledger again (a retry it was not
+/// told of, a fetch that failed, a clock that jumped).
 const RETRY_CHECK: Duration = Duration::from_secs(30);
 /// Events one lane holds before the reader waits for it.
 const LANE_CAPACITY: usize = 1000;
@@ -281,7 +284,10 @@ struct Options {
     recover_reactions: Option<Tracked>,
     late_window: Duration,
     retries: i64,
-    handled_before: Vec<OwnedEventId>,
+    keep_handled: Duration,
+    ids_only: bool,
+    /// With when the bot's register saw them (Unix seconds), if it says.
+    handled_before: Vec<(OwnedEventId, Option<u64>)>,
     /// Tests: the ledger's first start, as if it were made then.
     #[cfg(test)]
     ledger_started: Option<SystemTime>,
@@ -324,6 +330,8 @@ impl InboundBuilder {
                 recover_reactions: None,
                 late_window: LATE_DECRYPTION_WINDOW,
                 retries: 3,
+                keep_handled: ledger::KEEP_FINISHED,
+                ids_only: false,
                 handled_before: Vec::new(),
                 #[cfg(test)]
                 ledger_started: None,
@@ -410,7 +418,41 @@ impl InboundBuilder {
     /// after a gap or at the start never hands them over again. Events older than the
     /// ledger's first start are never handed over by a recovery either.
     pub fn handled_before(mut self, events: impl IntoIterator<Item = OwnedEventId>) -> Self {
-        self.options.handled_before.extend(events);
+        self.options
+            .handled_before
+            .extend(events.into_iter().map(|event| (event, None)));
+        self
+    }
+
+    /// [`Self::handled_before`] with when the bot's register saw each one: the ledger keeps
+    /// them from then ([`Self::keep_handled`]), not from the move.
+    pub fn handled_before_at(
+        mut self,
+        events: impl IntoIterator<Item = (OwnedEventId, SystemTime)>,
+    ) -> Self {
+        self.options.handled_before.extend(
+            events
+                .into_iter()
+                .map(|(event, seen)| (event, Some(unix(seen)))),
+        );
+        self
+    }
+
+    /// How long the ledger keeps a handled event (seen once more within it, it is left alone);
+    /// 30 days by default. A bot that holds its own records of events for less, or promises
+    /// to, says so here. A recovery after a gap hands over nothing older than this either.
+    pub fn keep_handled(mut self, keep: Duration) -> Self {
+        self.options.keep_handled = keep;
+        self
+    }
+
+    /// Handled events keep nothing but their ID and when they were seen: the room, the time
+    /// they were sent and the key session are blanked once an event is finished, and the
+    /// ledger overwrites what it deletes (`secure_delete`). For a bot whose events must not
+    /// tell who did what when (a chat is a person). While an event is queued, waits for its
+    /// key or for a retry, its row holds the room, to fetch it again.
+    pub fn keep_ids_only(mut self) -> Self {
+        self.options.ids_only = true;
         self
     }
 
@@ -511,7 +553,8 @@ impl InboundBuilder {
     /// Open the ledger and start: from now on every sync response is read, and what the last
     /// run left unfinished is taken up. Call before [`crate::Bot::initial_sync`].
     pub async fn start(self) -> Result<Inbound> {
-        let ledger = Ledger::open(&self.store.join("inbound.sqlite3")).await?;
+        let ledger =
+            Ledger::open(&self.store.join("inbound.sqlite3"), self.options.ids_only).await?;
         self.start_with(ledger).await
     }
 
@@ -553,12 +596,15 @@ impl InboundBuilder {
             panics_total: AtomicU64::new(0),
             waiting: crate::status::gauge("inbound_undecrypted"),
             flush: flush_tx,
+            retry_wake: Notify::new(),
             tasks: Mutex::new(Vec::new()),
         });
         core.spawn(Arc::clone(&core).read(updates, flush_rx));
-        core.take_up_unfinished().await;
+        let started = unix(core.now());
+        core.take_up_unfinished(started).await;
         Arc::clone(&core).watch_keys().await;
         core.spawn(Arc::clone(&core).sweep());
+        core.spawn(Arc::clone(&core).retry_timer(started));
         if core.options.recover_reactions.is_some() {
             let core = Arc::clone(&core);
             let work = core.start();
@@ -682,12 +728,20 @@ struct Core {
     panics_total: AtomicU64,
     waiting: crate::status::Gauge,
     flush: mpsc::Sender<oneshot::Sender<()>>,
+    /// A handler asked for a retry: the retry timer looks at the ledger again.
+    retry_wake: Notify,
     /// The pipeline's tasks, to end them together ([`Inbound::abort`]).
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 fn unix(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// [`unix`] rounded up: a time not to be early for.
+fn unix_ceil(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() + u64::from(d.subsec_nanos() > 0))
 }
 
 impl Core {
@@ -825,6 +879,13 @@ impl Core {
                     debug!(event_id = %event.event_id, "Older than the ledger: left alone");
                     return;
                 }
+                if origin == Origin::Recovered
+                    && sent.saturating_add(self.options.keep_handled.as_secs()) < now
+                {
+                    // the ledger may have forgotten it: handled or not, too old by now
+                    debug!(event_id = %event.event_id, "Older than the ledger keeps: left alone");
+                    return;
+                }
                 match self
                     .ledger
                     .claim(&event.event_id, &room_id, Some(sent), origin, now)
@@ -930,9 +991,18 @@ impl Core {
         let written = match outcome {
             Outcome::Done => self.ledger.done(event_id).await,
             Outcome::RetryIn(after) => {
-                let due = unix(self.now() + after);
+                // never early: rounded up to the ledger's second (at once stays at once)
+                let now = self.now();
+                let due = if after.is_zero() {
+                    unix(now)
+                } else {
+                    unix_ceil(now + after)
+                };
                 match self.ledger.retry(event_id, due, self.options.retries).await {
-                    Ok(true) => Ok(()),
+                    Ok(true) => {
+                        self.retry_wake.notify_one();
+                        Ok(())
+                    }
                     Ok(false) => {
                         warn!(%event_id, "A handler asked for an event again too often; giving it up");
                         Ok(())
@@ -1198,8 +1268,8 @@ impl Core {
         });
     }
 
-    /// What the last run took and did not finish, and the retries that are due.
-    async fn take_up_unfinished(self: &Arc<Self>) {
+    /// What the last run took and did not finish, and the retries that are due by `now`.
+    async fn take_up_unfinished(self: &Arc<Self>, now: u64) {
         match self.ledger.pending("queued", 0).await {
             Ok(rows) => {
                 if !rows.is_empty() {
@@ -1214,11 +1284,12 @@ impl Core {
             }
             Err(e) => error!("The inbound ledger could not be read: {e:#}"),
         }
-        self.due_retries().await;
+        self.due_retries(now).await;
     }
 
-    async fn due_retries(self: &Arc<Self>) {
-        match self.ledger.pending("retry", unix(self.now())).await {
+    /// The retries due by `now` (Unix seconds), fetched again.
+    async fn due_retries(self: &Arc<Self>, now: u64) {
+        match self.ledger.pending("retry", now).await {
             Ok(rows) => {
                 for row in rows {
                     self.refetch(row.room_id, row.event_id, Origin::Retry);
@@ -1274,17 +1345,37 @@ impl Core {
     }
 
     /// Every few minutes: undecryptable events tried again (a key from a backup, a missed
-    /// notice), expired ones and old rows tidied; every half minute: due retries.
+    /// notice), expired ones and old rows tidied.
     async fn sweep(self: Arc<Self>) {
-        let mut ticks = 0u64;
         loop {
-            tokio::time::sleep(RETRY_CHECK).await;
-            self.due_retries().await;
-            ticks += 1;
-            if ticks.is_multiple_of(SWEEP_EVERY.as_secs() / RETRY_CHECK.as_secs()) {
-                self.tidy().await;
-                self.try_undecrypted().await;
+            tokio::time::sleep(SWEEP_EVERY).await;
+            self.tidy().await;
+            self.try_undecrypted().await;
+        }
+    }
+
+    /// Retries when they fall due: asleep until the next one the ledger holds (across a
+    /// restart too), woken when a handler asks for one, and every [`RETRY_CHECK`] at the
+    /// latest. `fired`: up to when retries were taken already.
+    async fn retry_timer(self: Arc<Self>, mut fired: u64) {
+        loop {
+            let wait = match self.ledger.next_due(fired).await {
+                Ok(Some(due)) => (UNIX_EPOCH + Duration::from_secs(due))
+                    .duration_since(self.now())
+                    .unwrap_or_default()
+                    .min(RETRY_CHECK),
+                Ok(None) => RETRY_CHECK,
+                Err(e) => {
+                    error!("The inbound ledger could not be read: {e:#}");
+                    RETRY_CHECK
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = self.retry_wake.notified() => {}
             }
+            fired = unix(self.now());
+            self.due_retries(fired).await;
         }
     }
 
@@ -1294,7 +1385,7 @@ impl Core {
             .ledger
             .tidy(
                 unix(now - self.options.late_window),
-                unix(now - ledger::KEEP_FINISHED),
+                now.checked_sub(self.options.keep_handled).map_or(0, unix),
             )
             .await
         {
@@ -1328,7 +1419,7 @@ impl Inbound {
     }
 
     pub(crate) async fn retry_due_now(&self) {
-        self.core.due_retries().await;
+        self.core.due_retries(unix(self.core.now())).await;
     }
 
     pub(crate) async fn try_undecrypted_now(&self) {
