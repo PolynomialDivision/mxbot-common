@@ -810,7 +810,14 @@ impl Runner {
                     }
                 }
                 match ledger.is_done(&self.job.entry, &slot).await {
-                    Ok(true) => self.handled = Some(slot),
+                    Ok(true) => {
+                        // done after all (the ledger could not be read before): that run of
+                        // failures is over
+                        if self.again.take().is_some_and(|again| again.failed) {
+                            self.report(Alive::idle);
+                        }
+                        self.handled = Some(slot);
+                    }
                     Ok(false) => {
                         if let Some((busy, recheck)) = &self.job.busy {
                             if busy() {
@@ -2890,6 +2897,53 @@ mod tests {
         let job =
             Job::new("check-in", BERLIN, Delivery::AtMostOnce, 6 * HOUR, || None).within_its_day();
         assert_eq!(job.window, window);
+    }
+
+    /// A ledger that cannot be read once, then says the slot is done.
+    struct Unreadable(std::sync::atomic::AtomicBool);
+
+    impl Ledger for Unreadable {
+        async fn is_done(&self, _entry: &str, _slot: &Slot) -> Result<bool> {
+            if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("database is locked");
+            }
+            Ok(true)
+        }
+
+        async fn mark_done(&self, _entry: &str, _slot: &Slot) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slot_found_done_after_an_unreadable_ledger_ends_the_failures() {
+        let alive = crate::supervise::report("ledger unreadable under test");
+        let mut runner = Runner::new(Job::new(
+            "overview",
+            BERLIN,
+            Delivery::AtLeastOnce,
+            HOUR,
+            || Some(Rule::daily(hm(18, 0))),
+        ))
+        .report_to(alive.clone());
+        let ledger = Unreadable(std::sync::atomic::AtomicBool::new(true));
+        let mut work = |_: Slot| async { Outcome::Done };
+        runner
+            .round(&ledger, utc("2026-11-30T17:00:00Z"), &mut work)
+            .await;
+        let task = || {
+            crate::supervise::snapshot()
+                .into_iter()
+                .find(|t| t.name == alive.name())
+                .unwrap()
+        };
+        assert_eq!(task().consecutive_failures, 1);
+        runner
+            .round(&ledger, utc("2026-11-30T17:01:00Z"), &mut work)
+            .await;
+        assert_eq!(task().consecutive_failures, 0);
+        assert_eq!(task().last_outcome, Some(crate::supervise::Outcome::Idle));
+        assert_eq!(task().ok_total, 0, "nothing ran");
     }
 
     #[tokio::test]
