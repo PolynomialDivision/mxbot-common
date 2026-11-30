@@ -972,6 +972,22 @@ async fn an_edit_tells_its_event_and_reads_the_buttons_back_from_the_server_afte
         .collect();
     assert_eq!(buttons, ["✅", "🔁"], "❌ taken away, 🔁 added after ✅");
     assert_eq!(s.board.heard_showing(), [(event.to_string(), true)]);
+    // a new text: the server is asked again, and a button it has that the bot did not know
+    // of (a crash kept it from the bot) is taken away
+    s.fake.holds_button(A, event.as_str(), "🗑");
+    s.board.says("three");
+    live.show("card:1", room(A)).await.unwrap();
+    let buttons: Vec<String> = s
+        .fake
+        .reactions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.target == event.as_str())
+        .map(|r| r.key.clone())
+        .collect();
+    assert_eq!(buttons, ["✅", "🔁"]);
+    assert_eq!(s.board.heard_showing(), [(event.to_string(), true)]);
     // the same again: nothing sent, still shown
     let sent = s.fake.seen.lock().unwrap().len();
     live.show("card:1", room(A)).await.unwrap();

@@ -322,10 +322,10 @@ impl<R: Source, S: Store> Live<R, S> {
         }
     }
 
-    /// Before the buttons under a message are brought in line, they are read from the server
-    /// ([`reaction::collect`]): a button whose redaction is still waiting, or one a crash kept
-    /// from the bot, is seen and dealt with instead of fought with. What [`Live`] knows is the
-    /// fallback when the server cannot say.
+    /// With every edit, and before the buttons under a message are brought in line, they are
+    /// read from the server ([`reaction::collect`]): a button whose redaction is still
+    /// waiting, or one a crash kept from the bot, is seen and dealt with instead of fought
+    /// with. What [`Live`] knows is the fallback when the server cannot say.
     pub fn reading_buttons_back(self) -> Self {
         self.inner.read_back.store(true, Ordering::SeqCst);
         self
@@ -731,7 +731,8 @@ impl<R: Source, S: Store> Live<R, S> {
                 }
             }
         }
-        let complete = if same_buttons {
+        // with read-back, every edit asks the server what is under the message
+        let complete = if same_buttons && !(read_back && !same_text) {
             true
         } else {
             let key = row.send_key().part("buttons");
