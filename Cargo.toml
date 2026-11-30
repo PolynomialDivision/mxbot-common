@@ -124,3 +124,7 @@ required-features = ["testing"]
 [[test]]
 name = "inbound_stop"
 required-features = ["testing"]
+
+[[test]]
+name = "inbound_homeserver"
+required-features = ["testing"]
