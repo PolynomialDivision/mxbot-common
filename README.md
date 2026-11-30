@@ -255,6 +255,14 @@ view's `.edit_key(key)` sends its edit with that transaction ID instead of its r
 whose edits were keyed by their text keeps its keys, so an edit after a restart is the same
 event as before).
 
+A bot that keeps where its messages are itself and says with each change what one is to show
+(a countdown, a warning in its database) needs no `Source` of its own:
+
+```rust
+let bars = Live::given("countdowns", client);    // in memory, each edit tried once
+let edited = bars.edit_to("question", vec![(room_id, event, live::View::new(text))]).await?;
+```
+
 `live.show_anew(id, &room, remove_old)` posts a message again instead of editing it (and
 redacts the old one once the new one is out, if asked). `live.reconcile()` (at a start, if
 wanted): what each message shows on the server is compared with what it should show, edited

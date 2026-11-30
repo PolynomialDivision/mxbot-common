@@ -1228,3 +1228,32 @@ async fn an_edit_goes_with_the_key_its_view_gives() {
     assert_eq!(tries, ["edit-one", "edit-one"]);
     assert_eq!(s.fake.edits().len(), 1);
 }
+
+#[tokio::test]
+async fn a_message_given_its_view_with_each_change_is_edited_to_it_once_per_text() {
+    let s = setup().await;
+    let live = Live::given("bars", s.client.clone());
+    let event = owned_event_id!("$bar");
+    let view = |text: &str| View::new(Message::plain(text));
+    let at = |text: &str| vec![(room(A).to_owned(), event.clone(), view(text))];
+
+    let edited = live.edit_to("bar", at("⏳ 45s")).await.unwrap();
+    assert_eq!(edited, [(room(A).to_owned(), Edited::Out)]);
+    live.edit_to("bar", at("⏳ 45s")).await.unwrap();
+    live.edit_to("bar", at("⏳ 30s")).await.unwrap();
+    let edits: Vec<String> = s.fake.edits().into_iter().map(|e| e.1).collect();
+    assert_eq!(edits, ["⏳ 45s", "⏳ 30s"]);
+    assert_eq!(s.fake.posts().len(), 0);
+
+    // a failed edit is not tried again: the next change is the retry, nothing waits
+    s.fake.refuse_edits.store(true, Ordering::SeqCst);
+    let edited = live.edit_to("bar", at("⏳ 15s")).await.unwrap();
+    assert_eq!(edited, [(room(A).to_owned(), Edited::GivenUp)]);
+    s.fake.refuse_edits.store(false, Ordering::SeqCst);
+    live.edit_to("bar", at("⏳ 0s")).await.unwrap();
+    let edits: Vec<String> = s.fake.edits().into_iter().map(|e| e.1).collect();
+    assert_eq!(edits, ["⏳ 45s", "⏳ 30s", "⏳ 0s"]);
+    // what was given is not kept once nothing waits
+    assert!(live.source().shown().await.is_empty());
+    assert!(live.outbox().rows().await.unwrap().is_empty());
+}

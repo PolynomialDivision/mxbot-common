@@ -31,6 +31,8 @@
 //!   message shows what it rendered, and whether with all its buttons ([`Source::showing`]).
 //! * An edit the server refuses for good: with [`Live::reposting_refused_edits`] the message
 //!   is posted anew instead.
+//! * [`Given`] with [`Live::given`] and [`Live::edit_to`]: for a bot that says with each change
+//!   what a message it keeps is to show (a countdown, a warning), no [`Source`] of its own.
 //! * [`Live::tracked`]: the live messages of a room that take taps, for the inbound
 //!   pipeline's [`crate::dispatch::InboundBuilder::recover_reactions`].
 //! * [`Live::reconcile`] (at the start, for a bot that wants it): what each live message shows
@@ -72,7 +74,10 @@ use tracing::{debug, warn};
 
 use crate::{
     format::{Message, Notify},
-    outbox::{json::JsonStore, Outbox, Outgoing, Round, Row, Sender, Sent, State, Store},
+    outbox::{
+        json::JsonStore, memory::MemoryStore, Outbox, Outgoing, Policy, Round, Row, Sender, Sent,
+        State, Store,
+    },
     reaction::{self, Buttons},
     send::{self, classify_error, Retry, SendKey},
 };
@@ -263,6 +268,101 @@ pub trait Source: Send + Sync + 'static {
     ) -> impl Future<Output = ()> + Send {
         let _ = (id, room, event, complete);
         async {}
+    }
+}
+
+/// A [`Source`] for a bot that says with each change what its message is to show, where
+/// ([`Live::edit_to`]): it keeps where its messages are itself (a countdown in a round, a warning
+/// in its database), and the view here only until its edit is out or given up. Posting stays
+/// with the bot. In memory.
+#[derive(Clone, Default)]
+pub struct Given(Arc<StdMutex<GivenViews>>);
+
+/// Each room's event of a live message and its view there.
+pub type Views = Vec<(OwnedRoomId, OwnedEventId, View)>;
+
+#[derive(Default)]
+struct GivenViews {
+    /// id → (when it was given, its views)
+    views: HashMap<String, (u64, Views)>,
+    given: u64,
+}
+
+impl Given {
+    fn set(&self, id: &str, views: Views) -> u64 {
+        let mut given = self.0.lock().expect("live given");
+        given.given += 1;
+        let at = given.given;
+        given.views.insert(id.to_owned(), (at, views));
+        at
+    }
+
+    /// Forget `id`'s views if they are still the ones given at `at`.
+    fn forget(&self, id: &str, at: u64) {
+        let mut given = self.0.lock().expect("live given");
+        if given.views.get(id).is_some_and(|(set, _)| *set == at) {
+            given.views.remove(id);
+        }
+    }
+}
+
+impl Source for Given {
+    async fn shown(&self) -> Vec<Shown> {
+        let given = self.0.lock().expect("live given");
+        given
+            .views
+            .iter()
+            .flat_map(|(id, (_, views))| {
+                views
+                    .iter()
+                    .map(|(room, event, _)| Shown::new(id.clone(), room, event))
+            })
+            .collect()
+    }
+
+    async fn render(&self, id: &str, room: &RoomId, purpose: Purpose) -> Option<View> {
+        if purpose == Purpose::Post {
+            return None;
+        }
+        let given = self.0.lock().expect("live given");
+        let (_, views) = given.views.get(id)?;
+        let (_, _, view) = views.iter().find(|(r, _, _)| r == room)?;
+        Some(view.clone())
+    }
+
+    async fn posted(&self, _id: &str, _room: &RoomId, _event: &EventId) {}
+}
+
+impl Live<Given, MemoryStore> {
+    /// Messages the bot edits by handing over what they show ([`Self::edit_to`]): nothing on
+    /// disk, each edit tried once (with the port's retries), since the bot's next change is
+    /// the next try. The queue `name` in the status file.
+    pub fn given(name: &str, client: Client) -> Self {
+        let policy = Policy {
+            max_attempts: Some(1),
+            forget_done: true,
+            ..Policy::default()
+        };
+        let outbox = Outbox::new(name, MemoryStore::default()).with_policy(policy);
+        Self::new(client, Given::default(), outbox)
+    }
+}
+
+impl<S: Store> Live<Given, S> {
+    /// The live message `id` is to show each view in its room, under its event: edited (in
+    /// order, not at all where it shows that text already), and what became of each edit
+    /// ([`Self::update_everywhere`]). A room the bot is not in is left out.
+    pub async fn edit_to(&self, id: &str, views: Views) -> Result<Vec<(OwnedRoomId, Edited)>> {
+        let at = self.inner.source.set(id, views);
+        let edited = self.update_everywhere(id).await;
+        let waits = match &edited {
+            Ok(edited) => edited.iter().any(|(_, e)| *e == Edited::Waiting),
+            Err(_) => false,
+        };
+        if !waits {
+            self.inner.source.forget(id, at);
+        }
+        edited
     }
 }
 
