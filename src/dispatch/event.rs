@@ -314,6 +314,26 @@ pub(crate) fn normalise(room: &Room, event: &TimelineEvent, origin: Origin) -> N
     }
 }
 
+/// A message's content read the way the pipeline reads what it receives: what was said (the
+/// reply fallback removed, its reply target and thread root at hand) or an edit (its new
+/// content). For messages a bot fetches itself (`Room::event`, `Room::relations`); `None` for
+/// what the pipeline hands to no bot (a verification request).
+pub fn read_message(content: RoomMessageEventContent) -> Option<Read> {
+    match what_was_said(content)? {
+        What::Said(said) => Some(Read::Said(said)),
+        What::Edit(edit) => Some(Read::Edit(edit)),
+        _ => None,
+    }
+}
+
+/// A message, as [`read_message`] reads it.
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum Read {
+    Said(Said),
+    Edit(Edit),
+}
+
 fn what_was_said(content: RoomMessageEventContent) -> Option<What> {
     if matches!(content.msgtype, MessageType::VerificationRequest(_)) {
         // the verification service's (mxbot_common::verify)

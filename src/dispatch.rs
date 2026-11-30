@@ -72,7 +72,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tracing::{debug, error, info, warn};
 
 use event::{normalise, Normalised, What};
-pub use event::{Edit, Event, Kind, Member, Origin, Reaction, Redaction, Said, Undecryptable};
+pub use event::{
+    read_message, Edit, Event, Kind, Member, Origin, Reaction, Read, Redaction, Said, Undecryptable,
+};
 use ledger::{Claim, Ledger};
 
 use crate::{
@@ -167,9 +169,9 @@ pub enum Rooms {
     All,
     /// These rooms.
     Only(HashSet<OwnedRoomId>),
-    /// The bot decides, per event and its kind (a configured room, or a resident's private
-    /// chat the server confirms).
-    Check(Arc<dyn Fn(Event, Kind) -> BoxFuture<bool> + Send + Sync>),
+    /// The bot decides, per event, its kind and, for a command, what the table read (a
+    /// configured room, or a resident's private chat the server confirms).
+    Check(Arc<dyn Fn(Event, Kind, Option<Call>) -> BoxFuture<bool> + Send + Sync>),
 }
 
 impl Rooms {
@@ -182,7 +184,7 @@ impl Rooms {
         F: Fn(Event) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
-        Rooms::Check(Arc::new(move |event, _| Box::pin(check(event))))
+        Rooms::Check(Arc::new(move |event, _, _| Box::pin(check(event))))
     }
 
     /// [`Self::check`] that also gets the event's kind: where a bot takes messages from more
@@ -192,14 +194,26 @@ impl Rooms {
         F: Fn(Event, Kind) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
-        Rooms::Check(Arc::new(move |event, kind| Box::pin(check(event, kind))))
+        Rooms::Check(Arc::new(move |event, kind, _| Box::pin(check(event, kind))))
     }
 
-    async fn allow(&self, event: &Event, kind: Kind) -> bool {
+    /// [`Self::check_kind`] that also gets, for a command ([`Kind::Command`]), what the table
+    /// read: where one command counts in more rooms than the others.
+    pub fn check_command<F, Fut>(check: F) -> Self
+    where
+        F: Fn(Event, Kind, Option<Call>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        Rooms::Check(Arc::new(move |event, kind, call| {
+            Box::pin(check(event, kind, call))
+        }))
+    }
+
+    async fn allow(&self, event: &Event, kind: Kind, call: Option<&Call>) -> bool {
         match self {
             Rooms::All => true,
             Rooms::Only(rooms) => rooms.contains(event.room.room_id()),
-            Rooms::Check(check) => check(event.clone(), kind).await,
+            Rooms::Check(check) => check(event.clone(), kind, call.cloned()).await,
         }
     }
 }
@@ -283,6 +297,8 @@ struct Options {
     /// Rooms where a message without encryption is dropped whatever the store knows.
     always_encrypted: Option<Rooms>,
     max_age: HashMap<Kind, Duration>,
+    /// Commands of the table, by name, with an age of their own.
+    max_age_of: HashMap<&'static str, Duration>,
     console: bool,
     recover_messages: Option<Duration>,
     /// Messages and edits that first reach the bot later than this after they were sent are
@@ -333,6 +349,7 @@ impl InboundBuilder {
                 require_encryption: false,
                 always_encrypted: None,
                 max_age: HashMap::new(),
+                max_age_of: HashMap::new(),
                 console: true,
                 recover_messages: None,
                 catch_up: None,
@@ -389,6 +406,14 @@ impl InboundBuilder {
     /// ([`Inbound::hand_over_again`]).
     pub fn max_age(mut self, kind: Kind, age: Duration) -> Self {
         self.options.max_age.insert(kind, age);
+        self
+    }
+
+    /// The command of the table named `name` may be `age` old, instead of what
+    /// [`Self::max_age`] says for [`Kind::Command`] (one command worth answering late, sent
+    /// while the bot was away).
+    pub fn max_age_of(mut self, name: &'static str, age: Duration) -> Self {
+        self.options.max_age_of.insert(name, age);
         self
     }
 
@@ -1177,10 +1202,15 @@ impl Core {
         }
 
         let (kind, what) = self.classify(&event, what);
-        if let Some(max) = self
-            .options
-            .max_age
-            .get(&kind)
+        let own_age = match &what {
+            Classified::Command(Command {
+                call: Call::Run { spec, .. },
+                ..
+            }) => self.options.max_age_of.get(spec.name),
+            _ => None,
+        };
+        if let Some(max) = own_age
+            .or_else(|| self.options.max_age.get(&kind))
             .filter(|_| event.origin != Origin::Requested)
         {
             let sent = event.sent_at.to_system_time().unwrap_or(UNIX_EPOCH);
@@ -1194,7 +1224,7 @@ impl Core {
             && event.encryption.is_none()
             && ((self.options.require_encryption && event.room_is_encrypted())
                 || match &self.options.always_encrypted {
-                    Some(rooms) => rooms.allow(&event, kind).await,
+                    Some(rooms) => rooms.allow(&event, kind, call_of(&what)).await,
                     None => false,
                 })
         {
@@ -1202,7 +1232,7 @@ impl Core {
                 "Ignoring an unencrypted message where encryption is required");
             return Outcome::Done;
         }
-        if !event.console && !self.options.rooms.allow(&event, kind).await {
+        if !event.console && !self.options.rooms.allow(&event, kind, call_of(&what)).await {
             return Outcome::Done;
         }
 
@@ -1517,6 +1547,13 @@ impl Core {
 enum Classified {
     Command(Command),
     What(What),
+}
+
+fn call_of(what: &Classified) -> Option<&Call> {
+    match what {
+        Classified::Command(command) => Some(&command.call),
+        Classified::What(_) => None,
+    }
 }
 
 #[cfg(test)]

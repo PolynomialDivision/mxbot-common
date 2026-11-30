@@ -1737,3 +1737,117 @@ async fn an_event_handed_over_again_comes_to_its_handler_once_more_whatever_its_
         .await
         .is_err());
 }
+
+const FLAT: Commands = Commands::flat(&[
+    Spec::new("top", "📌", "a topic"),
+    Spec::new("help", "❓", "help"),
+    Spec::new("link", "🔗", "a code"),
+]);
+
+#[tokio::test]
+async fn one_command_may_be_older_than_the_others_and_the_room_check_knows_which_it_is() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = setup
+        .builder()
+        .commands(FLAT)
+        .max_age(Kind::Command, Duration::from_secs(15 * 60))
+        .max_age_of("top", Duration::from_secs(6 * 3600))
+        // in the other room only `!link`
+        .rooms(Rooms::check_command(
+            |event: Event, kind: Kind, call: Option<Call>| async move {
+                event.room.room_id() == room_id!("!room:example.org")
+                    || (kind == Kind::Command
+                        && matches!(call, Some(Call::Run { spec, .. }) if spec.name == "link"))
+            },
+        ))
+        .on_command({
+            let seen = seen.clone();
+            move |ev: Event, command: Command| {
+                let seen = seen.clone();
+                async move {
+                    if let Call::Run { spec, .. } = &command.call {
+                        seen.push(format!("{} {}", ev.event_id, spec.name));
+                    }
+                }
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let now = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let at = |room: &RoomId, minutes_ago: u64| {
+        from(room, "@alice:example.org").server_ts(now - minutes_ago * 60_000)
+    };
+    let room = room_id!("!room:example.org");
+    setup
+        .deliver(
+            &inbound,
+            room,
+            vec![
+                at(room, 60)
+                    .text_msg("!top bikes")
+                    .event_id(event_id!("$top"))
+                    .into_raw_sync(),
+                at(room, 7 * 60)
+                    .text_msg("!top too old")
+                    .event_id(event_id!("$top-old"))
+                    .into_raw_sync(),
+                at(room, 60)
+                    .text_msg("!help")
+                    .event_id(event_id!("$help-old"))
+                    .into_raw_sync(),
+                at(room, 1)
+                    .text_msg("!help")
+                    .event_id(event_id!("$help"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    let other = room_id!("!other:example.org");
+    setup
+        .deliver(
+            &inbound,
+            other,
+            vec![
+                at(other, 1)
+                    .text_msg("!link anna")
+                    .event_id(event_id!("$link"))
+                    .into_raw_sync(),
+                at(other, 1)
+                    .text_msg("!help")
+                    .event_id(event_id!("$help-other"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    assert_eq!(seen.lines(), ["$top top", "$help help", "$link link"]);
+}
+
+#[test]
+fn a_fetched_message_reads_as_a_received_one() {
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+    let content = |json: serde_json::Value| -> RoomMessageEventContent {
+        serde_json::from_value(json).unwrap()
+    };
+    let Some(Read::Said(said)) = read_message(content(serde_json::json!({
+        "msgtype": "m.text",
+        "body": "> <@ben:example.org> earlier\n\nan answer",
+        "m.relates_to": {"rel_type": "m.thread", "event_id": "$root",
+                         "is_falling_back": false, "m.in_reply_to": {"event_id": "$earlier"}},
+    }))) else {
+        panic!("not said");
+    };
+    assert_eq!(said.body, "an answer");
+    assert_eq!(said.thread_root().unwrap().as_str(), "$root");
+    assert_eq!(said.replied_to().unwrap().as_str(), "$earlier");
+    let Some(Read::Edit(edit)) = read_message(content(serde_json::json!({
+        "msgtype": "m.text",
+        "body": "* new",
+        "m.new_content": {"msgtype": "m.text", "body": "new"},
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$old"},
+    }))) else {
+        panic!("not an edit");
+    };
+    assert_eq!((edit.target.as_str(), edit.body.as_str()), ("$old", "new"));
+}
