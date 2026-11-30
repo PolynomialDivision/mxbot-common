@@ -330,6 +330,9 @@ let edits = Live::given("translation edits", client.clone());
 ledger.edit(&edits, &source, |entry| (entry.room == room_id).then(|| live::View::new(new_message.clone()))).await?;
 // the source is gone: what was made of it goes too, and is forgotten
 ledger.redact(&client, &source, None, |entry| entry.room == room_id).await?;
+// a source whose message was taken away and needs one again (a retry by hand): send_key alone
+// would get the redacted one back from the homeserver; send_anew steps over it
+let event = ledger.send_anew(&room, &source, "", &message).await?;
 ```
 
 `ledger::FromOutbox` reads the outbox's sent rows of a source (its group, or keys
