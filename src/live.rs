@@ -6,7 +6,8 @@
 //!   (`"reminder:2026-12-01"`, `"card:17"`) and is in one room; the same name may be in
 //!   several rooms.
 //! * [`Live::show`] posts a live message that is not there yet, or edits the one that is;
-//!   [`Live::update`] only edits. Both queue a row in an outbox ([`crate::outbox`]) and try to
+//!   [`Live::update`] only edits; [`Live::show_anew`] posts it again (and takes the old one
+//!   away, if asked). Both queue a row in an outbox ([`crate::outbox`]) and try to
 //!   deliver it right away. What a row sends is rendered when it goes out, from the newest
 //!   state ([`Source::render`]), not from the state when the change was asked for. A post or
 //!   an edit that is due while the homeserver is away goes out when it is back, also after a
@@ -18,8 +19,9 @@
 //!   nobody unless the view says so ([`View::notify`]).
 //! * Buttons: a post gets its view's reaction buttons ([`crate::reaction::seed`], keys from
 //!   the row, so a restart adds none twice); an edit whose view has other buttons than the
-//!   message brings them in line ([`crate::reaction::align`]). After a restart the buttons
-//!   under a message are read from the server the first time it is edited.
+//!   message brings them in line ([`crate::reaction::align`]). What [`Live`] knows of the
+//!   buttons is in memory: after a restart it leaves them as they are until it is told
+//!   ([`Live::know_buttons`], from a bot that keeps them) or posts the message anew.
 //! * [`Live::tracked`]: the live messages of a room that take taps, for the inbound
 //!   pipeline's [`crate::dispatch::InboundBuilder::recover_reactions`].
 //! * [`Live::reconcile`] (at the start, for a bot that wants it): what each live message shows
@@ -153,6 +155,20 @@ pub trait Source: Send + Sync + 'static {
     /// `id` was posted into `room` as `event`: keep it (from now on [`Self::shown`] names
     /// it). After a restart that cut this off it is called again for the same event.
     fn posted(&self, id: &str, room: &RoomId, event: &EventId) -> impl Future<Output = ()> + Send;
+
+    /// The bot's buttons under `event` (the live message `id` in `room`) are `buttons` now,
+    /// after a post or an edit to other buttons: for a bot that keeps them (to take them back
+    /// itself, or to tell [`Live::know_buttons`] after a restart). Nothing by default.
+    fn buttons_placed(
+        &self,
+        id: &str,
+        room: &RoomId,
+        event: &EventId,
+        buttons: &Buttons,
+    ) -> impl Future<Output = ()> + Send {
+        let _ = (id, room, event, buttons);
+        async {}
+    }
 }
 
 /// What [`Live`] knows of a message it posted or edited (in memory only).
@@ -243,6 +259,26 @@ impl<R: Source, S: Store> Live<R, S> {
         self.deliver().await.map(drop)
     }
 
+    /// Post the live message `id` in `room` anew, as it is now, instead of editing it (the
+    /// one there is not where people look any more, or it is gone); with `remove_old`, the
+    /// one there now is redacted once the new one is out. Then a round.
+    pub async fn show_anew(&self, id: &str, room: &RoomId, remove_old: bool) -> Result<()> {
+        let old = match remove_old {
+            true => self.event_of(id, room).await,
+            false => None,
+        };
+        let mut meta = meta(id, Purpose::Post);
+        if let Some(old) = &old {
+            meta["replaces"] = Value::from(old.to_string());
+        }
+        let key = format!("{}:again:{}", post_key(id, room), TransactionId::new());
+        self.inner
+            .outbox
+            .enqueue(Outgoing::later(key, room).follow_up().meta(meta))
+            .await?;
+        self.deliver().await.map(drop)
+    }
+
     /// Edit the live message `id` in `room` to what it shows now, if it is there (a post
     /// still on its way shows the newest state anyway). Then a round.
     pub async fn update(&self, id: &str, room: &RoomId) -> Result<()> {
@@ -294,7 +330,7 @@ impl<R: Source, S: Store> Live<R, S> {
     }
 
     /// Compare what each live message shows on the server (its newest edit) with what it
-    /// should show, and edit those that differ (their buttons are brought in line too). The
+    /// should show, and edit those that differ (buttons as [`Self::know_buttons`] says). The
     /// ones the server does not have any more (gone, redacted) are returned; one that could
     /// not be read is left as it is.
     pub async fn reconcile(&self) -> Result<Vec<Shown>> {
@@ -338,6 +374,12 @@ impl<R: Source, S: Store> Live<R, S> {
             .lock()
             .expect("live cache")
             .remove(&(room.to_owned(), event.to_owned()));
+    }
+
+    /// The bot's buttons under `event` in `room` are `buttons` (kept by the bot, e.g. across a
+    /// restart): an edit to other buttons brings them in line from there.
+    pub fn know_buttons(&self, room: &RoomId, event: &EventId, buttons: Buttons) {
+        self.remember(room, event, |seen| seen.buttons = Some(buttons));
     }
 
     /// Whether `row` is one of the live messages' (for a bot's own [`Sender`]).
@@ -470,7 +512,8 @@ impl<R: Source, S: Store> Live<R, S> {
         let seen = self.seen(room.room_id(), &event);
         let new = digest(&view.message);
         let same_text = seen.digest == Some(new);
-        let same_buttons = seen.buttons.as_ref().is_some_and(|b| b.are(&view.buttons));
+        // unknown (after a restart): left as they are
+        let same_buttons = seen.buttons.as_ref().is_none_or(|b| b.are(&view.buttons));
         if same_text && same_buttons {
             return Sent::NotNeeded;
         }
@@ -484,7 +527,13 @@ impl<R: Source, S: Store> Live<R, S> {
         if !same_buttons {
             let key = row.send_key().part("buttons");
             match reaction::align(room, &event, seen.buttons.as_ref(), &view.buttons, &key).await {
-                Some(now) => self.remember(room.room_id(), &event, |seen| seen.buttons = Some(now)),
+                Some(now) => {
+                    self.inner
+                        .source
+                        .buttons_placed(id, room.room_id(), &event, &now)
+                        .await;
+                    self.remember(room.room_id(), &event, |seen| seen.buttons = Some(now))
+                }
                 None => {
                     debug!(room_id = %room.room_id(), %event, "Live messages: buttons left as they are")
                 }
@@ -531,10 +580,25 @@ impl<R: Source, S: Store> Sender for Live<R, S> {
         // known before its buttons come: a tap on one is matched
         self.inner.source.posted(id, room.room_id(), event).await;
         let placed = reaction::seed(room, event, &buttons, &row.send_key().part("buttons")).await;
+        self.inner
+            .source
+            .buttons_placed(id, room.room_id(), event, &placed)
+            .await;
         self.remember(room.room_id(), event, |seen| {
             seen.digest = digest;
             seen.buttons = Some(placed);
         });
+        let replaced = row.meta["replaces"]
+            .as_str()
+            .and_then(|old| OwnedEventId::try_from(old).ok())
+            .filter(|old| old != event);
+        if let Some(old) = replaced {
+            let key = row.send_key().part("replaced");
+            if let Err(error) = send::redact(room, &old, None, &key).await {
+                warn!(room_id = %room.room_id(), event_id = %old, "Live messages: the message a new one replaced is still there: {error}");
+            }
+            self.forget(room.room_id(), &old);
+        }
         true
     }
 }

@@ -249,10 +249,14 @@ live.update("card:17", &room).await?;               // edit it, if it is there
 inbound.recover_reactions(move |room| { let live = live.clone(); async move { live.tracked(&room).await } });
 ```
 
-`live.reconcile()` (at a start, if wanted): what each message shows on the server is compared
-with what it should show, edited where it differs, and the gone ones are returned. A bot with
-an outbox of its own delivers through its own `Sender`, which hands the rows `Live::owns` to
-`Live` (a `Sender` too).
+`live.show_anew(id, &room, remove_old)` posts a message again instead of editing it (and
+redacts the old one once the new one is out, if asked). `live.reconcile()` (at a start, if
+wanted): what each message shows on the server is compared with what it should show, edited
+where it differs, and the gone ones are returned. What `Live` knows of the buttons under a
+message is in memory: after a restart it leaves them as they are until the bot tells it
+(`live.know_buttons(..)`, from what `Source::buttons_placed` handed it) or posts anew. A bot
+with an outbox of its own delivers through its own `Sender`, which hands the rows
+`Live::owns` to `Live` (a `Sender` too).
 
 ## Scheduled posts (feature `schedule`)
 

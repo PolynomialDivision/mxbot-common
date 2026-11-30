@@ -563,6 +563,37 @@ async fn an_edit_to_other_buttons_keeps_the_common_start_and_replaces_the_rest()
 }
 
 #[tokio::test]
+async fn after_a_restart_buttons_are_left_as_they_are_until_the_bot_says_what_they_are() {
+    let s = setup().await;
+    s.board.keeps("screen", A, "$before:example.org");
+    for key in ["⬅️", "1️⃣", "2️⃣"] {
+        s.fake.holds_button(A, "$before:example.org", key);
+    }
+    let outbox = Outbox::new(
+        "live",
+        JsonStore::open(s.dir.path().join("live.json")).unwrap(),
+    )
+    .with_policy(fast());
+    let live = Live::new(s.client.clone(), Steps(s.board.clone()), outbox);
+    s.board.says("second");
+    live.update("screen", room(A)).await.unwrap();
+    assert_eq!(s.fake.edits().len(), 1);
+    assert_eq!(s.fake.buttons(), Vec::<(String, String)>::new());
+    assert_eq!(s.fake.redacted(), Vec::<String>::new());
+
+    // the bot kept them: the next edit brings them in line
+    let a = s.client.get_room(room(A)).unwrap();
+    let event = owned_event_id!("$before:example.org");
+    let kept = collect(&a, &event).await.unwrap().own();
+    live.know_buttons(room(A), &event, kept);
+    s.board.says("third");
+    live.update("screen", room(A)).await.unwrap();
+    let keys: Vec<String> = s.fake.buttons().into_iter().map(|(_, k)| k).collect();
+    assert_eq!(keys, ["✅"]);
+    assert_eq!(s.fake.redacted().len(), 2);
+}
+
+#[tokio::test]
 async fn tracked_names_the_messages_of_a_room_that_take_taps() {
     let s = setup().await;
     s.board.keeps("card:1", A, "$one:example.org");
@@ -637,6 +668,33 @@ async fn reconcile_edits_what_shows_something_else_and_names_what_is_gone() {
         [("$stale:example.org".to_owned(), "now".to_owned(), json!({}))]
     );
     assert_eq!(s.fake.buttons(), Vec::<(String, String)>::new());
+}
+
+#[tokio::test]
+async fn shown_anew_the_message_is_posted_again_and_the_old_one_taken_away_once_it_is_out() {
+    let s = setup().await;
+    let live = s.live().await;
+    s.board.says("one");
+    live.show("screen", room(A)).await.unwrap();
+    let old = s.board.event("screen", A).unwrap();
+    s.board.says("two");
+    live.show_anew("screen", room(A), true).await.unwrap();
+    let new = s.board.event("screen", A).unwrap();
+    assert_ne!(new, old);
+    assert_eq!(s.fake.posts(), ["new: one", "new: two"]);
+    assert_eq!(s.fake.redacted(), [old.to_string()]);
+    let on_new: Vec<String> = s
+        .fake
+        .buttons()
+        .into_iter()
+        .filter(|(target, _)| *target == new.as_str())
+        .map(|(_, key)| key)
+        .collect();
+    assert_eq!(on_new, ["✅", "❌"]);
+    // without taking the old one away (it is gone already)
+    live.show_anew("screen", room(A), false).await.unwrap();
+    assert_eq!(s.fake.posts().len(), 3);
+    assert_eq!(s.fake.redacted().len(), 1);
 }
 
 // ── reaction: collect, consume ──────────────────────────────────────────────
