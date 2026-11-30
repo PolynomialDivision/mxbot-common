@@ -104,19 +104,94 @@ the slot before the round), cleaning/plenum/kummerkasten private chats onto one 
 `command` tables for calendar, radar and translate, a `[security] room_admin_commands`
 setting on `parse_as`, metrics from `supervise`/`send` once the network question is decided.
 
-## The inbound pipeline (2026-11-29)
+## The inbound pipeline (`dispatch`)
 
-`dispatch` is how a bot receives: typed handlers on `Bot::inbound`, the guards once (joined,
-own sender, admin console, age, encryption with the reaction exception (strict in the rooms a
-bot names), rooms), queues per lane off the sync loop, a ledger in the store directory (every
-event once; unfinished events
-taken up at the next start; retries a handler asks for, on time; kept 30 days or what the bot
-says, with only the event IDs if it asks), late decryption on the room-key
-stream, gaps filled in for a bot that asks, the queues worked off at SIGTERM. A store's first
-sync runs inside `Bot::start`, before any handler exists, so no handler sees its history (this
-replaced `events::is_replayed`, removed once the last bot had moved). `health` is one verdict (session, last sync, unhealthy loops)
-for the status file, the heartbeat (written by the status writer, no longer by the sync) and
-`<bot> --healthcheck`. The bots move onto the pipeline one by one (heating-bot first).
+How every bot receives. No bot calls `add_event_handler`; the library keeps three of its own
+(invitations, verification to-device and in rooms), which are no bot events.
+
+**Start.** `Bot::inbound()` gives an `InboundBuilder`; `.start().await` (before
+`bot.initial_sync()`) gives the running `Inbound`, which reads every sync response through
+`Client::subscribe_to_all_room_updates`, whoever drives the sync. The sync loop only hands
+over; it waits for no handler. A store's first sync runs inside `Bot::start`, before any
+handler exists, so no handler of any kind sees an empty store's history.
+`Bot::started_inbound()` gives handlers the running pipeline.
+
+**Handlers**, one per kind, returning `()` or `Outcome`: `on_message(Event, Said)`,
+`on_command(Event, Command)` (text the table of `.commands(..)` knows: `Call::Run`, `Refused`,
+`Unknown`), `on_edit` (the new text from `m.new_content`), `on_reaction`, `on_redaction` (the
+target in both room-version shapes), `on_member` (`joined()`, `gone()`), `on_own` (the bot's
+own events, which no other handler sees), `on_undecryptable` (a notice; the event itself comes
+to its handler once readable). `Event` carries room, ID, sender, time, encryption, `origin`
+(`Live`, `LateDecrypted`, `Recovered`, `Resumed`, `Retry`, `Requested`) and `console`.
+`dispatch::read_message(content)` reads a message a bot fetched itself (`Room::event`,
+`Room::relations`) the same way: reply fallback removed, reply target, thread root, an edit's
+new content.
+
+**Guards, once, in this order:** the room is joined; the bot's own events only to `on_own`;
+the admin console answers its commands, and an admin's unknown `!` command in their chat (and
+what `is_console` / `is_console_reaction` let through there) comes with `console = true` past
+the room check (`.console(false)` turns that off); age: `max_age(kind, d)`, `max_age_of(name,
+d)` for one command of the table, not for `Requested`, nor for `Recovered` of a kind named in
+`recovered_at_any_age`; encryption: `require_encryption()` drops a message, command or edit in
+the clear where the store knows the room as encrypted, `require_encryption_in(rooms)` drops it
+in those rooms whatever the store knows; reactions and redactions count either way (clients
+send them in the clear); rooms: `Rooms::All`, `only`, `check`, `check_kind`, `check_command`
+(asked per event, with its kind and the command read).
+
+**Lanes:** `Lanes::PerRoom` (the default), `Lanes::One`, `Lanes::by(key)`. One event after
+another within a lane, lanes side by side. A lane holds 1000 events, then the reader waits; if
+that puts it behind the SDK's broadcast (32 responses), it fills in every room as after a gap
+(only what the bot recovers comes back). A lane ends after 60 s without an event. A panicking
+handler is counted (`inbound_panics`) and the lane goes on. `Outcome::RetryIn(d)`: the same
+event again after `d`, on time and across a restart, `retries(n)` times in all (default 3).
+
+**Ledger** `inbound.sqlite3` in the store directory: event ID, room, sent and seen time,
+state, tries, due time, key session; no content. Every event is handed over once, whichever
+way it comes again.
+
+| State | Kept until |
+|---|---|
+| `queued` | its handler is done; one a stop or crash cut off is fetched again at the next start (`Resumed`), at most 3 times |
+| `retry` | it is due |
+| `undecrypted` | its key comes (`LateDecrypted`) or the late-decryption window ends (`late_decryption_window`, default 1 h): then `expired` |
+| `done`, `expired` | 30 days after it was seen (`keep_handled`), deleted at the next tidy (every 5 minutes) |
+
+`keep_ids_only()` blanks room, times and session as soon as a row is finished
+(`secure_delete` on). `handled_before(ids)` and `handled_before_at((id, seen))` take a bot's
+own earlier register over as done. `inbound_meta.created_at` is the ledger's first start: a
+recovery hands over nothing sent before it, nor older than `keep_handled`.
+
+**Late decryption:** an event without its room key waits in the ledger. A task on
+`Encryption::room_keys_received_stream()` fetches the events of a session when its key comes
+(`Room::event` decrypts) and hands them on; every 5 minutes the sweep tries all waiting ones
+(a key from a backup, a notice missed).
+
+**Catching up**, chosen per bot:
+
+- `recover_messages(window)`: after a sync with `limited`, `/messages` backwards from
+  `prev_batch` until the window, a known event or 20 pages of 50, handed over oldest first,
+  before the newer events (`Recovered`).
+- `catch_up(window)`: the same, and messages, edits and undecryptable events that first reach
+  the bot more than `window` after they were sent are left alone.
+- `recover_reactions(|room| async { tracked })`: `/relations` (`m.reaction`) of the tracked
+  messages, at start and after each gap.
+- A page the server fails for ends the reading back; what came before it is handed over.
+- `Inbound::hand_over_again(room, id)`: one event once more, on request (`Requested`).
+
+**Stop:** `Bot::run` stops syncing at SIGTERM and works off the lanes for up to `STOP_GRACE`
+(8 s, `Inbound::drain`); what is left stays `queued` for the next start.
+
+**Health:** `health` is one verdict (the session not given up, a sync within 120 s, no
+background loop unhealthy) for the status file (`health`, `"healthcheck": true`, queue
+`inbound`, gauges `inbound_panics` and `inbound_undecrypted`), the heartbeat (written by the
+status writer every 30 s while healthy) and `<bot> --healthcheck`: `health::check_if_asked()`
+first in `main` answers from the status file (exit 0 or 1, the reason on stdout; a status file
+older than 120 s counts as frozen), without one from the heartbeat.
+
+**Tests** (feature `testing`, against `MatrixMockServer`): `deliver` and `deliver_after_gap`
+(a sync response, then wait until the handlers are through), `sync_timeline`, `events`,
+`Homeserver::{join, admin_dm, accept_sends, sent, settle}`, `Inbound::{settled, backlog,
+abort}`, `InboundBuilder::clock`.
 
 ## Principles
 
