@@ -67,6 +67,8 @@ const DEFAULT_PRIORITY: u8 = 10;
 /// A mock homeserver that a bot can start against (see the module docs).
 pub struct Homeserver {
     server: MatrixMockServer,
+    /// What [`Homeserver::accept_sends`] made of the bot's sends.
+    made: Made,
 }
 
 impl Homeserver {
@@ -75,6 +77,7 @@ impl Homeserver {
     pub async fn new() -> Self {
         let homeserver = Self {
             server: MatrixMockServer::new().await,
+            made: Made::default(),
         };
         homeserver
             .default_answer(
@@ -371,14 +374,99 @@ impl Sent {
     }
 }
 
-/// Answers each send or redaction with an event ID of its own.
-#[derive(Clone)]
-struct NewEventIds(std::sync::Arc<std::sync::atomic::AtomicU64>);
+/// What the mock homeserver made of the bot's sends and redactions, as a homeserver keeps it: a
+/// transaction it has seen gets the event it made then; the events it made, and which of them
+/// were redacted.
+#[derive(Clone, Default)]
+struct Made(std::sync::Arc<Mutex<MadeState>>);
 
-impl wiremock::Respond for NewEventIds {
-    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ResponseTemplate::new(200).set_body_json(json!({"event_id": format!("$sent-{n}")}))
+#[derive(Default)]
+struct MadeState {
+    /// Event IDs handed out so far.
+    count: u64,
+    /// Request path (room, event type or redacted event, transaction) → event ID.
+    by_transaction: HashMap<String, String>,
+    /// Event ID → (room, event type, content) of each message sent.
+    events: HashMap<String, (String, String, Value)>,
+    redacted: HashSet<String>,
+}
+
+impl wiremock::Respond for Made {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let path = request.url.path().to_owned();
+        let mut made = self.0.lock().expect("mock homeserver");
+        if let Some(id) = made.by_transaction.get(&path) {
+            return ResponseTemplate::new(200).set_body_json(json!({ "event_id": id }));
+        }
+        made.count += 1;
+        let id = format!("$sent-{}", made.count);
+        made.by_transaction.insert(path.clone(), id.clone());
+        let parts: Vec<String> = path.split('/').map(urlencoding_decode).collect();
+        if let Some(rooms) = parts.iter().position(|p| p == "rooms") {
+            match (
+                parts.get(rooms + 2).map(String::as_str),
+                parts.get(rooms + 3),
+            ) {
+                (Some("send"), Some(event_type)) => {
+                    let content = serde_json::from_slice(&request.body).unwrap_or(json!({}));
+                    let room = parts[rooms + 1].clone();
+                    made.events
+                        .insert(id.clone(), (room, event_type.clone(), content));
+                }
+                (Some("redact"), Some(redacted)) => {
+                    made.redacted.insert(redacted.clone());
+                }
+                _ => {}
+            }
+        }
+        ResponseTemplate::new(200).set_body_json(json!({ "event_id": id }))
+    }
+}
+
+impl Made {
+    /// The event `id` in the request's path, if the bot sent it here.
+    fn event_of(&self, request: &wiremock::Request) -> Option<Value> {
+        let id = urlencoding_decode(request.url.path().rsplit('/').next()?);
+        let made = self.0.lock().expect("mock homeserver");
+        let (room, event_type, content) = made.events.get(&id)?;
+        let mut event = json!({
+            "type": event_type,
+            "event_id": id,
+            "room_id": room,
+            "sender": BOT_USER,
+            "origin_server_ts": u64::from(MilliSecondsSinceUnixEpoch::now().0),
+            "content": content,
+        });
+        if made.redacted.contains(&id) {
+            event["content"] = json!({});
+            event["unsigned"] = json!({"redacted_because": {
+                "type": "m.room.redaction",
+                "redacts": id,
+                "sender": BOT_USER,
+                "event_id": format!("{id}-redaction"),
+                "origin_server_ts": u64::from(MilliSecondsSinceUnixEpoch::now().0),
+                "content": {"redacts": id},
+            }});
+        }
+        Some(event)
+    }
+}
+
+/// The bot's own events, as [`Made`] has them ([`Homeserver::serves_what_it_made`]).
+struct WhatItMade(Made);
+
+impl wiremock::Match for WhatItMade {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        self.0.event_of(request).is_some()
+    }
+}
+
+impl wiremock::Respond for WhatItMade {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        match self.0.event_of(request) {
+            Some(event) => ResponseTemplate::new(200).set_body_json(event),
+            None => matrix_error(404, "M_NOT_FOUND"),
+        }
     }
 }
 
@@ -410,10 +498,11 @@ impl wiremock::Respond for Away {
 
 impl Homeserver {
     /// From now on every send and redaction succeeds, each with an event ID of its own
-    /// (`$sent-1`, `$sent-2`, …), the rooms say they are not encrypted, and their member
-    /// lists add nothing to what the syncs said.
+    /// (`$sent-1`, `$sent-2`, …; a transaction sent again gets the event it made the first time,
+    /// as a homeserver answers), the rooms say they are not encrypted, and their member lists
+    /// add nothing to what the syncs said.
     pub async fn accept_sends(&self) {
-        let ids = NewEventIds(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)));
+        let ids = self.made.clone();
         for (verb, path) in [
             ("PUT", r"/send/[^/]+/[^/]+$"),
             ("PUT", r"/redact/[^/]+/[^/]+$"),
@@ -435,6 +524,19 @@ impl Homeserver {
         Mock::given(method("GET"))
             .and(path_regex(r"/members$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": []})))
+            .mount(self.server.server())
+            .await;
+    }
+
+    /// From now on `/event` of a message the bot sent ([`Homeserver::accept_sends`]) answers
+    /// with it as sent, or redacted (`unsigned.redacted_because`, the content gone) once the bot
+    /// redacted it. A test's own answer for the same event wins.
+    pub async fn serves_what_it_made(&self) {
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/[^/]+/event/[^/]+$"))
+            .and(WhatItMade(self.made.clone()))
+            .respond_with(WhatItMade(self.made.clone()))
+            .with_priority(DEFAULT_PRIORITY)
             .mount(self.server.server())
             .await;
     }
