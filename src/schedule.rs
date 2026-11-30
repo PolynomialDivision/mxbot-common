@@ -817,9 +817,8 @@ impl Runner {
                         self.waiting = None;
                         let at = slot.at;
                         self.execute(ledger, now, slot, work).await;
-                        if self.again.is_some() {
-                            self.due_at(at);
-                        }
+                        // to be looked at again: still due; handled: the next slot is
+                        self.due_at(if self.again.is_some() { at } else { next.at });
                         return Some(now);
                     }
                     Err(error) => {
@@ -2433,6 +2432,8 @@ mod tests {
             polled.ran.map(|(slot, outcome)| (slot.key(), outcome)),
             Some(("2026-11-30".to_owned(), Outcome::Done))
         );
+        // Due next: tomorrow's, already in the poll that ran it (the status file's next_due).
+        assert_eq!(polled.due, Some(utc("2026-12-01T07:00:00Z")));
         let polled = runner
             .poll(&ledger, utc("2026-11-30T07:08:00Z"), &mut work)
             .await;
