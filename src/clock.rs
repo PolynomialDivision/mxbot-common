@@ -11,10 +11,15 @@
 //!
 //! Never `chrono::Local`: it reads `/etc/localtime`, which containers often keep at UTC even
 //! when `TZ` is set.
+//!
+//! **Where a bot's zone comes from** (one rule for the fleet, [`Zone::or_env`]): the bot's
+//! `timezone` config key, else the `TZ` environment variable (an IANA name, as compose sets it
+//! for every bot), else Europe/Berlin ([`Zone::DEFAULT`]). A name that is no zone stops the
+//! start. A config key reads as `Option<Zone>` (`#[serde(default)] timezone: Option<Zone>`).
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use chrono_tz::Tz;
 
@@ -33,6 +38,41 @@ impl Default for Zone {
 impl Zone {
     /// Without a configured zone and `TZ`: the house is in Berlin.
     pub const DEFAULT: Zone = Zone(chrono_tz::Europe::Berlin);
+
+    /// Coordinated universal time (what a bot shows where it means UTC on purpose).
+    pub const UTC: Zone = Zone(chrono_tz::UTC);
+
+    /// The one rule: `configured` (the bot's `timezone` key, read as a [`Zone`]), else `TZ`,
+    /// else [`Zone::DEFAULT`]. A `TZ` that is no known zone is an error.
+    pub fn or_env(configured: Option<Zone>) -> Result<Self> {
+        match configured {
+            Some(zone) => Ok(zone),
+            None => Self::resolve(None),
+        }
+    }
+
+    /// [`Zone::or_env`] with the value of `TZ` given (for tests).
+    pub fn or_env_from(configured: Option<Zone>, tz_env: Option<&str>) -> Result<Self> {
+        match configured {
+            Some(zone) => Ok(zone),
+            None => Self::resolve_from(None, tz_env),
+        }
+    }
+
+    /// The chrono-tz zone, for formatting a time with it.
+    pub fn tz(&self) -> Tz {
+        self.0
+    }
+
+    /// The IANA name (`Europe/Berlin`).
+    pub fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    /// Today's date here.
+    pub fn today(&self) -> NaiveDate {
+        self.now().date_naive()
+    }
 
     /// `configured` (a `timezone` key of the bot's config), else the `TZ` environment
     /// variable (an IANA name, as compose sets it), else [`Zone::DEFAULT`]. A name that is no
@@ -104,6 +144,18 @@ impl Zone {
     }
 }
 
+impl std::fmt::Display for Zone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl Serialize for Zone {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 impl<'de> Deserialize<'de> for Zone {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
@@ -152,6 +204,29 @@ mod tests {
         let parsed: Zone = serde_json::from_str("\"Europe/Berlin\"").unwrap();
         assert_eq!(parsed, BERLIN);
         assert!(serde_json::from_str::<Zone>("\"nowhere\"").is_err());
+    }
+
+    #[test]
+    fn one_rule_for_the_fleet_the_key_then_tz_then_berlin() {
+        let lisbon: Zone = serde_json::from_str("\"Europe/Lisbon\"").unwrap();
+        let zone = |c, e| Zone::or_env_from(c, e).unwrap();
+        assert_eq!(zone(Some(lisbon), Some("Asia/Tokyo")), lisbon);
+        assert_eq!(zone(None, Some("Asia/Tokyo")).name(), "Asia/Tokyo");
+        assert_eq!(zone(None, None), BERLIN);
+        assert_eq!(zone(None, Some("UTC")), Zone::UTC);
+        assert!(Zone::or_env_from(None, Some("Mars/Base")).is_err());
+        // A config key: absent is None (the rule decides), a typo refuses the config.
+        #[derive(Deserialize)]
+        struct Config {
+            #[serde(default)]
+            timezone: Option<Zone>,
+        }
+        let read = |toml: &str| toml::from_str::<Config>(toml).map(|c| c.timezone);
+        assert_eq!(read("").unwrap(), None);
+        assert_eq!(read("timezone = \"UTC\"").unwrap(), Some(Zone::UTC));
+        assert!(read("timezone = \"Europe/Berln\"").is_err());
+        assert_eq!(BERLIN.to_string(), "Europe/Berlin");
+        assert_eq!(serde_json::to_string(&BERLIN).unwrap(), "\"Europe/Berlin\"");
     }
 
     #[test]

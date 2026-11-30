@@ -7,19 +7,30 @@
 //!   in transaction IDs; moving the time after a run does not run that period again.
 //! * [`Ledger`]: which slot of a job was handled. [`JsonLedger`] keeps it in a JSON file (and
 //!   reads calendar-bot's `posted.json`, where a slot is handled only on its own date: see
-//!   [`JsonLedger::open_dated`]); a bot with a database can implement it on a table.
+//!   [`JsonLedger::open_dated`]); a bot with a database or a state file of its own implements
+//!   it on that.
 //! * [`Job`] and [`run`]: the loop. It re-plans from UTC every round (at most
 //!   [`MAX_SLEEP`] apart), ticks its [`Alive`], catches up a slot missed within the job's
-//!   window (a restart), and marks a slot only as [`Delivery`] says: before the work (at most
-//!   once: games) or after the work reported it handled (at least once: posts).
+//!   [`Window`] (a restart), and marks a slot only as [`Delivery`] says: before the work (at
+//!   most once: games) or after the work reported it handled (at least once: posts). A job can
+//!   wait while the bot is busy ([`Job::wait_while`]) and run a slot until the end of its day
+//!   ([`Job::until_day_end`]).
+//! * [`Runner`]: one job's state between rounds, for a loop that is not [`run`]'s: a poll loop
+//!   offers the job a round with its data ([`Runner::poll`]), and [`drive`] runs several
+//!   runners in one task ([`Rounds`]).
+//! * [`Once`] and [`Book`]: one-time slots a bot keeps in its own state (a game scheduled by
+//!   command): run at most once within their window, dropped when missed.
+//! * [`Pending`] and [`Deliveries`]: a post on its way into several rooms, with the rooms
+//!   that have it, tried again with [`backoff`] until every room has it or it expires.
 //! * [`post`]: a slot's message into rooms with transaction IDs from the slot's key and a
 //!   deadline, so a retry after a crash or an outage returns the event already sent instead
 //!   of posting twice.
 //!
-//! No cron syntax: every schedule in the fleet is daily, weekly or monthly at `HH:MM`.
+//! No cron syntax: every schedule in the fleet is daily, weekly or monthly at `HH:MM`, or
+//! once at a time a bot names.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -27,11 +38,14 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Utc, Weekday,
+};
 use matrix_sdk::{
-    ruma::{events::MessageLikeEventContent, OwnedEventId, OwnedRoomId},
+    ruma::{events::MessageLikeEventContent, OwnedEventId, OwnedRoomId, RoomId},
     Room,
 };
+use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::sleep};
 use tracing::{info, warn};
 
@@ -209,10 +223,43 @@ impl Rule {
 
     /// The most recent slot at or before `now` if it is at most `catch_up` old.
     pub fn due(&self, zone: Zone, now: DateTime<Utc>, catch_up: Duration) -> Option<Slot> {
-        let slot = self.latest(zone, now)?;
-        let late = (now - slot.at).to_std().unwrap_or_default();
-        (late <= catch_up).then_some(slot)
+        self.due_in(zone, now, Window::For(catch_up))
     }
+
+    /// The most recent slot at or before `now` if `window` still lets it run.
+    pub fn due_in(&self, zone: Zone, now: DateTime<Utc>, window: Window) -> Option<Slot> {
+        let slot = self.latest(zone, now)?;
+        window.open(zone, &slot, now).then_some(slot)
+    }
+}
+
+/// How long after its time a slot may still run (the bot was down, busy, or the work asked to
+/// be tried again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    /// Up to this long after its time, the end included.
+    For(Duration),
+    /// Until the end of the slot's local day: the next midnight of the wall clock (on a DST
+    /// change the day has 23 or 25 hours).
+    DayEnd,
+}
+
+impl Window {
+    /// Whether a slot at `slot.at` may still run at `now` (never before its time).
+    pub fn open(self, zone: Zone, slot: &Slot, now: DateTime<Utc>) -> bool {
+        if now < slot.at {
+            return false;
+        }
+        match self {
+            Window::For(catch_up) => (now - slot.at).to_std().unwrap_or_default() <= catch_up,
+            Window::DayEnd => now < day_end(zone, slot.local.date()),
+        }
+    }
+}
+
+/// The instant `date` ends here: the first instant of the next day.
+fn day_end(zone: Zone, date: NaiveDate) -> DateTime<Utc> {
+    zone.at((date + TimeDelta::days(1)).and_time(NaiveTime::MIN))
 }
 
 /// More than any change of a zone's UTC offset.
@@ -350,6 +397,10 @@ pub enum Outcome {
     /// Not handled (a source or the homeserver unreachable): tried again after this long,
     /// as long as the slot is within the job's catch-up window. Not recorded.
     RetryIn(Duration),
+    /// Nothing to do yet, and that may change (an empty day whose source may still fill
+    /// in): looked at again after this long while the window lasts. Not recorded, not a
+    /// failure: the window ending on it gives nothing up.
+    NothingYet(Duration),
 }
 
 /// When a slot counts as handled.
@@ -471,16 +522,20 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 // ── Jobs ──────────────────────────────────────────────────────────────────────
 
-/// A scheduled job: its rule, zone, catch-up window and delivery.
+/// Whether the bot is busy: a due slot waits instead of running ([`Job::wait_while`]).
+type Busy = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// A scheduled job: its rule, zone, window and delivery.
 pub struct Job {
     name: String,
     entry: String,
     zone: Zone,
     delivery: Delivery,
-    catch_up: Duration,
+    window: Window,
     max_sleep: Duration,
     rule: Box<dyn Fn() -> Option<Rule> + Send + Sync>,
     changes: Option<watch::Receiver<u64>>,
+    busy: Option<(Busy, Duration)>,
 }
 
 impl Job {
@@ -500,16 +555,36 @@ impl Job {
             name,
             zone,
             delivery,
-            catch_up,
+            window: Window::For(catch_up),
             max_sleep: MAX_SLEEP,
             rule: Box::new(rule),
             changes: None,
+            busy: None,
         }
     }
 
     /// The ledger entry, when it differs from the name (`"daily"` for "daily summary").
     pub fn entry(mut self, entry: impl Into<String>) -> Self {
         self.entry = entry.into();
+        self
+    }
+
+    /// A slot runs until the end of its local day instead of within the catch-up of
+    /// [`Job::new`] ("from 18:00 on, once that day").
+    pub fn until_day_end(mut self) -> Self {
+        self.window = Window::DayEnd;
+        self
+    }
+
+    /// While `busy` says so (a game is running), a due slot waits: it is not recorded, asked
+    /// again after `recheck`, and runs when the bot is free within its window; after the
+    /// window it is not run.
+    pub fn wait_while(
+        mut self,
+        busy: impl Fn() -> bool + Send + Sync + 'static,
+        recheck: Duration,
+    ) -> Self {
+        self.busy = Some((Box::new(busy), recheck));
         self
     }
 
@@ -548,42 +623,78 @@ impl Job {
     }
 }
 
-/// A job's state between rounds. [`run`] drives it; tests can call [`Runner::round`]
-/// with times of their choice.
+/// A slot that is to be looked at again, and not before when.
+#[derive(Clone, Copy, Debug)]
+struct Again {
+    period: Period,
+    not_before: DateTime<Utc>,
+    /// It failed ([`Outcome::RetryIn`]): the window ending on it gives it up.
+    failed: bool,
+}
+
+/// A job's state between rounds. [`run`] drives it; a bot's own loop calls
+/// [`Runner::round`] or [`Runner::poll`], tests with times of their choice.
 pub struct Runner {
     job: Job,
-    /// A slot whose work asked to be tried again, and not before when.
-    retry: Option<(Period, DateTime<Utc>)>,
+    /// A slot whose work asked to be tried or looked at again.
+    again: Option<Again>,
     /// The last slot this process knows to be handled (saves asking the ledger, and holds
     /// even when recording it failed). The slot, not its period: another slot in the same
     /// period (the day moved) is the ledger's to decide.
     handled: Option<Slot>,
+    /// The slot waiting for the bot to be free (logged once).
+    waiting: Option<Period>,
     /// The next slot last logged.
     announced: Option<DateTime<Utc>>,
     disabled: bool,
+    /// When the next slot (or the one being retried) is due; `None` while the job is off.
+    due: Option<DateTime<Utc>>,
+    /// What the work of the last round did, for [`Runner::poll`].
+    ran: Option<(Slot, Outcome)>,
     /// Where rounds are reported for the status file ([`run`] sets the job's [`Alive`]).
     report: Option<Alive>,
+}
+
+/// What a [`Runner::poll`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Polled {
+    /// The slot whose work ran in this poll, and what it returned.
+    pub ran: Option<(Slot, Outcome)>,
+    /// When the job wants its next round: the next slot, a retry, or now (a run happened and
+    /// the job plans again); `None` while it is off.
+    pub wake: Option<DateTime<Utc>>,
+    /// When the next slot (or the one being retried) is due, for the status file.
+    pub due: Option<DateTime<Utc>>,
 }
 
 impl Runner {
     pub fn new(job: Job) -> Self {
         Self {
             job,
-            retry: None,
+            again: None,
             handled: None,
+            waiting: None,
             announced: None,
             disabled: false,
+            due: None,
+            ran: None,
             report: None,
         }
     }
 
     /// Report each slot's outcome to `alive` for the status file: done → [`Alive::ok`],
-    /// skipped → [`Alive::idle`], not done → [`Alive::failed`], a slot given up →
-    /// [`Alive::gave_up`]; with the rule's interval as the expected one and the next due slot.
-    /// [`run`] does this with the job's own `Alive`.
+    /// skipped or nothing yet → [`Alive::idle`], not done → [`Alive::failed`], a slot given
+    /// up → [`Alive::gave_up`]; with the rule's interval as the expected one and the next due
+    /// slot. [`run`] does this with the job's own `Alive`.
     pub fn report_to(mut self, alive: Alive) -> Self {
         self.report = Some(alive);
         self
+    }
+
+    /// When the next slot (or the one being retried) is due; `None` while the job is off or
+    /// before the first round.
+    pub fn due(&self) -> Option<DateTime<Utc>> {
+        self.due
     }
 
     fn report(&self, with: impl FnOnce(&Alive)) {
@@ -592,10 +703,31 @@ impl Runner {
         }
     }
 
-    fn due_at(&self, at: DateTime<Utc>) {
+    fn due_at(&mut self, at: DateTime<Utc>) {
+        self.due = Some(at);
         self.report(|alive| {
             alive.next_due(Some(SystemTime::from(at)));
         });
+    }
+
+    /// A round for a job fed by a loop of the bot's own (a poll loop): the job's slot runs
+    /// in the poll that finds it due, with what the poll brought (`work` captures it), and
+    /// the poll learns what ran ([`Polled::ran`], for its own report) and when the next slot
+    /// is due. The job's [`Window`] says how late a slot may still run (a poll every few
+    /// minutes: [`Window::DayEnd`] or a catch-up longer than the poll interval).
+    pub async fn poll<L, F, Fut>(&mut self, ledger: &L, now: DateTime<Utc>, work: &mut F) -> Polled
+    where
+        L: Ledger,
+        F: FnMut(Slot) -> Fut,
+        Fut: Future<Output = Outcome>,
+    {
+        self.ran = None;
+        let wake = self.round(ledger, now, work).await;
+        Polled {
+            ran: self.ran.take(),
+            wake,
+            due: self.due,
+        }
     }
 
     /// One round at `now`: run the due slot, if there is one that is not handled. Returns
@@ -613,6 +745,7 @@ impl Runner {
         Fut: Future<Output = Outcome>,
     {
         let Some(rule) = (self.job.rule)() else {
+            self.due = None;
             self.report(|alive| {
                 alive.set_expected(None);
                 alive.next_due(None);
@@ -629,23 +762,41 @@ impl Runner {
         let zone = self.job.zone;
         let next = rule.next(zone, now)?;
 
-        match rule.due(zone, now, self.job.catch_up) {
+        match rule.due_in(zone, now, self.job.window) {
             Some(slot) if self.handled.as_ref() != Some(&slot) => {
-                if let Some((period, not_before)) = self.retry {
-                    if period == slot.period && not_before > now {
+                if let Some(again) = self.again {
+                    if again.period == slot.period && again.not_before > now {
                         self.due_at(slot.at);
-                        return Some(not_before.min(next.at));
+                        return Some(again.not_before.min(next.at));
                     }
-                    if period != slot.period {
-                        self.give_up(period);
+                    if again.period != slot.period {
+                        self.window_over(again);
                     }
                 }
                 match ledger.is_done(&self.job.entry, &slot).await {
                     Ok(true) => self.handled = Some(slot),
                     Ok(false) => {
+                        if let Some((busy, recheck)) = &self.job.busy {
+                            if busy() {
+                                if self.waiting != Some(slot.period) {
+                                    warn!(job = %self.job.name, slot = %slot.period, "Due, but the bot is busy: waiting");
+                                    self.waiting = Some(slot.period);
+                                }
+                                let recheck = TimeDelta::from_std(*recheck)
+                                    .unwrap_or(TimeDelta::MAX)
+                                    .max(TimeDelta::seconds(1));
+                                self.due_at(slot.at);
+                                return Some(
+                                    now.checked_add_signed(recheck)
+                                        .unwrap_or(next.at)
+                                        .min(next.at),
+                                );
+                            }
+                        }
+                        self.waiting = None;
                         let at = slot.at;
                         self.execute(ledger, now, slot, work).await;
-                        if self.retry.is_some() {
+                        if self.again.is_some() {
                             self.due_at(at);
                         }
                         return Some(now);
@@ -655,15 +806,19 @@ impl Runner {
                         self.report(|alive| alive.failed("could not read the ledger"));
                         self.due_at(slot.at);
                         let again = now + TimeDelta::minutes(1);
-                        self.retry = Some((slot.period, again));
+                        self.again = Some(Again {
+                            period: slot.period,
+                            not_before: again,
+                            failed: true,
+                        });
                         return Some(again.min(next.at));
                     }
                 }
             }
             Some(_) => {}
             None => {
-                if let Some((period, _)) = self.retry {
-                    self.give_up(period);
+                if let Some(again) = self.again {
+                    self.window_over(again);
                 }
             }
         }
@@ -682,12 +837,27 @@ impl Runner {
         Some(next.at)
     }
 
-    fn give_up(&mut self, period: Period) {
+    /// The window of a slot that was to be looked at again is over: a failed one is given up.
+    fn window_over(&mut self, again: Again) {
+        self.again = None;
+        if !again.failed {
+            return;
+        }
+        let period = again.period;
         warn!(job = %self.job.name, slot = %period, "Not retried any more: its catch-up window is over");
         self.report(|alive| {
             alive.gave_up(format!("slot {period} not done in its catch-up window"))
         });
-        self.retry = None;
+    }
+
+    fn look_again(&mut self, period: Period, now: DateTime<Utc>, after: Duration, failed: bool) {
+        let after =
+            TimeDelta::from_std(after.max(Duration::from_secs(1))).unwrap_or(TimeDelta::MAX);
+        self.again = Some(Again {
+            period,
+            not_before: now.checked_add_signed(after).unwrap_or(now),
+            failed,
+        });
     }
 
     async fn execute<L, F, Fut>(&mut self, ledger: &L, now: DateTime<Utc>, slot: Slot, work: &mut F)
@@ -699,7 +869,7 @@ impl Runner {
         let name = self.job.name.clone();
         let period = slot.period;
         let late = now - slot.at;
-        if late > TimeDelta::minutes(1) && self.retry.is_none() {
+        if late > TimeDelta::minutes(1) && self.again.is_none() {
             info!(
                 job = %name,
                 "Catching up the {name} of {} ({}h {}m ago)",
@@ -713,14 +883,15 @@ impl Runner {
                 if let Err(error) = ledger.mark_done(&self.job.entry, &slot).await {
                     warn!(job = %name, slot = %period, "Not run, could not record it: {error:#}");
                     self.report(|alive| alive.failed("could not record the slot"));
-                    self.retry = Some((period, now + TimeDelta::minutes(1)));
+                    self.look_again(period, now, Duration::from_secs(60), true);
                     return;
                 }
                 self.handled = Some(slot.clone());
-                self.retry = None;
-                match work(slot).await {
+                self.again = None;
+                let outcome = work(slot.clone()).await;
+                match outcome {
                     Outcome::Done => self.report(Alive::ok),
-                    Outcome::Skipped => self.report(Alive::idle),
+                    Outcome::Skipped | Outcome::NothingYet(_) => self.report(Alive::idle),
                     Outcome::RetryIn(_) => {
                         warn!(job = %name, slot = %period, "Failed; runs at most once, not retried");
                         self.report(|alive| {
@@ -728,33 +899,41 @@ impl Runner {
                         });
                     }
                 }
+                self.ran = Some((slot, outcome));
             }
-            Delivery::AtLeastOnce => match work(slot.clone()).await {
-                outcome @ (Outcome::Done | Outcome::Skipped) => {
-                    self.report(if outcome == Outcome::Done {
-                        Alive::ok
-                    } else {
-                        Alive::idle
-                    });
-                    if let Err(error) = ledger.mark_done(&self.job.entry, &slot).await {
-                        warn!(job = %name, slot = %period, "Could not record the run: {error:#}");
+            Delivery::AtLeastOnce => {
+                let outcome = work(slot.clone()).await;
+                match outcome {
+                    Outcome::Done | Outcome::Skipped => {
+                        self.report(if outcome == Outcome::Done {
+                            Alive::ok
+                        } else {
+                            Alive::idle
+                        });
+                        if let Err(error) = ledger.mark_done(&self.job.entry, &slot).await {
+                            warn!(job = %name, slot = %period, "Could not record the run: {error:#}");
+                        }
+                        self.handled = Some(slot.clone());
+                        self.again = None;
                     }
-                    self.handled = Some(slot);
-                    self.retry = None;
+                    Outcome::NothingYet(after) => {
+                        self.report(Alive::idle);
+                        self.look_again(period, now, after, false);
+                    }
+                    Outcome::RetryIn(after) => {
+                        let after = after.max(Duration::from_secs(1));
+                        info!(job = %name, slot = %period, "Not done; trying again in {after:?}");
+                        self.report(|alive| {
+                            alive.failed(format!(
+                                "slot {period} not done; trying again in {} s",
+                                after.as_secs()
+                            ));
+                        });
+                        self.look_again(period, now, after, true);
+                    }
                 }
-                Outcome::RetryIn(after) => {
-                    let after = after.max(Duration::from_secs(1));
-                    info!(job = %name, slot = %period, "Not done; trying again in {after:?}");
-                    self.report(|alive| {
-                        alive.failed(format!(
-                            "slot {period} not done; trying again in {} s",
-                            after.as_secs()
-                        ));
-                    });
-                    let after = TimeDelta::from_std(after).unwrap_or(TimeDelta::MAX);
-                    self.retry = Some((period, now.checked_add_signed(after).unwrap_or(now)));
-                }
-            },
+                self.ran = Some((slot, outcome));
+            }
         }
     }
 }
@@ -776,23 +955,66 @@ where
     run_with(job, ledger, Some(alive), work).await
 }
 
-async fn run_with<L, F, Fut>(mut job: Job, ledger: L, alive: Option<Alive>, mut work: F)
+async fn run_with<L, F, Fut>(mut job: Job, ledger: L, alive: Option<Alive>, work: F)
 where
     L: Ledger,
     F: FnMut(Slot) -> Fut,
     Fut: Future<Output = Outcome>,
 {
-    let mut changes = job.changes.take();
+    let changes = job.changes.take();
     let max_sleep = job.max_sleep;
     let mut runner = Runner::new(job);
     if let Some(alive) = &alive {
         runner = runner.report_to(alive.clone());
     }
+    let one = One {
+        runner,
+        ledger,
+        work,
+    };
+    drive(one, alive, max_sleep, changes).await
+}
+
+/// One job as [`Rounds`] ([`run`]).
+struct One<L, F> {
+    runner: Runner,
+    ledger: L,
+    work: F,
+}
+
+impl<L, F, Fut> Rounds for One<L, F>
+where
+    L: Ledger,
+    F: FnMut(Slot) -> Fut,
+    Fut: Future<Output = Outcome>,
+{
+    async fn round(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.runner.round(&self.ledger, now, &mut self.work).await
+    }
+}
+
+/// What [`drive`] runs: one round at `now` of whatever a task schedules (several runners, a
+/// [`Once`], [`Deliveries`]), returning when to plan again (the earliest of their wakes;
+/// `None`: nothing planned).
+pub trait Rounds {
+    fn round(&mut self, now: DateTime<Utc>) -> impl Future<Output = Option<DateTime<Utc>>>;
+}
+
+/// The loop of a scheduled task, for the rest of the bot's life: each round ticks `alive`,
+/// runs `rounds` at the current UTC time and sleeps until the time it returns, `max_sleep`
+/// at most, or until `changes` changes. A bot reports its slots through the runners
+/// (`report_to`); `alive` is only ticked here.
+pub async fn drive<R: Rounds>(
+    mut rounds: R,
+    alive: Option<Alive>,
+    max_sleep: Duration,
+    mut changes: Option<watch::Receiver<u64>>,
+) {
     loop {
         if let Some(alive) = &alive {
             alive.tick();
         }
-        let wake = runner.round(&ledger, Utc::now(), &mut work).await;
+        let wake = rounds.round(Utc::now()).await;
         let pause = wake
             .map_or(max_sleep, |at| {
                 // Rounded up to whole milliseconds: never wake just short of the slot.
@@ -815,6 +1037,302 @@ where
         };
         if closed {
             changes = None;
+        }
+    }
+}
+
+/// The earliest of several wakes (`None` for each that has nothing planned).
+pub fn earliest(wakes: impl IntoIterator<Item = Option<DateTime<Utc>>>) -> Option<DateTime<Utc>> {
+    wakes.into_iter().flatten().min()
+}
+
+// ── One-time slots ────────────────────────────────────────────────────────────
+
+/// Where a bot keeps its one-time slots (games scheduled by command): its own state, in its
+/// own format.
+pub trait Book {
+    type Entry;
+    /// The slots on the book.
+    fn entries(&self) -> impl Future<Output = Vec<Self::Entry>>;
+    /// When `entry` runs (a wall-clock time made an instant with [`Zone::at`]); `None`: it
+    /// names no time it can run at, and is dropped.
+    fn at(&self, entry: &Self::Entry) -> Option<DateTime<Utc>>;
+    /// Take `entry` off the book at `now`, before it runs (it runs at most once) or when it is
+    /// dropped. An error keeps it on the book, and it does not run this round.
+    fn take(&self, entry: &Self::Entry, now: DateTime<Utc>) -> impl Future<Output = Result<()>>;
+}
+
+/// One-time slots: each [`Book`] entry runs once, within `window` after its time, taken off
+/// the book before it runs; one whose window is over (the bot was down) is dropped unrun.
+pub struct Once {
+    name: String,
+    window: Duration,
+    report: Option<Alive>,
+}
+
+impl Once {
+    /// `name` is logged. `window`: how late an entry may still run (`Duration::MAX`: however
+    /// late).
+    pub fn new(name: impl Into<String>, window: Duration) -> Self {
+        Self {
+            name: name.into(),
+            window,
+            report: None,
+        }
+    }
+
+    /// Report each run's outcome to `alive` (done → ok, otherwise idle; a dropped entry is
+    /// only logged).
+    pub fn report_to(mut self, alive: Alive) -> Self {
+        self.report = Some(alive);
+        self
+    }
+
+    /// One round at `now`: run each entry that is due (in the order of their times), drop the
+    /// missed and the unreadable ones. Returns the time of the next entry, `None` when the
+    /// book has none ahead.
+    pub async fn round<B, F, Fut>(
+        &mut self,
+        book: &B,
+        now: DateTime<Utc>,
+        work: &mut F,
+    ) -> Option<DateTime<Utc>>
+    where
+        B: Book,
+        F: FnMut(B::Entry) -> Fut,
+        Fut: Future<Output = Outcome>,
+    {
+        let mut entries: Vec<_> = book
+            .entries()
+            .await
+            .into_iter()
+            .map(|entry| (book.at(&entry), entry))
+            .collect();
+        entries.sort_by_key(|(at, _)| *at);
+        let mut next = None;
+        for (at, entry) in entries {
+            let Some(at) = at else {
+                warn!(job = %self.name, "A one-time slot names no time it can run at: removed");
+                if let Err(error) = book.take(&entry, now).await {
+                    warn!(job = %self.name, "Could not remove it: {error:#}");
+                }
+                continue;
+            };
+            if at > now {
+                next = earliest([next, Some(at)]);
+                continue;
+            }
+            if let Err(error) = book.take(&entry, now).await {
+                warn!(job = %self.name, %at, "Could not take a one-time slot off the book: {error:#}");
+                continue;
+            }
+            let late = (now - at).to_std().unwrap_or_default();
+            if late > self.window {
+                warn!(job = %self.name, %at, "A one-time slot was missed (the bot was down then): removed");
+                continue;
+            }
+            info!(job = %self.name, %at, "One-time slot");
+            match work(entry).await {
+                Outcome::Done => self.report_with(Alive::ok),
+                _ => self.report_with(Alive::idle),
+            }
+        }
+        next
+    }
+
+    fn report_with(&self, with: impl FnOnce(&Alive)) {
+        if let Some(alive) = &self.report {
+            with(alive);
+        }
+    }
+}
+
+// ── Pending deliveries ────────────────────────────────────────────────────────
+
+/// A post on its way into several rooms: what it is (`item`, the bot's), which rooms have it,
+/// how often it was tried, and since when. The bot keeps it in its state; it serialises as
+/// the item's own fields with `sent_room_ids`, `attempt` and `created_at` beside them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pending<T> {
+    #[serde(flatten)]
+    pub item: T,
+    /// The rooms that have it: never sent to again, also after a restart.
+    #[serde(default)]
+    pub sent_room_ids: BTreeSet<String>,
+    /// Rounds that left a room without it.
+    #[serde(default)]
+    pub attempt: u32,
+    /// When it became due; a file without it (an older version) counts from now, a fresh
+    /// grace period instead of an expiry at once.
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
+}
+
+impl<T> Pending<T> {
+    pub fn new(item: T, now: DateTime<Utc>) -> Self {
+        Self {
+            item,
+            sent_room_ids: BTreeSet::new(),
+            attempt: 0,
+            created_at: now,
+        }
+    }
+
+    /// The rooms of `rooms` that do not have it yet.
+    pub fn missing(&self, rooms: &[String]) -> Vec<String> {
+        rooms
+            .iter()
+            .filter(|room| !self.sent_room_ids.contains(*room))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether every room of `rooms` has it: never with no room at all (nothing went out).
+    pub fn delivered(&self, rooms: &[String]) -> bool {
+        !rooms.is_empty() && rooms.iter().all(|room| self.sent_room_ids.contains(room))
+    }
+
+    /// Whether it is past being worth delivering at `now`: older than `max_age`, or at or
+    /// after `ends`.
+    pub fn expired(&self, now: DateTime<Utc>, max_age: TimeDelta, ends: DateTime<Utc>) -> bool {
+        now >= ends || now.signed_duration_since(self.created_at) > max_age
+    }
+}
+
+/// The pause before trying a pending post again after `attempt` failed rounds: 5 s, 10 s,
+/// 20 s … at most 5 minutes. No limit in number: [`Pending::expired`] ends it in time.
+pub fn backoff(attempt: u32) -> Duration {
+    let secs = 5u64.saturating_mul(1u64 << attempt.min(6));
+    Duration::from_secs(secs.min(300))
+}
+
+/// A bot's pending post as [`Deliveries`] delivers it.
+pub trait Deliver {
+    type Item;
+    /// The pending post, if there is one.
+    fn pending(&self) -> impl Future<Output = Option<Pending<Self::Item>>>;
+    /// The rooms it goes into, as now joined.
+    fn rooms(&self) -> Vec<OwnedRoomId>;
+    /// Whether it is past being worth delivering at `now` ([`Pending::expired`]).
+    fn expired(&self, pending: &Pending<Self::Item>, now: DateTime<Utc>) -> bool;
+    /// Post it into `room` (with a transaction ID of its own per room) and record where it
+    /// is; `Ok`: the room has it.
+    fn send(
+        &self,
+        pending: &Pending<Self::Item>,
+        room: &RoomId,
+    ) -> impl Future<Output = Result<()>>;
+    /// Keep what happened: still pending (with the rooms that have it), delivered everywhere,
+    /// or expired.
+    fn settle(&self, pending: Pending<Self::Item>, settled: Settled) -> impl Future<Output = ()>;
+    /// "reminder for 2026-12-01", for the log and the status file.
+    fn describe(&self, pending: &Pending<Self::Item>) -> String;
+}
+
+/// How a round of [`Deliveries`] left a pending post.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// Some rooms still miss it: tried again after [`backoff`].
+    Waiting,
+    /// Every room has it.
+    Delivered,
+    /// Given up unsent in some rooms: too late to be of use.
+    Expired,
+}
+
+/// Delivers a [`Deliver`]'s pending post: each round tries the rooms that miss it, until
+/// every room has it or it expires.
+pub struct Deliveries {
+    name: String,
+    report: Option<Alive>,
+}
+
+impl Deliveries {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            report: None,
+        }
+    }
+
+    /// Report each round to `alive`: nothing pending → idle, delivered → ok, rooms still
+    /// missing it → failed ("… not delivered everywhere yet"), expired → gave up ("… expired
+    /// unsent").
+    pub fn report_to(mut self, alive: Alive) -> Self {
+        self.report = Some(alive);
+        self
+    }
+
+    /// One round at `now`. Returns when to try again (after [`backoff`]), `None` when nothing
+    /// is pending any more.
+    pub async fn round<D: Deliver>(
+        &mut self,
+        deliver: &D,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let Some(mut pending) = deliver.pending().await else {
+            self.report_with(Alive::idle);
+            return None;
+        };
+        let what = deliver.describe(&pending);
+        if deliver.expired(&pending, now) {
+            let late = now.signed_duration_since(pending.created_at);
+            warn!(
+                job = %self.name,
+                "The {what} expired unsent: still pending after {}h{:02}m, {} room(s) have it, {} attempt(s); given up rather than deliver it late",
+                late.num_minutes().max(0) / 60,
+                late.num_minutes().max(0) % 60,
+                pending.sent_room_ids.len(),
+                pending.attempt,
+            );
+            deliver.settle(pending, Settled::Expired).await;
+            self.report_with(|alive| alive.gave_up(format!("{what} expired unsent")));
+            return None;
+        }
+        let rooms = deliver.rooms();
+        let joined: Vec<String> = rooms.iter().map(ToString::to_string).collect();
+        if joined.is_empty() {
+            warn!(job = %self.name, "The {what} is pending, no joined rooms yet (attempt {})", pending.attempt + 1);
+        }
+        for room in &rooms {
+            let id = room.to_string();
+            if pending.sent_room_ids.contains(&id) {
+                continue;
+            }
+            match deliver.send(&pending, room).await {
+                Ok(()) => {
+                    pending.sent_room_ids.insert(id);
+                }
+                Err(error) => warn!(
+                    job = %self.name,
+                    room = %id,
+                    "The {what} was not sent (attempt {}): {error:#}",
+                    pending.attempt + 1
+                ),
+            }
+        }
+        if pending.delivered(&joined) {
+            info!(job = %self.name, "The {what} reached every room");
+            deliver.settle(pending, Settled::Delivered).await;
+            self.report_with(Alive::ok);
+            return None;
+        }
+        pending.attempt += 1;
+        let pause = backoff(pending.attempt);
+        warn!(
+            job = %self.name,
+            "The {what} is not in every room yet, trying again in {}s (attempt {})",
+            pause.as_secs(),
+            pending.attempt
+        );
+        deliver.settle(pending, Settled::Waiting).await;
+        self.report_with(|alive| alive.failed(format!("{what} not delivered everywhere yet")));
+        Some(now + TimeDelta::from_std(pause).unwrap_or(TimeDelta::MAX))
+    }
+
+    fn report_with(&self, with: impl FnOnce(&Alive)) {
+        if let Some(alive) = &self.report {
+            with(alive);
         }
     }
 }
@@ -926,6 +1444,7 @@ mod tests {
     }
 
     const HOUR: Duration = Duration::from_secs(3600);
+    const SECOND: Duration = Duration::from_secs(1);
 
     #[test]
     fn local_occurrences_of_each_rule() {
@@ -1589,6 +2108,563 @@ mod tests {
             .unwrap();
         assert_eq!(ledger.recorded("now"), Some(slot.key()));
         task.abort();
+    }
+
+    // ── Windows, waiting, polls ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_slot_until_its_day_ends_runs_once_however_late_that_day_and_not_the_next() {
+        let evening = || {
+            Job::new("reminder", BERLIN, Delivery::AtLeastOnce, HOUR, || {
+                Some(Rule::daily(hm(18, 0)))
+            })
+            .until_day_end()
+        };
+        // Down from before 18:00 until 23:59 (CET): caught up, once.
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let work = Work::new(&[]);
+        let mut runner = Runner::new(evening());
+        work.round(&mut runner, &ledger, "2026-11-30T22:59:00Z")
+            .await;
+        work.round(&mut runner, &ledger, "2026-11-30T22:59:30Z")
+            .await;
+        assert_eq!(work.ran(), [utc("2026-11-30T17:00:00Z")]);
+        // Up again at midnight: that day is over, nothing runs until 18:00.
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let work = Work::new(&[]);
+        let mut runner = Runner::new(evening());
+        let wake = work
+            .round(&mut runner, &ledger, "2026-11-30T23:00:00Z")
+            .await;
+        assert!(work.ran().is_empty());
+        assert_eq!(wake, Some(utc("2026-12-01T17:00:00Z")));
+
+        // The 25-hour day (back to CET on 2026-10-25): its end is midnight CET, 23:00 UTC.
+        let window = Window::DayEnd;
+        let slot = Rule::daily(hm(18, 0))
+            .latest(BERLIN, utc("2026-10-25T18:00:00Z"))
+            .unwrap();
+        assert_eq!(slot.at, utc("2026-10-25T17:00:00Z"));
+        assert!(window.open(BERLIN, &slot, utc("2026-10-25T22:59:59Z")));
+        assert!(!window.open(BERLIN, &slot, utc("2026-10-25T23:00:00Z")));
+        // The 23-hour day (to CEST on 2026-03-29): midnight CEST is 22:00 UTC.
+        let slot = Rule::daily(hm(18, 0))
+            .latest(BERLIN, utc("2026-03-29T17:00:00Z"))
+            .unwrap();
+        assert_eq!(slot.at, utc("2026-03-29T16:00:00Z"));
+        assert!(window.open(BERLIN, &slot, utc("2026-03-29T21:59:59Z")));
+        assert!(!window.open(BERLIN, &slot, utc("2026-03-29T22:00:00Z")));
+        // Never before its time.
+        assert!(!window.open(BERLIN, &slot, utc("2026-03-29T15:59:59Z")));
+    }
+
+    #[tokio::test]
+    async fn nothing_yet_is_looked_at_again_in_the_window_and_gives_nothing_up() {
+        use crate::supervise::{report, snapshot};
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let alive = report("schedule nothing yet under test");
+        let quarter = Duration::from_secs(15 * 60);
+        let mut runner = Runner::new(
+            Job::new("reminder", BERLIN, Delivery::AtLeastOnce, HOUR, || {
+                Some(Rule::daily(hm(18, 0)))
+            })
+            .until_day_end(),
+        )
+        .report_to(alive);
+        let work = Work::new(&[Outcome::NothingYet(quarter), Outcome::NothingYet(quarter)]);
+        work.round(&mut runner, &ledger, "2026-11-30T17:00:00Z")
+            .await;
+        assert_eq!(ledger.recorded("reminder"), None, "not recorded");
+        let wake = work
+            .round(&mut runner, &ledger, "2026-11-30T17:05:00Z")
+            .await;
+        assert_eq!(wake, Some(utc("2026-11-30T17:15:00Z")));
+        work.round(&mut runner, &ledger, "2026-11-30T17:15:00Z")
+            .await;
+        // The day ends with nothing: no failure, nothing given up.
+        work.round(&mut runner, &ledger, "2026-11-30T23:00:00Z")
+            .await;
+        assert_eq!(work.ran().len(), 2);
+        let task = snapshot()
+            .into_iter()
+            .find(|t| t.name == "schedule nothing yet under test")
+            .unwrap();
+        assert_eq!(
+            (task.idle_total, task.failed_total, task.gave_up_total),
+            (2, 0, 0)
+        );
+        // A third look within the window runs and records it.
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let work = Work::new(&[Outcome::NothingYet(quarter)]);
+        let mut runner = Runner::new(
+            Job::new("reminder", BERLIN, Delivery::AtLeastOnce, HOUR, || {
+                Some(Rule::daily(hm(18, 0)))
+            })
+            .until_day_end(),
+        );
+        work.round(&mut runner, &ledger, "2026-11-30T17:00:00Z")
+            .await;
+        work.round(&mut runner, &ledger, "2026-11-30T17:15:00Z")
+            .await;
+        work.round(&mut runner, &ledger, "2026-11-30T17:16:00Z")
+            .await;
+        assert_eq!(work.ran().len(), 2);
+        assert_eq!(ledger.recorded("reminder").as_deref(), Some("2026-11-30"));
+    }
+
+    #[tokio::test]
+    async fn a_slot_waits_while_the_bot_is_busy_and_runs_once_free_within_its_window() {
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = busy.clone();
+        let game = Job::new(
+            "game",
+            BERLIN,
+            Delivery::AtMostOnce,
+            5 * 60 * SECOND,
+            || Some(Rule::daily(hm(9, 0))),
+        )
+        .wait_while(
+            move || flag.load(std::sync::atomic::Ordering::SeqCst),
+            Duration::from_secs(60),
+        );
+        let mut runner = Runner::new(game);
+        let work = Work::new(&[]);
+        let wake = work
+            .round(&mut runner, &ledger, "2026-11-30T08:00:00Z")
+            .await;
+        assert_eq!(wake, Some(utc("2026-11-30T08:01:00Z")));
+        assert!(work.ran().is_empty());
+        assert_eq!(
+            ledger.recorded("game"),
+            None,
+            "a waiting slot is not recorded"
+        );
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        work.round(&mut runner, &ledger, "2026-11-30T08:04:00Z")
+            .await;
+        assert_eq!(work.ran(), [utc("2026-11-30T08:00:00Z")]);
+        // Busy past the window: not run that day at all.
+        let (ledger, _dir) = open_ledger(false, None).await;
+        busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let flag = busy.clone();
+        let mut runner = Runner::new(
+            Job::new(
+                "game",
+                BERLIN,
+                Delivery::AtMostOnce,
+                5 * 60 * SECOND,
+                || Some(Rule::daily(hm(9, 0))),
+            )
+            .wait_while(
+                move || flag.load(std::sync::atomic::Ordering::SeqCst),
+                Duration::from_secs(60),
+            ),
+        );
+        let work = Work::new(&[]);
+        work.round(&mut runner, &ledger, "2026-11-30T08:00:00Z")
+            .await;
+        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let wake = work
+            .round(&mut runner, &ledger, "2026-11-30T08:06:00Z")
+            .await;
+        assert!(work.ran().is_empty());
+        assert_eq!(wake, Some(utc("2026-12-01T08:00:00Z")));
+    }
+
+    #[tokio::test]
+    async fn a_poll_runs_the_due_slot_with_its_data_and_says_what_ran() {
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let mut runner = Runner::new(
+            Job::new("daily report", BERLIN, Delivery::AtLeastOnce, HOUR, || {
+                Some(Rule::daily(hm(8, 0)))
+            })
+            .until_day_end(),
+        );
+        let snapshot = "disks fine";
+        let reports = RefCell::new(Vec::new());
+        let mut work = |slot: Slot| {
+            reports.borrow_mut().push((slot.key(), snapshot));
+            async { Outcome::Done }
+        };
+        // A poll before the time: nothing, the slot due at 08:00 (07:00 UTC).
+        let polled = runner
+            .poll(&ledger, utc("2026-11-30T06:58:00Z"), &mut work)
+            .await;
+        assert_eq!(polled.ran, None);
+        assert_eq!(polled.due, Some(utc("2026-11-30T07:00:00Z")));
+        // The poll after it (every five minutes) runs it; the next one does not again.
+        let polled = runner
+            .poll(&ledger, utc("2026-11-30T07:03:00Z"), &mut work)
+            .await;
+        assert_eq!(
+            polled.ran.map(|(slot, outcome)| (slot.key(), outcome)),
+            Some(("2026-11-30".to_owned(), Outcome::Done))
+        );
+        let polled = runner
+            .poll(&ledger, utc("2026-11-30T07:08:00Z"), &mut work)
+            .await;
+        assert_eq!(polled.ran, None);
+        assert_eq!(polled.due, Some(utc("2026-12-01T07:00:00Z")));
+        assert_eq!(*reports.borrow(), [("2026-11-30".to_owned(), "disks fine")]);
+        // A bot down over 08:00 sends it at its first poll that day, once (a new process).
+        let mut fresh = Runner::new(
+            Job::new("daily report", BERLIN, Delivery::AtLeastOnce, HOUR, || {
+                Some(Rule::daily(hm(8, 0)))
+            })
+            .until_day_end(),
+        );
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let polled = fresh
+            .poll(&ledger, utc("2026-11-30T21:00:00Z"), &mut work)
+            .await;
+        assert!(polled.ran.is_some());
+        let polled = fresh
+            .poll(&ledger, utc("2026-11-30T21:05:00Z"), &mut work)
+            .await;
+        assert!(polled.ran.is_none());
+        let mut again = Runner::new(
+            Job::new("daily report", BERLIN, Delivery::AtLeastOnce, HOUR, || {
+                Some(Rule::daily(hm(8, 0)))
+            })
+            .until_day_end(),
+        );
+        assert!(again
+            .poll(&ledger, utc("2026-11-30T21:10:00Z"), &mut work)
+            .await
+            .ran
+            .is_none());
+        assert_eq!(reports.borrow().len(), 2);
+    }
+
+    // ── One-time slots ───────────────────────────────────────────────────────
+
+    /// A book of one-time slots: (name, when) in memory; taking one can fail.
+    #[derive(Default)]
+    struct Games {
+        entries: Mutex<Vec<(String, Option<DateTime<Utc>>)>>,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    impl Games {
+        fn add(&self, name: &str, at: Option<&str>) {
+            lock(&self.entries).push((name.to_owned(), at.map(utc)));
+        }
+
+        fn left(&self) -> Vec<String> {
+            lock(&self.entries).iter().map(|(n, _)| n.clone()).collect()
+        }
+    }
+
+    impl Book for Games {
+        type Entry = (String, Option<DateTime<Utc>>);
+
+        async fn entries(&self) -> Vec<Self::Entry> {
+            lock(&self.entries).clone()
+        }
+
+        fn at(&self, entry: &Self::Entry) -> Option<DateTime<Utc>> {
+            entry.1
+        }
+
+        async fn take(&self, entry: &Self::Entry, _now: DateTime<Utc>) -> Result<()> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("disk full");
+            }
+            lock(&self.entries).retain(|e| e != entry);
+            Ok(())
+        }
+    }
+
+    async fn once_round(
+        once: &mut Once,
+        games: &Games,
+        now: &str,
+        ran: &RefCell<Vec<String>>,
+    ) -> Option<DateTime<Utc>> {
+        let mut work = |(name, _): (String, Option<DateTime<Utc>>)| {
+            ran.borrow_mut().push(name);
+            async { Outcome::Done }
+        };
+        once.round(games, utc(now), &mut work).await
+    }
+
+    #[tokio::test]
+    async fn a_one_time_slot_runs_once_in_its_window_and_a_missed_one_is_dropped() {
+        let games = Games::default();
+        games.add("afternoon", Some("2026-11-30T13:00:00Z"));
+        games.add("morning", Some("2026-11-30T09:00:00Z"));
+        games.add("broken", None);
+        let ran = RefCell::new(Vec::new());
+        let mut once = Once::new("one-time games", 5 * 60 * SECOND);
+        // Before: the unreadable one goes, the next wake is the morning game.
+        let wake = once_round(&mut once, &games, "2026-11-30T08:00:00Z", &ran).await;
+        assert_eq!(wake, Some(utc("2026-11-30T09:00:00Z")));
+        assert_eq!(games.left(), ["afternoon", "morning"]);
+        // Four minutes late (a restart): it runs, taken off first; not again.
+        once_round(&mut once, &games, "2026-11-30T09:04:00Z", &ran).await;
+        once_round(&mut once, &games, "2026-11-30T09:04:30Z", &ran).await;
+        assert_eq!(*ran.borrow(), ["morning"]);
+        assert_eq!(games.left(), ["afternoon"]);
+        // The bot was down over the afternoon game: dropped unrun.
+        let wake = once_round(&mut once, &games, "2026-11-30T13:06:00Z", &ran).await;
+        assert_eq!(wake, None);
+        assert_eq!(*ran.borrow(), ["morning"]);
+        assert!(games.left().is_empty());
+        // One that cannot be taken off the book does not run (it would run again).
+        games.add("evening", Some("2026-11-30T18:00:00Z"));
+        games
+            .refuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        once_round(&mut once, &games, "2026-11-30T18:00:00Z", &ran).await;
+        assert_eq!(*ran.borrow(), ["morning"]);
+        games
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        once_round(&mut once, &games, "2026-11-30T18:01:00Z", &ran).await;
+        assert_eq!(*ran.borrow(), ["morning", "evening"]);
+    }
+
+    #[tokio::test]
+    async fn a_one_time_slot_in_the_dst_gap_runs_at_three_and_in_the_overlap_once() {
+        let games = Games::default();
+        // 02:30 on 2026-03-29 does not exist in Berlin: 03:00 CEST (01:00 UTC).
+        let gap = BERLIN.at(local(2026, 3, 29, 2, 30));
+        assert_eq!(gap, utc("2026-03-29T01:00:00Z"));
+        lock(&games.entries).push(("gap".to_owned(), Some(gap)));
+        // 02:30 on 2026-10-25 is there twice: the first (00:30 UTC).
+        let overlap = BERLIN.at(local(2026, 10, 25, 2, 30));
+        assert_eq!(overlap, utc("2026-10-25T00:30:00Z"));
+        lock(&games.entries).push(("overlap".to_owned(), Some(overlap)));
+        let ran = RefCell::new(Vec::new());
+        let mut once = Once::new("one-time games", 5 * 60 * SECOND);
+        assert_eq!(
+            once_round(&mut once, &games, "2026-03-29T00:59:59Z", &ran).await,
+            Some(gap)
+        );
+        once_round(&mut once, &games, "2026-03-29T01:00:00Z", &ran).await;
+        once_round(&mut once, &games, "2026-10-25T00:30:00Z", &ran).await;
+        // The second 02:30 (01:30 UTC): nothing more.
+        once_round(&mut once, &games, "2026-10-25T01:30:00Z", &ran).await;
+        assert_eq!(*ran.borrow(), ["gap", "overlap"]);
+    }
+
+    // ── Pending deliveries ───────────────────────────────────────────────────
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct Note {
+        date: NaiveDate,
+        text: String,
+    }
+
+    /// A pending note in memory, rooms that refuse it, what was sent and how it settled.
+    #[derive(Default)]
+    struct Notes {
+        stored: Mutex<Option<Pending<Note>>>,
+        rooms: Vec<OwnedRoomId>,
+        refusing: Mutex<BTreeSet<String>>,
+        sent: Mutex<Vec<String>>,
+        settled: Mutex<Vec<Settled>>,
+    }
+
+    impl Notes {
+        fn new(rooms: &[&str]) -> Self {
+            Self {
+                rooms: rooms
+                    .iter()
+                    .map(|r| OwnedRoomId::try_from(*r).unwrap())
+                    .collect(),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Deliver for Notes {
+        type Item = Note;
+
+        async fn pending(&self) -> Option<Pending<Note>> {
+            lock(&self.stored).clone()
+        }
+
+        fn rooms(&self) -> Vec<OwnedRoomId> {
+            self.rooms.clone()
+        }
+
+        fn expired(&self, pending: &Pending<Note>, now: DateTime<Utc>) -> bool {
+            pending.expired(
+                now,
+                TimeDelta::hours(12),
+                day_end(BERLIN, pending.item.date - TimeDelta::days(1)),
+            )
+        }
+
+        async fn send(&self, _pending: &Pending<Note>, room: &RoomId) -> Result<()> {
+            if lock(&self.refusing).contains(room.as_str()) {
+                anyhow::bail!("away");
+            }
+            lock(&self.sent).push(room.to_string());
+            Ok(())
+        }
+
+        async fn settle(&self, pending: Pending<Note>, settled: Settled) {
+            lock(&self.settled).push(settled);
+            *lock(&self.stored) = (settled == Settled::Waiting).then_some(pending);
+        }
+
+        fn describe(&self, pending: &Pending<Note>) -> String {
+            format!("note for {}", pending.item.date)
+        }
+    }
+
+    #[test]
+    fn a_pending_post_keeps_its_fields_flat_and_reads_an_older_file() {
+        let pending = Pending {
+            item: Note {
+                date: date(2026, 12, 1),
+                text: "bins".to_owned(),
+            },
+            sent_room_ids: ["!a:x".to_owned()].into(),
+            attempt: 2,
+            created_at: utc("2026-11-30T17:00:00Z"),
+        };
+        let json = serde_json::to_value(&pending).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"date": "2026-12-01", "text": "bins", "sent_room_ids": ["!a:x"], "attempt": 2, "created_at": "2026-11-30T17:00:00Z"})
+        );
+        assert_eq!(
+            serde_json::from_value::<Pending<Note>>(json).unwrap(),
+            pending
+        );
+        // Without the progress fields (an older file): nothing sent, a fresh grace period.
+        let old: Pending<Note> =
+            serde_json::from_str(r#"{"date":"2026-12-01","text":"bins"}"#).unwrap();
+        assert!(old.sent_room_ids.is_empty());
+        assert_eq!(old.attempt, 0);
+        assert!(Utc::now() - old.created_at < TimeDelta::minutes(1));
+
+        let rooms = ["!a:x".to_owned(), "!b:x".to_owned()];
+        assert_eq!(pending.missing(&rooms), ["!b:x"]);
+        assert!(!pending.delivered(&rooms));
+        assert!(pending.delivered(&rooms[..1]));
+        assert!(!pending.delivered(&[]), "no room: nothing went out");
+        let ends = utc("2026-11-30T23:00:00Z");
+        assert!(!pending.expired(utc("2026-11-30T22:59:00Z"), TimeDelta::hours(12), ends));
+        assert!(pending.expired(ends, TimeDelta::hours(12), ends));
+        assert!(pending.expired(utc("2026-11-30T19:01:00Z"), TimeDelta::hours(2), ends));
+        assert_eq!(
+            (0..8).map(|a| backoff(a).as_secs()).collect::<Vec<_>>(),
+            [5, 10, 20, 40, 80, 160, 300, 300]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_post_reaches_each_room_once_across_failures_and_restarts() {
+        let notes = Notes::new(&["!a:x", "!b:x"]);
+        *lock(&notes.stored) = Some(Pending::new(
+            Note {
+                date: date(2026, 12, 1),
+                text: "bins".to_owned(),
+            },
+            utc("2026-11-30T17:00:00Z"),
+        ));
+        lock(&notes.refusing).insert("!b:x".to_owned());
+        let mut deliveries = Deliveries::new("reminder");
+        let wake = deliveries.round(&notes, utc("2026-11-30T17:00:00Z")).await;
+        assert_eq!(wake, Some(utc("2026-11-30T17:00:10Z")), "attempt 1: 10 s");
+        assert_eq!(*lock(&notes.sent), ["!a:x"]);
+        assert_eq!(lock(&notes.stored).as_ref().unwrap().attempt, 1);
+        // A restart: a new process with what was stored sends only where it is missing.
+        lock(&notes.refusing).clear();
+        let mut restarted = Deliveries::new("reminder");
+        assert_eq!(
+            restarted.round(&notes, utc("2026-11-30T17:01:00Z")).await,
+            None
+        );
+        assert_eq!(*lock(&notes.sent), ["!a:x", "!b:x"]);
+        assert_eq!(
+            *lock(&notes.settled),
+            [Settled::Waiting, Settled::Delivered]
+        );
+        assert!(lock(&notes.stored).is_none());
+        assert_eq!(
+            restarted.round(&notes, utc("2026-11-30T17:02:00Z")).await,
+            None
+        );
+        assert_eq!(lock(&notes.sent).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_pending_post_expires_unsent_rather_than_late_and_says_so() {
+        use crate::supervise::{report, snapshot, Outcome as Round};
+        let notes = Notes::new(&["!a:x"]);
+        lock(&notes.refusing).insert("!a:x".to_owned());
+        *lock(&notes.stored) = Some(Pending::new(
+            Note {
+                date: date(2026, 12, 1),
+                text: "bins".to_owned(),
+            },
+            utc("2026-11-30T17:00:00Z"),
+        ));
+        let alive = report("schedule deliveries under test");
+        let mut deliveries = Deliveries::new("reminder").report_to(alive);
+        deliveries.round(&notes, utc("2026-11-30T22:00:00Z")).await;
+        // Its day is over (midnight CET): given up, nothing sent.
+        assert_eq!(
+            deliveries.round(&notes, utc("2026-11-30T23:00:00Z")).await,
+            None
+        );
+        assert!(lock(&notes.sent).is_empty());
+        assert_eq!(*lock(&notes.settled), [Settled::Waiting, Settled::Expired]);
+        let task = snapshot()
+            .into_iter()
+            .find(|t| t.name == "schedule deliveries under test")
+            .unwrap();
+        assert_eq!(
+            (task.failed_total, task.gave_up_total),
+            (2, 1),
+            "a give-up is a failure too"
+        );
+        assert_eq!(task.last_outcome, Some(Round::GaveUp));
+        assert_eq!(
+            task.last_err_reason.as_deref(),
+            Some("note for 2026-12-01 expired unsent")
+        );
+        // Nothing pending: an idle round.
+        assert_eq!(
+            deliveries.round(&notes, utc("2026-11-30T23:01:00Z")).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_runs_rounds_until_the_wake_they_return() {
+        struct Count(std::sync::Arc<std::sync::atomic::AtomicU32>);
+        impl Rounds for Count {
+            async fn round(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(now + TimeDelta::milliseconds(20))
+            }
+        }
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let task = tokio::spawn(drive(
+            Count(count.clone()),
+            None,
+            Duration::from_secs(60),
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        task.abort();
+        assert!(count.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+        assert_eq!(
+            earliest([
+                None,
+                Some(utc("2026-11-30T10:00:00Z")),
+                Some(utc("2026-11-30T09:00:00Z"))
+            ]),
+            Some(utc("2026-11-30T09:00:00Z"))
+        );
+        assert_eq!(earliest([None, None]), None);
     }
 
     #[test]

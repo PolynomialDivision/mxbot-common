@@ -16,7 +16,8 @@ calendar = ["dep:calcard", "dep:chrono", "dep:chrono-tz", "dep:reqwest", "dep:rr
 directory = ["dep:chrono", "dep:reqwest"]
 # Markdown messages (format::markdown): plenum-bot, health-bot.
 markdown = ["dep:pulldown-cmark"]
-# Time zone and DST rule (src/clock.rs), scheduled jobs (src/schedule.rs): calendar-bot, radar-bot.
+# Time zone and DST rule (src/clock.rs), scheduled jobs (src/schedule.rs): calendar-bot, radar-bot,
+# geoguessr-bot, quiz-bot, garbage-bot.
 schedule = ["dep:chrono", "dep:chrono-tz"]
 # The outbox's SQLite store (outbox::sqlite). The `sqlite` module itself is always built: the
 # inbound pipeline keeps its ledger in it (src/dispatch/ledger.rs).
