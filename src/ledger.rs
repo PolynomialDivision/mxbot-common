@@ -1,0 +1,361 @@
+//! Source → derived: which messages the bot made from a source (a resident's message it
+//! translated, a Telegram post or an email it mirrored), where they are, so that what happens
+//! to the source later (an edit, a deletion, an answer) reaches them.
+//!
+//! * A source has a key of the bot's (`"$original"`, `"tg:41"`, `"email-3f…"`). What the bot
+//!   made of it is one [`Entry`] per message: its room, its part (`"text"`, `"media"`,
+//!   `"post"`, `""` for the only one) and its event.
+//! * Where the entries are kept is a [`Store`]: a table of the bot's database
+//!   ([`sqlite::Table`], an existing one described by its columns, e.g. a bot's table of its
+//!   translations), or the sent rows of the bot's outbox ([`FromOutbox`], [`sqlite::sent_in`]),
+//!   which hold the room and the event of every message that went out anyway.
+//! * [`Ledger::hold`]: one handling of a source at a time (a retry by hand and a delivery of the
+//!   same event, an edit and its original).
+//! * [`Ledger::send_key`]: the transaction ID of a derived message, from the source's key, the
+//!   part and the room: sent again for the same source (a restart between the send and
+//!   [`Ledger::record`]), the homeserver answers with the event it made then. Outbox rows of
+//!   derived messages: [`Ledger::post`], [`Ledger::later`] (key `"{source}:{part}:{room}"`,
+//!   grouped by the source).
+//! * The ledger sends nothing itself. Posts go through the bot's port or outbox; an edit of the
+//!   derived messages goes through [`crate::live`] ([`Ledger::edit`]: the ledger says where they
+//!   are, [`crate::live::Live::edit_to`] edits them, in order and not where the text is the
+//!   same); [`Ledger::redact`] takes them away and forgets them.
+//!
+//! The ledger is where a derived message is; [`crate::live`] asks it (through the views
+//! [`Ledger::edit`] hands over) and keeps nothing of its own about where.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex},
+};
+
+use anyhow::Result;
+use matrix_sdk::{
+    ruma::{OwnedEventId, OwnedRoomId, RoomId},
+    Client,
+};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tracing::warn;
+
+use crate::{
+    format::Message,
+    live::{Edited, Given, Live, View, Views},
+    outbox::{self, Outbox, Outgoing, State},
+    send::{self, Occurrence, SendKey},
+};
+
+pub mod sqlite;
+#[cfg(test)]
+mod tests;
+
+/// One message the bot made from a source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub room: OwnedRoomId,
+    /// Which of the source's messages in the room (`""` when there is one).
+    pub part: String,
+    pub event: OwnedEventId,
+}
+
+impl Entry {
+    pub fn new(room: &RoomId, part: &str, event: OwnedEventId) -> Self {
+        Self {
+            room: room.to_owned(),
+            part: part.to_owned(),
+            event,
+        }
+    }
+}
+
+/// Where a ledger keeps its entries. Calls are short and blocking; [`Ledger`] makes them off
+/// the async threads.
+pub trait Store: Send + Sync + 'static {
+    /// What the bot made of `source`, oldest first.
+    fn entries(&self, source: &str) -> Result<Vec<Entry>>;
+    /// `source` became `entry` (again: the entry of its room and part is replaced).
+    fn record(&self, source: &str, entry: &Entry) -> Result<()>;
+    /// Nothing of `source` is kept any more.
+    fn forget(&self, source: &str) -> Result<()>;
+}
+
+/// The bot's ledger (see the module docs). Cheap to clone.
+pub struct Ledger<S: Store> {
+    inner: Arc<Inner<S>>,
+}
+
+impl<S: Store> Clone for Ledger<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct Inner<S> {
+    name: String,
+    store: S,
+    holds: Arc<Holds>,
+}
+
+type Holds = StdMutex<HashMap<String, Arc<Mutex<()>>>>;
+
+/// A source being handled ([`Ledger::hold`]); let go when dropped.
+pub struct Hold {
+    _guard: OwnedMutexGuard<()>,
+    source: String,
+    holds: Arc<Holds>,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut holds = self.holds.lock().expect("ledger holds");
+        // the map's and this guard's: nobody else waits for it
+        if holds
+            .get(&self.source)
+            .is_some_and(|lock| Arc::strong_count(lock) <= 2)
+        {
+            holds.remove(&self.source);
+        }
+    }
+}
+
+impl<S: Store> Ledger<S> {
+    /// The ledger `name` (part of every transaction ID it gives: two ledgers of one bot never
+    /// share one) over `store`.
+    pub fn new(name: impl Into<String>, store: S) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                name: name.into(),
+                store,
+                holds: Arc::new(StdMutex::new(HashMap::new())),
+            }),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    pub fn store(&self) -> &S {
+        &self.inner.store
+    }
+
+    /// Wait until nobody else handles `source`, then handle it until the [`Hold`] is dropped.
+    pub async fn hold(&self, source: &str) -> Hold {
+        let lock = {
+            let mut holds = self.inner.holds.lock().expect("ledger holds");
+            Arc::clone(holds.entry(source.to_owned()).or_default())
+        };
+        Hold {
+            _guard: lock.lock_owned().await,
+            source: source.to_owned(),
+            holds: Arc::clone(&self.inner.holds),
+        }
+    }
+
+    /// The key of the message made from `source` as `part` ([`send_key`]).
+    pub fn send_key(&self, source: &str, part: &str) -> SendKey {
+        send_key(&self.inner.name, source, part)
+    }
+
+    /// The outbox row of `message`, made from `source` as `part`, into `room` ([`post`]).
+    pub fn post(&self, source: &str, part: &str, room: &RoomId, message: &Message) -> Outgoing {
+        post(&self.inner.name, source, part, room, message)
+    }
+
+    /// The outbox row of a message made from `source` as `part`, rendered when it goes out
+    /// ([`later`]).
+    pub fn later(&self, source: &str, part: &str, room: &RoomId) -> Outgoing {
+        later(&self.inner.name, source, part, room)
+    }
+
+    /// What the bot made of `source`.
+    pub async fn entries(&self, source: &str) -> Result<Vec<Entry>> {
+        let (inner, source) = (Arc::clone(&self.inner), source.to_owned());
+        tokio::task::spawn_blocking(move || inner.store.entries(&source)).await?
+    }
+
+    /// The event the bot made of `source` as `part` in `room`, if it is known.
+    pub async fn event(
+        &self,
+        source: &str,
+        part: &str,
+        room: &RoomId,
+    ) -> Result<Option<OwnedEventId>> {
+        Ok(self
+            .entries(source)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|entry| entry.room == room && entry.part == part)
+            .map(|entry| entry.event))
+    }
+
+    /// `source` became `event` as `part` in `room`.
+    pub async fn record(
+        &self,
+        source: &str,
+        room: &RoomId,
+        part: &str,
+        event: OwnedEventId,
+    ) -> Result<()> {
+        let (inner, source) = (Arc::clone(&self.inner), source.to_owned());
+        let entry = Entry::new(room, part, event);
+        tokio::task::spawn_blocking(move || inner.store.record(&source, &entry)).await?
+    }
+
+    /// Forget what the bot made of `source`.
+    pub async fn forget(&self, source: &str) -> Result<()> {
+        let (inner, source) = (Arc::clone(&self.inner), source.to_owned());
+        tokio::task::spawn_blocking(move || inner.store.forget(&source)).await?
+    }
+
+    /// Edit what the bot made of `source` to what `view` says for each of its messages (`None`:
+    /// that one stays as it is), through `live`: in order, and not where a message shows that
+    /// text already. What became of each edit, per room; nothing when there is nothing to edit.
+    pub async fn edit<O: outbox::Store>(
+        &self,
+        live: &Live<Given, O>,
+        source: &str,
+        view: impl Fn(&Entry) -> Option<View>,
+    ) -> Result<Vec<(OwnedRoomId, Edited)>> {
+        let mut parts: Vec<(String, Views)> = Vec::new();
+        for entry in self.entries(source).await? {
+            let Some(view) = view(&entry) else {
+                continue;
+            };
+            let at = (entry.room.clone(), entry.event.clone(), view);
+            match parts.iter_mut().find(|(part, _)| *part == entry.part) {
+                Some((_, views)) => views.push(at),
+                None => parts.push((entry.part.clone(), vec![at])),
+            }
+        }
+        let mut edited = Vec::new();
+        // one live message per part: a room may hold several of a source
+        for (part, views) in parts {
+            edited.extend(live.edit_to(&live_id(source, &part), views).await?);
+        }
+        Ok(edited)
+    }
+
+    /// Take away what the bot made of `source` (each message once, also when asked again),
+    /// with `reason`, and forget it once all of it is gone. Whether it all went; a message in a
+    /// room the bot is not in, or one the server refused, keeps the entries for another try.
+    pub async fn redact(
+        &self,
+        client: &Client,
+        source: &str,
+        reason: Option<&str>,
+    ) -> Result<bool> {
+        let mut all = true;
+        for entry in self.entries(source).await? {
+            let Some(room) = client.get_room(&entry.room) else {
+                all = false;
+                continue;
+            };
+            let key = self.send_key(source, &format!("{}/redaction", entry.part));
+            if let Err(error) = send::redact(&room, &entry.event, reason, &key).await {
+                warn!(room_id = %entry.room, event_id = %entry.event, "Ledger: a derived message could not be taken away: {error}");
+                all = false;
+            }
+        }
+        if all {
+            self.forget(source).await?;
+        }
+        Ok(all)
+    }
+}
+
+/// The transaction ID of the message the ledger `name` made from `source` as `part`, per room
+/// ([`SendKey::txn_in`]): the same source, part and room give the same one.
+pub fn send_key(name: &str, source: &str, part: &str) -> SendKey {
+    SendKey::new("ledger", Occurrence::id(format!("{name}/{source}"))).part(Occurrence::id(part))
+}
+
+/// The outbox key of the message made from `source` as `part` in `room`.
+pub fn row_key(source: &str, part: &str, room: &RoomId) -> String {
+    format!("{source}:{part}:{room}")
+}
+
+/// The outbox row of `message`, made by the ledger `name` from `source` as `part`, into
+/// `room`: keyed [`row_key`], in the group `source`, with [`send_key`]'s transaction ID.
+pub fn post(name: &str, source: &str, part: &str, room: &RoomId, message: &Message) -> Outgoing {
+    Outgoing::new(row_key(source, part, room), room, message)
+        .group(source)
+        .send_key(&send_key(name, source, part))
+}
+
+/// [`post`] of a message the bot renders when it goes out ([`Outgoing::later`]).
+pub fn later(name: &str, source: &str, part: &str, room: &RoomId) -> Outgoing {
+    Outgoing::later(row_key(source, part, room), room)
+        .group(source)
+        .send_key(&send_key(name, source, part))
+}
+
+/// The name of a source's part as a live message ([`Ledger::edit`]).
+fn live_id(source: &str, part: &str) -> String {
+    format!("{source}:{part}")
+}
+
+/// The entries of an outbox are its sent rows: a row of `source` is one in its group or keyed
+/// `"{source}:…"` (also rows queued before the ledger, in either order of part and room).
+/// [`Store::record`] has nothing to do (the row holds its event once sent);
+/// [`Store::forget`] drops the sent rows of the source.
+pub struct FromOutbox<O: outbox::Store>(pub Outbox<O>);
+
+impl<O: outbox::Store> FromOutbox<O> {
+    fn sent(&self, source: &str) -> Result<Vec<outbox::Row>> {
+        Ok(self
+            .0
+            .store()
+            .rows(&[State::Sent])?
+            .into_iter()
+            .filter(|row| of_source(&row.key, row.group.as_deref(), source))
+            .collect())
+    }
+}
+
+impl<O: outbox::Store> Store for FromOutbox<O> {
+    fn entries(&self, source: &str) -> Result<Vec<Entry>> {
+        Ok(self
+            .sent(source)?
+            .into_iter()
+            .filter_map(|row| {
+                let event = row.event_id?;
+                Some(Entry {
+                    part: part_of(&row.key, source, &row.room),
+                    room: row.room,
+                    event,
+                })
+            })
+            .collect())
+    }
+
+    fn record(&self, _source: &str, _entry: &Entry) -> Result<()> {
+        Ok(())
+    }
+
+    fn forget(&self, source: &str) -> Result<()> {
+        let ids: Vec<u64> = self.sent(source)?.iter().map(|row| row.id).collect();
+        self.0.store().remove(&ids)
+    }
+}
+
+/// Whether the outbox row keyed `key` in `group` is one of `source`'s.
+fn of_source(key: &str, group: Option<&str>, source: &str) -> bool {
+    group == Some(source)
+        || key
+            .strip_prefix(source)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// The part of `source`'s row keyed `key` in `room`: the key without the source and the room
+/// (`"{source}:{part}:{room}"`, and `"{source}:{room}:{part}"` as some bots keyed them before).
+fn part_of(key: &str, source: &str, room: &RoomId) -> String {
+    let rest = key.strip_prefix(source).unwrap_or(key);
+    rest.replacen(room.as_str(), "", 1)
+        .split(':')
+        .filter(|piece| !piece.is_empty())
+        .collect::<Vec<_>>()
+        .join(":")
+}

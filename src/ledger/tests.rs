@@ -1,0 +1,449 @@
+//! The ledger: keys and transaction IDs, the hold on a source, its two stores, and an edit and
+//! a redaction of what was made of a source against the mock homeserver.
+
+use std::time::Duration;
+
+use matrix_sdk::ruma::EventId;
+use rusqlite::Connection;
+
+use super::{sqlite::SqliteStore, *};
+use crate::{
+    outbox::{json::JsonStore, memory::MemoryStore, Row, Store as _},
+    testing::{security, Homeserver},
+};
+
+const A: &str = "!a:example.org";
+const B: &str = "!b:example.org";
+const C: &str = "!c:example.org";
+
+fn room(id: &str) -> &RoomId {
+    <&RoomId>::try_from(id).unwrap()
+}
+
+fn event(id: &str) -> OwnedEventId {
+    <&EventId>::try_from(id).unwrap().to_owned()
+}
+
+/// A table of one message per source, as a bot has kept its translations.
+const SINGLE: sqlite::Table = sqlite::Table::new(
+    "translations",
+    "original_event_id",
+    "room_id",
+    "bot_event_id",
+    "created_at",
+)
+.keep(Duration::from_secs(24 * 3600))
+.max_rows(2);
+
+/// A table of several messages per source and room.
+const PARTS: sqlite::Table =
+    sqlite::Table::new("derived", "source", "room", "event", "created").part("part");
+
+fn database() -> Arc<std::sync::Mutex<Connection>> {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE translations (
+             original_event_id TEXT PRIMARY KEY,
+             bot_event_id      TEXT NOT NULL,
+             room_id           TEXT NOT NULL,
+             created_at        INTEGER NOT NULL
+         );
+         CREATE TABLE derived (
+             source TEXT NOT NULL, room TEXT NOT NULL, part TEXT NOT NULL,
+             event TEXT NOT NULL, created INTEGER NOT NULL,
+             UNIQUE (source, room, part)
+         );",
+    )
+    .unwrap();
+    Arc::new(std::sync::Mutex::new(conn))
+}
+
+#[tokio::test]
+async fn a_derived_message_has_one_transaction_id_per_source_part_and_room() {
+    let txn = |name: &str, source: &str, part: &str, at: &str| {
+        send_key(name, source, part).txn_in(room(at))
+    };
+    assert_eq!(
+        txn("mirror", "tg:5", "text", A),
+        txn("mirror", "tg:5", "text", A)
+    );
+    for other in [
+        txn("mirror", "tg:5", "text", B),
+        txn("mirror", "tg:5", "media", A),
+        txn("mirror", "tg:6", "text", A),
+        txn("other", "tg:5", "text", A),
+    ] {
+        assert_ne!(other, txn("mirror", "tg:5", "text", A));
+    }
+
+    // its outbox row: keyed by source, part and room, in the source's group, with that ID
+    let outbox = Outbox::new("test", MemoryStore::default());
+    outbox
+        .enqueue(later("mirror", "tg:5", "text", room(A)))
+        .await
+        .unwrap();
+    outbox
+        .enqueue(post(
+            "mirror",
+            "tg:5",
+            "media",
+            room(A),
+            &Message::plain("x"),
+        ))
+        .await
+        .unwrap();
+    let rows = outbox.rows().await.unwrap();
+    let described: Vec<(&str, Option<&str>, String)> = rows
+        .iter()
+        .map(|row| (row.key.as_str(), row.group.as_deref(), row.txn.to_string()))
+        .collect();
+    assert_eq!(
+        described,
+        [
+            (
+                "tg:5:text:!a:example.org",
+                Some("tg:5"),
+                txn("mirror", "tg:5", "text", A).to_string()
+            ),
+            (
+                "tg:5:media:!a:example.org",
+                Some("tg:5"),
+                txn("mirror", "tg:5", "media", A).to_string()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_source_is_handled_by_one_at_a_time() {
+    let ledger = Ledger::new("test", SqliteStore::new(database(), SINGLE));
+    let first = ledger.hold("$a").await;
+    // another source is not held up
+    let other = tokio::time::timeout(Duration::from_millis(200), ledger.hold("$b"))
+        .await
+        .expect("another source goes at once");
+    let waiting = {
+        let ledger = ledger.clone();
+        tokio::spawn(async move {
+            let _hold = ledger.hold("$a").await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "the same source waits");
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("it goes once the first let go")
+        .unwrap();
+    drop(other);
+    assert!(ledger.inner.holds.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_table_keeps_where_each_source_went_prunes_and_forgets() {
+    let conn = database();
+    let ledger = Ledger::new("test", SqliteStore::new(Arc::clone(&conn), SINGLE));
+    ledger
+        .record("$a", room(A), "", event("$one"))
+        .await
+        .unwrap();
+    // again: the same source's message is replaced
+    ledger
+        .record("$a", room(A), "", event("$two"))
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.entries("$a").await.unwrap(),
+        [Entry::new(room(A), "", event("$two"))]
+    );
+    assert_eq!(
+        ledger.event("$a", "", room(A)).await.unwrap(),
+        Some(event("$two"))
+    );
+    assert_eq!(ledger.event("$a", "", room(B)).await.unwrap(), None);
+
+    // past `keep`: gone with the next record
+    conn.lock()
+        .unwrap()
+        .execute(
+            "UPDATE translations SET created_at = created_at - 2 * 24 * 3600",
+            [],
+        )
+        .unwrap();
+    ledger
+        .record("$b", room(A), "", event("$b1"))
+        .await
+        .unwrap();
+    assert!(ledger.entries("$a").await.unwrap().is_empty());
+    // beyond `max_rows`: the oldest go
+    ledger
+        .record("$c", room(A), "", event("$c1"))
+        .await
+        .unwrap();
+    ledger
+        .record("$d", room(A), "", event("$d1"))
+        .await
+        .unwrap();
+    assert!(ledger.entries("$b").await.unwrap().is_empty());
+    assert_eq!(ledger.entries("$c").await.unwrap().len(), 1);
+    ledger.forget("$c").await.unwrap();
+    assert!(ledger.entries("$c").await.unwrap().is_empty());
+    assert_eq!(ledger.entries("$d").await.unwrap().len(), 1);
+
+    // several parts in a room
+    let parts = Ledger::new("test", SqliteStore::new(conn, PARTS));
+    parts
+        .record("tg:5", room(A), "media", event("$m"))
+        .await
+        .unwrap();
+    parts
+        .record("tg:5", room(A), "text", event("$t"))
+        .await
+        .unwrap();
+    parts
+        .record("tg:5", room(B), "text", event("$tb"))
+        .await
+        .unwrap();
+    parts
+        .record("tg:5", room(A), "text", event("$t2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        parts.entries("tg:5").await.unwrap(),
+        [
+            Entry::new(room(A), "media", event("$m")),
+            Entry::new(room(A), "text", event("$t2")),
+            Entry::new(room(B), "text", event("$tb")),
+        ]
+    );
+}
+
+/// `row` as sent, as `event`.
+fn as_sent(mut row: Row, event: &str) -> Row {
+    row.state = State::Sent;
+    row.event_id = Some(self::event(event));
+    row.done_at = Some(1);
+    row
+}
+
+#[tokio::test]
+async fn the_sent_rows_of_an_outbox_are_its_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = Outbox::new(
+        "test",
+        JsonStore::open(dir.path().join("outbox.json")).unwrap(),
+    );
+    let message = Message::plain("x");
+    // as bots keyed them before the ledger: no group, or the room before the part
+    let queued = [
+        (
+            Outgoing::new(format!("tg:5:text:{A}"), room(A), &message),
+            Some("$t5"),
+        ),
+        (
+            Outgoing::new(format!("tg:5:media:{A}"), room(A), &message),
+            Some("$m5"),
+        ),
+        (
+            Outgoing::new(format!("tg:50:text:{A}"), room(A), &message),
+            Some("$t50"),
+        ),
+        (
+            Outgoing::later(format!("email-a:{A}:post"), room(A)).group("email-a"),
+            Some("$post"),
+        ),
+        (
+            Outgoing::later(format!("email-a:{B}:post"), room(B)).group("email-a"),
+            None,
+        ),
+        (
+            later("mail", "email-a", "attachment-0", room(A)),
+            Some("$file"),
+        ),
+    ];
+    for (row, _) in &queued {
+        outbox.enqueue(row.clone()).await.unwrap();
+    }
+    let store = outbox.store();
+    for (row, (_, sent)) in store
+        .rows(&[State::Pending])
+        .unwrap()
+        .into_iter()
+        .zip(&queued)
+    {
+        if let Some(sent) = sent {
+            store.update(&as_sent(row, sent)).unwrap();
+        }
+    }
+    let ledger = Ledger::new("mail", FromOutbox(outbox.clone()));
+    assert_eq!(
+        ledger.entries("tg:5").await.unwrap(),
+        [
+            Entry::new(room(A), "text", event("$t5")),
+            Entry::new(room(A), "media", event("$m5")),
+        ]
+    );
+    assert_eq!(
+        ledger.entries("email-a").await.unwrap(),
+        [
+            Entry::new(room(A), "post", event("$post")),
+            Entry::new(room(A), "attachment-0", event("$file")),
+        ]
+    );
+    assert_eq!(
+        ledger.event("email-a", "post", room(A)).await.unwrap(),
+        Some(event("$post"))
+    );
+    ledger.forget("tg:5").await.unwrap();
+    assert!(ledger.entries("tg:5").await.unwrap().is_empty());
+    assert_eq!(ledger.entries("tg:50").await.unwrap().len(), 1);
+    // what still waits is not touched
+    assert_eq!(store.rows(&[State::Pending]).unwrap().len(), 1);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sent_rows_of_an_outbox_in_a_bots_database_are_its_entries() {
+    let message = Message::plain("x");
+    let queued = [
+        (
+            Outgoing::new(format!("tg:5:text:{A}"), room(A), &message),
+            Some("$t5"),
+        ),
+        (
+            Outgoing::new(format!("tg:5:media:{A}"), room(A), &message),
+            Some("$m5"),
+        ),
+        (
+            Outgoing::new(format!("tg:50:text:{A}"), room(A), &message),
+            Some("$t50"),
+        ),
+        (
+            Outgoing::later(format!("email-a:{A}:post"), room(A)).group("email-a"),
+            Some("$post"),
+        ),
+        (
+            Outgoing::later(format!("email-a:{B}:post"), room(B)).group("email-a"),
+            None,
+        ),
+        (
+            later("mail", "email-a", "attachment-0", room(A)),
+            Some("$file"),
+        ),
+    ];
+    // inside a transaction of the bot's
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(crate::outbox::sqlite::SCHEMA).unwrap();
+    let tx = conn.transaction().unwrap();
+    for (row, sent) in &queued {
+        crate::outbox::sqlite::enqueue(&tx, row).unwrap();
+        if let Some(sent) = sent {
+            tx.execute(
+                "UPDATE mxbot_outbox SET state = 'sent', event_id = ?2, done_at = 1
+                 WHERE dedup_key = ?1",
+                rusqlite::params![row.key(), sent],
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        sqlite::sent_in(&tx, "email-a").unwrap(),
+        [
+            Entry::new(room(A), "post", event("$post")),
+            Entry::new(room(A), "attachment-0", event("$file")),
+        ]
+    );
+    assert_eq!(sqlite::sent_in(&tx, "tg:5").unwrap().len(), 2);
+    assert_eq!(sqlite::sent_in(&tx, "tg:50").unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_edit_and_a_redaction_reach_every_message_made_of_a_source() {
+    let server = Homeserver::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bot = server
+        .start_bot(&dir.path().join("bot"), &security(""))
+        .await
+        .unwrap();
+    server.join(&bot, room(A)).await;
+    server.join(&bot, room(B)).await;
+    server.accept_sends().await;
+    let ledger = Ledger::new("test", SqliteStore::new(database(), PARTS));
+    for (at, part, ev) in [
+        (A, "text", "$a-text"),
+        (A, "media", "$a-media"),
+        (B, "text", "$b-text"),
+    ] {
+        ledger
+            .record("$src", room(at), part, event(ev))
+            .await
+            .unwrap();
+    }
+    let live = Live::given("edits", bot.client.clone());
+    let text = |entry: &Entry| {
+        (entry.part == "text").then(|| View::new(Message::plain(format!("new in {}", entry.room))))
+    };
+
+    let edited = ledger.edit(&live, "$src", text).await.unwrap();
+    assert_eq!(
+        edited,
+        [
+            (room(A).to_owned(), Edited::Out),
+            (room(B).to_owned(), Edited::Out)
+        ]
+    );
+    // the same text again is no edit
+    ledger.edit(&live, "$src", text).await.unwrap();
+    let sent = server.sent().await;
+    let edits: Vec<(&str, &str, Option<&str>)> = sent
+        .iter()
+        .map(|s| (s.room.as_str(), s.body(), s.relates_to()))
+        .collect();
+    assert_eq!(
+        edits,
+        [
+            (A, "* new in !a:example.org", Some("$a-text")),
+            (B, "* new in !b:example.org", Some("$b-text")),
+        ]
+    );
+    assert!(sent.iter().all(|s| s.rel_type() == Some("m.replace")));
+    // a source with nothing made of it: nothing to edit
+    assert!(ledger.edit(&live, "$none", text).await.unwrap().is_empty());
+
+    // all of it taken away, once, and forgotten
+    assert!(ledger
+        .redact(&bot.client, "$src", Some("gone"))
+        .await
+        .unwrap());
+    assert!(ledger.entries("$src").await.unwrap().is_empty());
+    assert!(ledger
+        .redact(&bot.client, "$src", Some("gone"))
+        .await
+        .unwrap());
+    let redacted: Vec<(String, String)> = server.sent().await[2..]
+        .iter()
+        .map(|s| {
+            (
+                s.event_type.clone(),
+                s.redacts().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        redacted,
+        [
+            ("m.room.redaction".to_owned(), "$a-text".to_owned()),
+            ("m.room.redaction".to_owned(), "$a-media".to_owned()),
+            ("m.room.redaction".to_owned(), "$b-text".to_owned()),
+        ]
+    );
+
+    // in a room the bot is not in: kept for another try
+    ledger
+        .record("$far", room(C), "text", event("$c"))
+        .await
+        .unwrap();
+    assert!(!ledger.redact(&bot.client, "$far", None).await.unwrap());
+    assert_eq!(ledger.entries("$far").await.unwrap().len(), 1);
+    assert_eq!(server.sent().await.len(), 5);
+}

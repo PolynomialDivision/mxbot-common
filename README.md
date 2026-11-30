@@ -303,6 +303,39 @@ decided them (`outbox::sqlite::enqueue`): `live::post_row(key, id, &room)` under
 own, `live::edit_row(id, &room)` for an edit. They go out as `Live`'s own do; a message posted
 so is edited with `edit_row` or `update`, not shown with `show`.
 
+## Messages made from a source (`ledger`)
+
+A bot that makes messages of its own from something else (a translation of a resident's
+message, a mirrored Telegram post, an email) keeps, per source, where they are: room, part and
+event. `ledger::Ledger` does that over a store, gives each derived message a transaction ID
+from the source's key (sent again after a restart: the same event), lets one handling of a
+source run at a time, and takes an edit or a deletion of the source to what was made of it:
+
+```rust
+// where: a table the bot has (described by its columns), or the sent rows of its outbox
+const TRANSLATIONS: ledger::sqlite::Table =
+    ledger::sqlite::Table::new("translations", "original_event_id", "room_id", "bot_event_id", "created_at")
+        .keep(Duration::from_secs(180 * 24 * 3600));
+let ledger = Ledger::new("translate", ledger::sqlite::SqliteStore::on(&db, TRANSLATIONS));
+// or: Ledger::new("mirror", ledger::FromOutbox(outbox.clone())), rows from ledger.post(..)/ledger.later(..)
+
+let _hold = ledger.hold(&source).await;                    // nobody else handles this source now
+if ledger.entries(&source).await?.is_empty() {
+    let event = send::post(&room, &message, &ledger.send_key(&source, "")).await?;
+    ledger.record(&source, room.room_id(), "", event).await?;
+}
+// the source was edited: each derived message edited through live (in order, not to the same text)
+let edits = Live::given("translation edits", client.clone());
+ledger.edit(&edits, &source, |entry| Some(live::View::new(new_message.clone()))).await?;
+// the source is gone: what was made of it goes too, and is forgotten
+ledger.redact(&client, &source, None).await?;
+```
+
+`ledger::FromOutbox` reads the outbox's sent rows of a source (its group, or keys
+`"{source}:…"` as bots keyed them before); `ledger::sqlite::sent_in(conn, source)` does the
+same inside a transaction of the bot's. They are kept as long as the outbox keeps sent rows
+(`Policy::keep_sent`).
+
 ## Scheduled posts (feature `schedule`)
 
 `clock::Zone` is a bot's time zone (`timezone` from its config, else `TZ`,

@@ -9,6 +9,8 @@
 //! * [`pins`]: a room's pinned messages, changed from the server's list.
 //! * [`live`]: live messages, edited in place as what they show changes (through an outbox,
 //!   rendered from the bot's state when they go out, with their reaction buttons).
+//! * [`ledger`]: which messages the bot made from a source (a message it translated, a post
+//!   it mirrored), where they are, so an edit or a deletion of the source reaches them.
 //! * [`media`]: files and images, encrypted in encrypted rooms, uploads retried.
 //! * [`admin`]: admin commands in direct chats with configured admins.
 //! * [`settings`] / [`persist`]: persisted runtime settings and JSON state.
@@ -56,6 +58,7 @@ pub mod dispatch;
 pub mod format;
 pub mod health;
 pub mod heartbeat;
+pub mod ledger;
 #[cfg(feature = "directory")]
 pub mod link;
 pub mod live;

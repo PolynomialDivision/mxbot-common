@@ -75,6 +75,11 @@ impl Db {
         .await?
     }
 
+    /// The connection, for a store that takes it as it is ([`crate::ledger::sqlite::SqliteStore`]).
+    pub(crate) fn shared(&self) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.conn)
+    }
+
     /// Run `f` synchronously (tests and code already off the runtime).
     pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
