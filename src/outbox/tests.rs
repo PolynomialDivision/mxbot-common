@@ -858,9 +858,14 @@ async fn the_sqlite_store_replaces_cancels_and_acknowledges_in_the_callers_trans
 /// 200); every try as (room, event, transaction ID, reason).
 #[derive(Clone, Default)]
 struct Redactions {
-    answers: Arc<Mutex<std::collections::HashMap<String, Vec<(u16, &'static str)>>>>,
-    seen: Arc<Mutex<Vec<(String, String, String, Value)>>>,
+    answers: Arc<Mutex<std::collections::HashMap<String, Vec<Refusal>>>>,
+    seen: Arc<Mutex<Vec<RedactionTry>>>,
 }
+
+/// A status and an error code.
+type Refusal = (u16, &'static str);
+/// (room, event, transaction ID, reason).
+type RedactionTry = (String, String, String, Value);
 
 impl Respond for Redactions {
     fn respond(&self, request: &Request) -> ResponseTemplate {
