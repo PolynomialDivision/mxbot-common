@@ -851,3 +851,193 @@ async fn the_sqlite_store_replaces_cancels_and_acknowledges_in_the_callers_trans
     assert!(row.acked && row.meta.is_null());
     assert!(outbox.group_done("g").await.unwrap());
 }
+
+// ── Redactions; keeping nothing once done ───────────────────────────────────
+
+/// How the fake homeserver answers redactions: per event, the answers to give in turn (then
+/// 200); every try as (room, event, transaction ID, reason).
+#[derive(Clone, Default)]
+struct Redactions {
+    answers: Arc<Mutex<std::collections::HashMap<String, Vec<(u16, &'static str)>>>>,
+    seen: Arc<Mutex<Vec<(String, String, String, Value)>>>,
+}
+
+impl Respond for Redactions {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let parts: Vec<&str> = request.url.path().split('/').collect();
+        let at = parts.iter().position(|p| *p == "redact").unwrap();
+        let room = parts[at - 1].replace("%21", "!").replace("%3A", ":");
+        let event = parts[at + 1].replace("%24", "$").replace("%3A", ":");
+        let txn = parts[at + 2].to_owned();
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((room, event.clone(), txn.clone(), body["reason"].clone()));
+        let mut answers = self.answers.lock().unwrap();
+        match answers.get_mut(&event).filter(|a| !a.is_empty()) {
+            Some(queue) => {
+                let (status, errcode) = queue.remove(0);
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({ "errcode": errcode, "error": "no" }))
+            }
+            None => ResponseTemplate::new(200)
+                .set_body_json(json!({ "event_id": format!("$redaction-{txn}") })),
+        }
+    }
+}
+
+fn memory(policy: Policy) -> Outbox<memory::MemoryStore> {
+    Outbox::new("test outbox", memory::MemoryStore::default()).with_policy(policy)
+}
+
+fn redaction(key: &str, room: &str, event: &str) -> Outgoing {
+    Outgoing::redaction(
+        key,
+        &RoomId::parse(room).unwrap(),
+        &OwnedEventId::try_from(event).unwrap(),
+        Some("tidied"),
+    )
+}
+
+#[tokio::test]
+async fn a_redaction_stands_alone_is_tried_again_after_a_refusal_and_is_done_when_the_event_is_gone(
+) {
+    let s = setup(Duration::from_secs(5)).await;
+    let redactions = Redactions::default();
+    Mock::given(matchers::method("PUT"))
+        .and(matchers::path_regex(r"/redact/"))
+        .respond_with(redactions.clone())
+        .mount(s.server.server())
+        .await;
+    redactions.answers.lock().unwrap().extend([
+        ("$refused:x".to_owned(), vec![(403, "M_FORBIDDEN")]),
+        ("$gone:x".to_owned(), vec![(404, "M_NOT_FOUND")]),
+    ]);
+    // a message that waits for a room that is away, and three redactions behind it
+    s.fake.down_rooms.lock().unwrap().push(A.to_owned());
+    let outbox = memory(Policy {
+        max_attempts: None,
+        ..fast()
+    });
+    outbox.enqueue(out("message", A, "hello")).await.unwrap();
+    for (key, event) in [("r1", "$refused:x"), ("r2", "$fine:x"), ("r3", "$gone:x")] {
+        assert!(outbox.enqueue(redaction(key, A, event)).await.unwrap());
+    }
+    assert!(!outbox.enqueue(redaction("r2", A, "$fine:x")).await.unwrap());
+
+    let round = outbox.deliver(&s.client).await.unwrap();
+    let tried: Vec<String> = redactions
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, e, _, _)| e.clone())
+        .collect();
+    assert_eq!(
+        tried,
+        ["$refused:x", "$fine:x", "$gone:x"],
+        "none waits for the message, nor for the refused one"
+    );
+    assert_eq!(round.sent.len(), 1);
+    assert_eq!(round.cancelled.len(), 1, "not there: nothing to take away");
+    assert!(round.failed.is_empty(), "a refusal is tried again");
+    assert_eq!(round.waiting, 2);
+
+    // again: the refused one goes now; the message still waits
+    let round = outbox.deliver(&s.client).await.unwrap();
+    assert_eq!(round.sent.len(), 1);
+    assert_eq!(round.waiting, 1);
+    let seen = redactions.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[3].1, "$refused:x");
+    assert_eq!(
+        seen[0].2, seen[3].2,
+        "both tries with the row's transaction ID"
+    );
+    assert!(seen
+        .iter()
+        .all(|(room, _, _, reason)| room == A && reason == "tidied"));
+    // nothing more to do
+    outbox.deliver(&s.client).await.unwrap();
+    assert_eq!(redactions.seen.lock().unwrap().len(), 4);
+}
+
+/// Sends a row's follow-up only on the second go.
+struct NotYet(std::sync::atomic::AtomicBool);
+
+impl Sender for NotYet {
+    async fn send(&self, _room: &Room, _row: &Row, _retry: Retry) -> Sent {
+        Sent::Failed("not made when it goes out".to_owned())
+    }
+
+    async fn after_send(&self, _room: &Room, _row: &Row, _event_id: &EventId) -> bool {
+        self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn forget_done_keeps_nothing_of_a_row_once_it_is_done_but_a_follow_up_still_to_do() {
+    let s = setup(Duration::from_secs(5)).await;
+    *s.fake.refuse.lock().unwrap() = Some("refused".to_owned());
+    let path = s.dir.path().join("forgetting.json");
+    let outbox = Outbox::new("test outbox", JsonStore::open(&path).unwrap()).with_policy(Policy {
+        forget_done: true,
+        ..fast()
+    });
+    outbox.enqueue(out("sent", A, "hello")).await.unwrap();
+    outbox
+        .enqueue(out("failed", B, "refused for good"))
+        .await
+        .unwrap();
+    outbox.enqueue(out("cancelled", B, "never")).await.unwrap();
+    outbox.cancel("cancelled").await.unwrap();
+    outbox
+        .enqueue(out("step", A, "with a step").follow_up())
+        .await
+        .unwrap();
+    let not_yet = NotYet(Default::default());
+    let round = outbox.deliver_with(&s.client, &not_yet).await.unwrap();
+    assert_eq!(round.sent.len(), 2);
+    assert_eq!(round.failed.len(), 1);
+    let left: Vec<String> = outbox
+        .rows()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(left, ["step"], "only the row whose step is still to do");
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    for gone in [
+        "\"key\": \"sent\"",
+        "\"failed\"",
+        "\"cancelled\"",
+        "refused",
+    ] {
+        assert!(!on_disk.contains(gone), "{on_disk}");
+    }
+    // after a restart its step is done, and then nothing is kept
+    let outbox = Outbox::new("test outbox", JsonStore::open(&path).unwrap()).with_policy(Policy {
+        forget_done: true,
+        ..fast()
+    });
+    outbox.deliver_with(&s.client, &not_yet).await.unwrap();
+    assert!(outbox.rows().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_memory_store_is_an_outbox_like_the_others() {
+    let s = setup(Duration::from_secs(5)).await;
+    let outbox = memory(fast());
+    assert!(outbox.enqueue(out("k", A, "hello")).await.unwrap());
+    assert!(!outbox.enqueue(out("k", A, "again")).await.unwrap());
+    s.fake.down_rooms.lock().unwrap().push(A.to_owned());
+    assert_eq!(outbox.deliver(&s.client).await.unwrap().waiting, 1);
+    s.fake.down_rooms.lock().unwrap().clear();
+    let round = outbox.deliver(&s.client).await.unwrap();
+    assert_eq!(round.sent.len(), 1);
+    assert_eq!(s.fake.bodies(), ["hello", "hello"]);
+    assert_eq!(s.fake.seen()[0].1, s.fake.seen()[1].1, "one transaction ID");
+    assert_eq!(outbox.rows().await.unwrap()[0].state, State::Sent);
+}

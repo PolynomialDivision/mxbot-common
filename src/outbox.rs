@@ -31,6 +31,10 @@
 //!   rows behind it in that room wait with it. A refusal that stays (403, the bot was
 //!   kicked) ends the row as failed, once, and the next one goes. A room the bot is not
 //!   joined to yet, or that was upgraded, holds its rows without counting a try.
+//! * A redaction ([`Outgoing::redaction`]) stands alone: it does not wait for the rows before
+//!   it, nor do they or the ones after it wait for it. It is tried again after any failure,
+//!   a refusal too (the bot's power may be fixed later), as long as the policy lets it, and
+//!   is done (cancelled) when the server says the event is not there.
 //! * The backlog and the age of the oldest waiting row are in the status file
 //!   ([`crate::status::queue`]).
 //!
@@ -39,11 +43,13 @@
 //! directory. Once a row is sent its content is dropped: what stays is the dedup key, the
 //! room, the event ID and the times, for [`Policy::keep_sent`] (dedup), then the row goes.
 //! A failed row keeps its content for [`Policy::keep_failed`], so an admin can see what did
-//! not go out, then it goes too.
+//! not go out, then it goes too. With [`Policy::forget_done`] nothing of a row is kept once
+//! it is done.
 //!
-//! Two stores behind [`Store`]: [`json::JsonStore`], one file, for the small bots, and
+//! Three stores behind [`Store`]: [`json::JsonStore`], one file, for the small bots,
 //! [`sqlite::SqliteStore`] (feature `sqlite`), a table in the bot's database, where
-//! [`sqlite::enqueue`] writes a row inside the caller's transaction.
+//! [`sqlite::enqueue`] writes a row inside the caller's transaction, and
+//! [`memory::MemoryStore`], nothing on disk (what waits is lost with a restart).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -72,6 +78,7 @@ use crate::{
 };
 
 pub mod json;
+pub mod memory;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 #[cfg(test)]
@@ -121,6 +128,9 @@ impl State {
         })
     }
 }
+
+/// The event type of a redaction's row ([`Outgoing::redaction`]).
+pub const REDACTION: &str = "m.room.redaction";
 
 /// A file a row sends: its bytes are `<files>/<sha256>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +250,32 @@ impl Outgoing {
             room: room.to_owned(),
             event_type: "m.room.message".to_owned(),
             content: None,
+            file: None,
+            txn: TransactionId::new(),
+            meta: Value::Null,
+            group: None,
+            follow_up: false,
+        }
+    }
+
+    /// Take the event `event` in `room` away (a redaction, with `reason`), under the dedup key
+    /// `key`. It stands alone in its room's order and is tried again after any failure until
+    /// the event is gone (see the module docs).
+    pub fn redaction(
+        key: impl Into<String>,
+        room: &RoomId,
+        event: &EventId,
+        reason: Option<&str>,
+    ) -> Self {
+        let mut content = serde_json::json!({ "redacts": event });
+        if let Some(reason) = reason {
+            content["reason"] = Value::from(reason);
+        }
+        Self {
+            key: key.into(),
+            room: room.to_owned(),
+            event_type: REDACTION.to_owned(),
+            content: Some(content),
             file: None,
             txn: TransactionId::new(),
             meta: Value::Null,
@@ -448,6 +484,10 @@ pub struct Policy {
     /// A row queued longer ago than this is given up instead of tried (news that is stale by
     /// then); `None`: no limit.
     pub max_age: Option<Duration>,
+    /// A row that is done (sent, its follow-up done; cancelled; failed) is removed at the end
+    /// of the round instead of kept ([`Self::keep_sent`], [`Self::keep_failed`]): for a bot
+    /// that keeps nothing of what it sent where (no dedup after the send, no failed content).
+    pub forget_done: bool,
 }
 
 impl Default for Policy {
@@ -462,6 +502,7 @@ impl Default for Policy {
             keep_failed: Duration::from_secs(7 * 24 * 3600),
             max_sent: 1000,
             max_age: None,
+            forget_done: false,
         }
     }
 }
@@ -820,7 +861,7 @@ impl<S: Store> Outbox<S> {
         let mut uploads: HashMap<String, Arc<Attachment>> = HashMap::new();
         for (room_id, rows) in rooms {
             let room = client.get_room(&room_id);
-            let (room, mut rows) = match room_readiness(room.as_ref()) {
+            let (room, rows) = match room_readiness(room.as_ref()) {
                 Readiness::Ready => (room.expect("ready rooms are known"), rows.into_iter()),
                 Readiness::Wait(reason) => {
                     for row in rows {
@@ -851,7 +892,11 @@ impl<S: Store> Outbox<S> {
                     continue;
                 }
             };
-            while let Some(row) = rows.next() {
+            // a redaction stands alone: it neither waits for the others nor holds them
+            let (standalone, ordered): (Vec<Row>, Vec<Row>) =
+                rows.partition(|row| row.event_type == REDACTION);
+            let mut ordered = ordered.into_iter();
+            while let Some(row) = ordered.next() {
                 if stale(&row) {
                     self.give_up_open(row, "too old to post any more", &mut round)
                         .await?;
@@ -859,95 +904,163 @@ impl<S: Store> Outbox<S> {
                 }
                 if row.next_try_at > now {
                     // the head waits: so does the rest of the room (order)
-                    round.waiting += 1 + rows.len();
+                    round.waiting += 1 + ordered.len();
                     break;
                 }
                 // as it is now: changed or cancelled since the round read it, maybe
-                let Some(mut row) = self.claim(row.id).await? else {
+                let Some(row) = self.claim(row.id).await? else {
                     continue;
                 };
-                let outcome = match &row.content {
-                    Some(_) => match self.send_row(&room, &row, &mut uploads).await {
-                        Ok(event_id) => Sent::Event(event_id),
-                        Err(SendError::Matrix(e)) => Sent::Error(e),
-                        Err(SendError::File(e)) => Sent::Failed(format!("{e:#}")),
-                    },
-                    None => sender.send(&room, &row, self.policy.retry).await,
-                };
-                let (reason, transient, retry_after) = match outcome {
-                    Sent::Event(event_id) => {
-                        let sent = row.clone();
-                        row.state = State::Sent;
-                        row.event_id = Some(event_id.clone());
-                        row.done_at = Some(unix_now());
-                        row.content = None;
-                        if !row.follow_up {
-                            row.meta = Value::Null;
-                        }
-                        row.last_error = None;
-                        self.save(row).await?;
-                        if sent.follow_up {
-                            self.follow_up(sender, &room, &sent, &event_id).await?;
-                        }
-                        round.sent.push((sent, event_id));
-                        continue;
-                    }
-                    Sent::Delivered => {
-                        let sent = row.clone();
-                        row.state = State::Sent;
-                        row.done_at = Some(unix_now());
-                        row.content = None;
-                        row.meta = Value::Null;
-                        row.acked = row.follow_up;
-                        row.last_error = None;
-                        self.save(row).await?;
-                        round.delivered.push(sent);
-                        continue;
-                    }
-                    Sent::NotNeeded => {
-                        let before = row.clone();
-                        row.state = State::Cancelled;
-                        row.done_at = Some(unix_now());
-                        row.content = None;
-                        row.meta = Value::Null;
-                        self.save(row).await?;
-                        round.cancelled.push(before);
-                        continue;
-                    }
-                    Sent::Failed(reason) => {
-                        self.give_up(row, reason, &mut round).await?;
-                        continue;
-                    }
-                    Sent::Error(e) => {
-                        let (transient, retry_after) = classify_error(&e);
-                        (e.to_string(), transient, retry_after)
-                    }
-                    Sent::Later(reason) => (reason, true, None),
-                };
-                row.attempts += 1;
-                let exhausted = self
-                    .policy
-                    .max_attempts
-                    .is_some_and(|max| row.attempts >= max);
-                if !transient || exhausted {
-                    self.give_up(row, reason, &mut round).await?;
+                if self
+                    .attempt(&room, row, sender, &mut uploads, &mut round)
+                    .await?
+                {
+                    round.waiting += 1 + ordered.len();
+                    break;
+                }
+            }
+            for row in standalone {
+                if stale(&row) {
+                    self.give_up_open(row, "too old to post any more", &mut round)
+                        .await?;
                     continue;
                 }
-                let pause = retry_after.unwrap_or_else(|| self.policy.pause(row.attempts));
-                warn!(room_id = %row.room, key = %row.key, attempts = row.attempts,
-                      "Outbox: sending failed, trying again in {pause:?}: {reason}");
-                row.state = State::Pending;
-                row.next_try_at = unix_now() + pause.as_secs();
-                row.last_error = Some(short(&reason));
-                round.error = row.last_error.clone();
-                self.save(row).await?;
-                round.waiting += 1 + rows.len();
-                break;
+                if row.next_try_at > now {
+                    round.waiting += 1;
+                    continue;
+                }
+                let Some(row) = self.claim(row.id).await? else {
+                    continue;
+                };
+                if self
+                    .attempt(&room, row, sender, &mut uploads, &mut round)
+                    .await?
+                {
+                    round.waiting += 1;
+                }
             }
         }
         self.prune().await?;
         self.update_status().await;
         Ok(round)
+    }
+
+    /// Send `row` (claimed) into `room` now and note what became of it: whether it waits for
+    /// another try.
+    async fn attempt(
+        &self,
+        room: &Room,
+        mut row: Row,
+        sender: &impl Sender,
+        uploads: &mut HashMap<String, Arc<Attachment>>,
+        round: &mut Round,
+    ) -> Result<bool> {
+        let standalone = row.event_type == REDACTION;
+        let outcome = match &row.content {
+            Some(_) if standalone => self.send_redaction(room, &row).await,
+            Some(_) => match self.send_row(room, &row, uploads).await {
+                Ok(event_id) => Sent::Event(event_id),
+                Err(SendError::Matrix(e)) => Sent::Error(e),
+                Err(SendError::File(e)) => Sent::Failed(format!("{e:#}")),
+            },
+            None => sender.send(room, &row, self.policy.retry).await,
+        };
+        let (reason, transient, retry_after) = match outcome {
+            Sent::Event(event_id) => {
+                let sent = row.clone();
+                row.state = State::Sent;
+                row.event_id = Some(event_id.clone());
+                row.done_at = Some(unix_now());
+                row.content = None;
+                if !row.follow_up {
+                    row.meta = Value::Null;
+                }
+                row.last_error = None;
+                self.save(row).await?;
+                if sent.follow_up {
+                    self.follow_up(sender, room, &sent, &event_id).await?;
+                }
+                round.sent.push((sent, event_id));
+                return Ok(false);
+            }
+            Sent::Delivered => {
+                let sent = row.clone();
+                row.state = State::Sent;
+                row.done_at = Some(unix_now());
+                row.content = None;
+                row.meta = Value::Null;
+                row.acked = row.follow_up;
+                row.last_error = None;
+                self.save(row).await?;
+                round.delivered.push(sent);
+                return Ok(false);
+            }
+            Sent::NotNeeded => {
+                let before = row.clone();
+                row.state = State::Cancelled;
+                row.done_at = Some(unix_now());
+                row.content = None;
+                row.meta = Value::Null;
+                self.save(row).await?;
+                round.cancelled.push(before);
+                return Ok(false);
+            }
+            Sent::Failed(reason) => {
+                self.give_up(row, reason, round).await?;
+                return Ok(false);
+            }
+            // a redaction is tried again whatever the server said (but "not there")
+            Sent::Error(e) => {
+                let (transient, retry_after) = classify_error(&e);
+                (e.to_string(), transient || standalone, retry_after)
+            }
+            Sent::Later(reason) => (reason, true, None),
+        };
+        row.attempts += 1;
+        let exhausted = self
+            .policy
+            .max_attempts
+            .is_some_and(|max| row.attempts >= max);
+        if !transient || exhausted {
+            self.give_up(row, reason, round).await?;
+            return Ok(false);
+        }
+        let pause = retry_after.unwrap_or_else(|| self.policy.pause(row.attempts));
+        warn!(room_id = %row.room, key = %row.key, attempts = row.attempts,
+              "Outbox: sending failed, trying again in {pause:?}: {reason}");
+        row.state = State::Pending;
+        row.next_try_at = unix_now() + pause.as_secs();
+        row.last_error = Some(short(&reason));
+        round.error = row.last_error.clone();
+        self.save(row).await?;
+        Ok(true)
+    }
+
+    /// A redaction's row: the event it names taken away, with the row's transaction ID; not
+    /// needed when the server says the event is not there.
+    async fn send_redaction(&self, room: &Room, row: &Row) -> Sent {
+        let content = row.content.as_ref().unwrap_or(&Value::Null);
+        let Some(target) = content["redacts"]
+            .as_str()
+            .and_then(|event| OwnedEventId::try_from(event).ok())
+        else {
+            return Sent::Failed("a redaction without the event it takes away".to_owned());
+        };
+        let reason = content["reason"].as_str();
+        match crate::send::redact_with(room, &target, reason, &row.send_key(), self.policy.retry)
+            .await
+        {
+            Ok(event_id) => Sent::Event(event_id),
+            Err(e)
+                if matches!(
+                    e.client_api_error_kind(),
+                    Some(matrix_sdk::ruma::api::error::ErrorKind::NotFound)
+                ) =>
+            {
+                Sent::NotNeeded
+            }
+            Err(e) => Sent::Error(e),
+        }
     }
 
     /// The bot's step after `row` went out, acknowledged when it is done.
@@ -1047,6 +1160,13 @@ impl<S: Store> Outbox<S> {
                 let mut sent_kept = 0;
                 for row in &done {
                     let age = now.saturating_sub(row.done_at.unwrap_or(now));
+                    if policy.forget_done {
+                        // a follow-up still to do keeps its row until it is done
+                        if !(row.state == State::Sent && row.follow_up && !row.acked) {
+                            drop.push(row.id);
+                        }
+                        continue;
+                    }
                     let keep = match row.state {
                         State::Sent | State::Cancelled => {
                             sent_kept += 1;
