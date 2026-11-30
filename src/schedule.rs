@@ -13,8 +13,9 @@
 //!   [`MAX_SLEEP`] apart), ticks its [`Alive`], catches up a slot missed within the job's
 //!   [`Window`] (a restart), and marks a slot only as [`Delivery`] says: before the work (at
 //!   most once: games) or after the work reported it handled (at least once: posts). A job can
-//!   wait while the bot is busy ([`Job::wait_while`]) and run a slot until the end of its day
-//!   ([`Job::until_day_end`]).
+//!   wait while the bot is busy ([`Job::wait_while`]), run a slot until the end of its day
+//!   ([`Job::until_day_end`]), and look again at a slot its ledger has as handled while the
+//!   slot's window lasts ([`Job::look_again_every`]).
 //! * [`Runner`]: one job's state between rounds, for a loop that is not [`run`]'s: a poll loop
 //!   offers the job a round with its data ([`Runner::poll`]), and [`drive`] runs several
 //!   runners in one task ([`Rounds`]).
@@ -552,6 +553,7 @@ pub struct Job {
     rule: Box<dyn Fn() -> Option<Rule> + Send + Sync>,
     changes: Option<watch::Receiver<u64>>,
     busy: Option<(Busy, Duration)>,
+    look_again: Option<Duration>,
 }
 
 impl Job {
@@ -576,6 +578,7 @@ impl Job {
             rule: Box::new(rule),
             changes: None,
             busy: None,
+            look_again: None,
         }
     }
 
@@ -616,6 +619,16 @@ impl Job {
         recheck: Duration,
     ) -> Self {
         self.busy = Some((Box::new(busy), recheck));
+        self
+    }
+
+    /// A slot the ledger has as handled is asked about again every `every` while its window is
+    /// open, and runs if it is not handled any more: work that comes up later in the window
+    /// still runs then (a turn reopened, a group added after the slot's time). For a ledger
+    /// that reads what is still to do from the bot's state rather than recording runs. The
+    /// status file shows the next slot meanwhile, not this one.
+    pub fn look_again_every(mut self, every: Duration) -> Self {
+        self.look_again = Some(every);
         self
     }
 
@@ -678,6 +691,8 @@ pub struct Runner {
     /// even when recording it failed). The slot, not its period: another slot in the same
     /// period (the day moved) is the ledger's to decide.
     handled: Option<Slot>,
+    /// When `handled` was last run or found handled ([`Job::look_again_every`]).
+    confirmed: Option<DateTime<Utc>>,
     /// The slot waiting for the bot to be free (logged once).
     waiting: Option<Period>,
     /// The next slot last logged.
@@ -709,6 +724,7 @@ impl Runner {
             job,
             again: None,
             handled: None,
+            confirmed: None,
             waiting: None,
             announced: None,
             disabled: false,
@@ -797,9 +813,10 @@ impl Runner {
         self.report(|alive| alive.set_expected(rule.interval()));
         let zone = self.job.zone;
         let next = rule.next(zone, now)?;
+        let open = rule.due_in(zone, now, self.job.window);
 
-        match rule.due_in(zone, now, self.job.window) {
-            Some(slot) if self.handled.as_ref() != Some(&slot) => {
+        match open.clone() {
+            Some(slot) if self.handled.as_ref() != Some(&slot) || self.looks_again(now) => {
                 if let Some(again) = self.again {
                     if again.period == slot.period && again.not_before > now {
                         self.due_at(slot.at);
@@ -817,6 +834,7 @@ impl Runner {
                             self.report(Alive::idle);
                         }
                         self.handled = Some(slot);
+                        self.confirmed = Some(now);
                     }
                     Ok(false) => {
                         if let Some((busy, recheck)) = &self.job.busy {
@@ -876,7 +894,24 @@ impl Runner {
             );
             self.announced = Some(next.at);
         }
-        Some(next.at)
+        // a handled slot still open is looked at again
+        let again = match (self.job.look_again, open, self.confirmed) {
+            (Some(every), Some(slot), Some(at)) if self.handled.as_ref() == Some(&slot) => {
+                at.checked_add_signed(TimeDelta::from_std(every).unwrap_or(TimeDelta::MAX))
+            }
+            _ => None,
+        };
+        Some(earliest([Some(next.at), again]).unwrap_or(next.at))
+    }
+
+    /// Whether the handled slot is to be asked about again ([`Job::look_again_every`]).
+    fn looks_again(&self, now: DateTime<Utc>) -> bool {
+        match (self.job.look_again, self.confirmed) {
+            (Some(every), Some(at)) => {
+                now.signed_duration_since(at).to_std().unwrap_or_default() >= every
+            }
+            _ => false,
+        }
     }
 
     /// The window of a slot that was to be looked at again is over: a failed one is given up.
@@ -929,6 +964,7 @@ impl Runner {
                     return;
                 }
                 self.handled = Some(slot.clone());
+                self.confirmed = Some(now);
                 self.again = None;
                 let outcome = work(slot.clone()).await;
                 match outcome {
@@ -956,6 +992,7 @@ impl Runner {
                             warn!(job = %name, slot = %period, "Could not record the run: {error:#}");
                         }
                         self.handled = Some(slot.clone());
+                        self.confirmed = Some(now);
                         self.again = None;
                     }
                     Outcome::NothingYet(after) => {
@@ -2944,6 +2981,75 @@ mod tests {
         assert_eq!(task().consecutive_failures, 0);
         assert_eq!(task().last_outcome, Some(crate::supervise::Outcome::Idle));
         assert_eq!(task().ok_total, 0, "nothing ran");
+    }
+
+    /// A ledger that reads what is still to do: `todo` says whether there is.
+    struct Todo(std::sync::atomic::AtomicBool);
+
+    impl Ledger for Todo {
+        async fn is_done(&self, _entry: &str, _slot: &Slot) -> Result<bool> {
+            Ok(!self.0.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        async fn mark_done(&self, _entry: &str, _slot: &Slot) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slot_found_done_is_looked_at_again_while_its_window_lasts() {
+        let mut runner = Runner::new(
+            Job::new(
+                "reminders",
+                BERLIN,
+                Delivery::AtLeastOnce,
+                Duration::ZERO,
+                || Some(Rule::daily(hm(9, 0))),
+            )
+            .until_day_end()
+            .look_again_every(30 * 60 * SECOND),
+        );
+        let ledger = Todo(std::sync::atomic::AtomicBool::new(false));
+        let runs = RefCell::new(0);
+        let mut work = |_: Slot| {
+            *runs.borrow_mut() += 1;
+            ledger.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            async { Outcome::Done }
+        };
+        // 09:00, nothing to do: no run, the next slot shown, looked at again at 09:30
+        let wake = runner
+            .round(&ledger, utc("2026-12-01T08:00:00Z"), &mut work)
+            .await;
+        assert_eq!(*runs.borrow(), 0);
+        assert_eq!(wake, Some(utc("2026-12-01T08:30:00Z")));
+        assert_eq!(runner.due(), Some(utc("2026-12-02T08:00:00Z")));
+        // something comes up at 09:10: not asked before 09:30, then run
+        ledger.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        runner
+            .round(&ledger, utc("2026-12-01T08:10:00Z"), &mut work)
+            .await;
+        assert_eq!(*runs.borrow(), 0);
+        let wake = runner
+            .round(&ledger, utc("2026-12-01T08:30:00Z"), &mut work)
+            .await;
+        assert_eq!(*runs.borrow(), 1);
+        assert_eq!(wake, Some(utc("2026-12-01T08:30:00Z")), "plans again");
+        assert_eq!(runner.due(), Some(utc("2026-12-02T08:00:00Z")));
+        // handled: half an hour on nothing more; after the day's end not for that day
+        let wake = runner
+            .round(&ledger, utc("2026-12-01T08:30:00Z"), &mut work)
+            .await;
+        assert_eq!(wake, Some(utc("2026-12-01T09:00:00Z")));
+        runner
+            .round(&ledger, utc("2026-12-01T09:00:00Z"), &mut work)
+            .await;
+        assert_eq!(*runs.borrow(), 1);
+        ledger.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let wake = runner
+            .round(&ledger, utc("2026-12-01T23:30:00Z"), &mut work)
+            .await;
+        assert_eq!(*runs.borrow(), 1);
+        assert_eq!(wake, Some(utc("2026-12-02T08:00:00Z")));
     }
 
     #[tokio::test]
