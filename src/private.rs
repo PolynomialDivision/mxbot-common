@@ -567,10 +567,33 @@ pub async fn is_private_chat_of_member(
         && is_private_dm(client, chat_room, user).await
 }
 
+/// What the server says about someone's membership in a room right now ([`membership_now`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    Joined,
+    /// The server answered: not joined (or it refused to show the membership).
+    NotJoined,
+    /// No answer it could not get over (none at all, 429, a 5xx of an overload): ask again later.
+    Unknown,
+}
+
+/// Whether `user` is joined to `room_id` right now, asked of the server, telling "no" apart
+/// from "the server did not answer" as [`private_dm_state`] does.
+pub async fn membership_now(client: &Client, room_id: &RoomId, user: &UserId) -> Membership {
+    match is_joined_now(client, room_id, user).await {
+        Ok(true) => Membership::Joined,
+        Ok(false) => Membership::NotJoined,
+        Err(error) => match error.downcast_ref::<matrix_sdk::HttpError>() {
+            Some(error) if !no_answer(error) => Membership::NotJoined,
+            _ => Membership::Unknown,
+        },
+    }
+}
+
 /// Whether `user` is joined to `room_id` right now, asked of the server
 /// (the bot must be in the room to see it). `Ok(false)` when they have no
 /// membership there at all; an error for anything the server wouldn't
-/// answer: callers treat that as "no".
+/// answer: callers treat that as "no", or tell it apart ([`membership_now`]).
 pub async fn is_joined_now(client: &Client, room_id: &RoomId, user: &UserId) -> Result<bool> {
     let request = get_state_event_for_key::v3::Request::new(
         room_id.to_owned(),

@@ -27,6 +27,7 @@ use tracing::{info, warn};
 
 use crate::{
     config::{RoomAllowList, UserAllowList},
+    private::Membership,
     retry::Backoff,
 };
 
@@ -399,18 +400,23 @@ pub async fn join_room(client: &Client, room_id: &RoomId, inviter: Option<&UserI
     JoinOutcome::Failed
 }
 
-/// Whether `user` is joined to one of `rooms` right now (asked of the
-/// server).
-pub async fn member_of_any(client: &Client, rooms: &[OwnedRoomId], user: &UserId) -> bool {
+/// Whether `user` is joined to one of `rooms` right now (asked of the server):
+/// [`Membership::Unknown`] when the server could not say for one of them and they are in none
+/// it could say for.
+pub async fn member_of_any(client: &Client, rooms: &[OwnedRoomId], user: &UserId) -> Membership {
+    let mut unknown = false;
     for room in rooms {
-        if matches!(
-            crate::private::is_joined_now(client, room, user).await,
-            Ok(true)
-        ) {
-            return true;
+        match crate::private::membership_now(client, room, user).await {
+            Membership::Joined => return Membership::Joined,
+            Membership::Unknown => unknown = true,
+            Membership::NotJoined => {}
         }
     }
-    false
+    if unknown {
+        Membership::Unknown
+    } else {
+        Membership::NotJoined
+    }
 }
 
 /// Join a direct chat from `user`, then make sure it is really just the two of them,
@@ -446,7 +452,8 @@ pub enum InvitePlan {
     /// A direct chat from an account in [`DmAccounts`]: join, keep it only if private.
     PrivateDm,
     /// A direct chat the lists refuse: a private one if the inviter is in a `dm_rooms` room
-    /// now (asked of the server), else `wait` (leave it pending) or reject.
+    /// now (asked of the server), else `wait` (leave it pending) or reject. While the server
+    /// cannot say, it stays pending and is asked about again later.
     AskDmRooms {
         wait: bool,
     },
@@ -483,6 +490,24 @@ impl InvitePolicy {
     }
 }
 
+/// How long an invite whose inviter the server could not say anything about waits before it
+/// is looked at again: [`crate::private::ASK_AGAIN`] at first, doubled each time up to this.
+const ASK_INVITER_AGAIN_UP_TO: Duration = Duration::from_secs(10 * 60);
+/// How often such an invite is looked at again before it waits for the next start (or
+/// [`crate::Bot::process_pending_invites`]): about three quarters of an hour in all.
+const ASK_INVITER_AGAIN_TIMES: u32 = 8;
+
+/// What became of an invite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handled {
+    Done,
+    /// Left pending: the server could not say whether the inviter is in a `dm_rooms` room.
+    AskAgain,
+}
+
+/// An invite, joined, rejected or left pending as the policy says. While the server cannot say
+/// whether a direct chat's inviter is in a `dm_rooms` room, the invite stays pending and is
+/// looked at again later (never rejected for that), as long as it is still pending.
 async fn handle_invite(
     client: Client,
     room: Room,
@@ -490,30 +515,63 @@ async fn handle_invite(
     inviter: Option<OwnedUserId>,
     is_direct: bool,
 ) {
+    let mut backoff = Backoff::new(crate::private::ASK_AGAIN, ASK_INVITER_AGAIN_UP_TO);
+    for _ in 0..ASK_INVITER_AGAIN_TIMES {
+        if invite_once(&client, &room, policy, inviter.as_deref(), is_direct).await == Handled::Done
+        {
+            return;
+        }
+        sleep(backoff.next_delay()).await;
+        if room.state() != RoomState::Invited {
+            return;
+        }
+    }
+    if invite_once(&client, &room, policy, inviter.as_deref(), is_direct).await == Handled::AskAgain
+    {
+        info!(room_id = %room.room_id(), inviter = ?inviter,
+            "A direct chat left pending until the next start: the server could not say whether its inviter may open one");
+    }
+}
+
+async fn invite_once(
+    client: &Client,
+    room: &Room,
+    policy: &InvitePolicy,
+    inviter: Option<&UserId>,
+    is_direct: bool,
+) -> Handled {
     let room_id = room.room_id().to_owned();
-    let plan = policy.plan(inviter.as_deref(), &room_id, is_direct, SystemTime::now());
-    let rejected = match (plan, inviter.as_deref()) {
+    let plan = policy.plan(inviter, &room_id, is_direct, SystemTime::now());
+    let rejected = match (plan, inviter) {
         (InvitePlan::Join, _) => {
             info!(room_id = %room_id, inviter = ?inviter, is_direct, "Accepting invite");
-            if join_room(&client, &room_id, inviter.as_deref()).await == JoinOutcome::Gone {
+            if join_room(client, &room_id, inviter).await == JoinOutcome::Gone {
                 // otherwise it stays pending and is tried again at every start
                 info!(room_id = %room_id, "Rejecting the invite: the room is gone");
                 if let Err(error) = room.leave().await {
                     warn!(room_id = %room_id, %error, "Failed to reject invite");
                 }
             }
-            return;
+            return Handled::Done;
         }
         (InvitePlan::PrivateDm, Some(user)) => {
             info!(room_id = %room_id, inviter = %user, "Accepting a direct chat from a known account");
-            accept_private_dm(&client, &room, user).await;
-            return;
+            accept_private_dm(client, room, user).await;
+            return Handled::Done;
         }
         (InvitePlan::AskDmRooms { wait }, Some(user)) => {
-            if member_of_any(&client, &policy.dm_rooms, user).await {
-                info!(room_id = %room_id, inviter = %user, "Accepting a direct chat from a member");
-                accept_private_dm(&client, &room, user).await;
-                return;
+            match member_of_any(client, &policy.dm_rooms, user).await {
+                Membership::Joined => {
+                    info!(room_id = %room_id, inviter = %user, "Accepting a direct chat from a member");
+                    accept_private_dm(client, room, user).await;
+                    return Handled::Done;
+                }
+                Membership::Unknown => {
+                    info!(room_id = %room_id, inviter = %user,
+                        "A direct chat left pending: the server could not say whether its inviter is a member; asking again later");
+                    return Handled::AskAgain;
+                }
+                Membership::NotJoined => {}
             }
             if wait {
                 None
@@ -531,12 +589,13 @@ async fn handle_invite(
     let Some(decision) = rejected else {
         info!(room_id = %room_id, inviter = ?inviter,
             "A direct chat left pending until the directory's first read");
-        return;
+        return Handled::Done;
     };
     warn!(room_id = %room_id, inviter = ?inviter, ?decision, "Rejecting invite");
     if let Err(error) = room.leave().await {
         warn!(room_id = %room_id, %error, "Failed to reject invite");
     }
+    Handled::Done
 }
 
 /// Auto-join invites allowed by `policy`; reject the rest.
@@ -1130,6 +1189,133 @@ mod tests {
         invite(&server, &client, "@mallory:example.org", false).await;
         wait_for(&server, "POST", "/leave", 1).await;
         assert_eq!(requests(&server, "POST", "/join/").await, 0);
+    }
+
+    // ── A direct chat from a member of `dm_rooms` ────────────────────────────
+
+    const HOUSE: &str = "!house:example.org";
+
+    /// The server's answer to "is Alice in the house now", switched by the test: `None` the
+    /// server cannot answer (503), else joined or not.
+    #[derive(Clone, Default)]
+    struct InTheHouse(Arc<std::sync::Mutex<Option<bool>>>);
+
+    impl InTheHouse {
+        fn set(&self, answer: Option<bool>) {
+            *self.0.lock().unwrap() = answer;
+        }
+    }
+
+    impl crate::testing::wiremock::Respond for InTheHouse {
+        fn respond(&self, _: &crate::testing::wiremock::Request) -> ResponseTemplate {
+            match *self.0.lock().unwrap() {
+                None => answer(503, "M_UNKNOWN", "Service unavailable"),
+                Some(true) => {
+                    ResponseTemplate::new(200).set_body_json(json!({"membership": "join"}))
+                }
+                Some(false) => {
+                    ResponseTemplate::new(200).set_body_json(json!({"membership": "leave"}))
+                }
+            }
+        }
+    }
+
+    /// The bot, whose house (`dm_rooms`) lets its members open direct chats, invited to one by
+    /// Alice while the server answers as `house` says. Its `/state` says the chat is private.
+    async fn direct_chat_from_a_member(house: &InTheHouse) -> (MatrixMockServer, Client) {
+        let mut p = policy(
+            UserAllowList::Only(HashSet::new()),
+            RoomAllowList::Only(HashSet::new()),
+        );
+        p.dm_rooms = Arc::new(vec![OwnedRoomId::try_from(HOUSE).unwrap()]);
+        let (server, client) = invited_bot(p).await;
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"/rooms/!house:example\.org/state/m\.room\.member/",
+            ))
+            .respond_with(house.clone())
+            .mount(server.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/!room:example\.org/state$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                state_event(
+                    "m.room.member",
+                    "@example:localhost",
+                    json!({"membership": "join"})
+                ),
+                state_event("m.room.member", ALICE, json!({"membership": "join"})),
+                state_event(
+                    "m.room.encryption",
+                    "",
+                    json!({"algorithm": "m.megolm.v1.aes-sha2"})
+                ),
+            ])))
+            .mount(server.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/.*/members$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": []})))
+            .mount(server.server())
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/account_data/m\.direct$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(server.server())
+            .await;
+        invite(&server, &client, ALICE, true).await;
+        (server, client)
+    }
+
+    /// Let `secs` pass for the bot's timers.
+    async fn pass(secs: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn a_direct_chat_from_a_member_is_joined_and_one_from_someone_else_rejected() {
+        let house = InTheHouse::default();
+        house.set(Some(true));
+        let (server, _client) = direct_chat_from_a_member(&house).await;
+        wait_for(&server, "POST", "/join/", 1).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(requests(&server, "POST", "/leave").await, 0);
+
+        house.set(Some(false));
+        let (server, _client) = direct_chat_from_a_member(&house).await;
+        wait_for(&server, "POST", "/leave", 1).await;
+        assert_eq!(requests(&server, "POST", "/join/").await, 0);
+    }
+
+    /// The server cannot say whether the inviter is in the house: the invite stays open (before:
+    /// rejected) and is asked about again later.
+    #[tokio::test]
+    async fn a_direct_chat_whose_inviter_the_server_cannot_say_anything_about_is_asked_about_again()
+    {
+        let house = InTheHouse::default();
+        let (server, client) = direct_chat_from_a_member(&house).await;
+        wait_for(&server, "GET", "/state/m.room.member/", 1).await;
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(requests(&server, "POST", "/leave").await, 0, "not rejected");
+        assert_eq!(requests(&server, "POST", "/join/").await, 0);
+        assert_eq!(
+            client
+                .get_room(room_id!("!room:example.org"))
+                .unwrap()
+                .state(),
+            RoomState::Invited
+        );
+
+        house.set(Some(true));
+        pass(31).await;
+        wait_for(&server, "POST", "/join/", 1).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(requests(&server, "POST", "/leave").await, 0);
     }
 
     // ── How a join ends, by the server's answer ──────────────────────────────
