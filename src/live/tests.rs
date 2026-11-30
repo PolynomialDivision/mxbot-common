@@ -75,6 +75,10 @@ struct Fake {
     seen: Arc<Mutex<Vec<Try>>>,
     reactions: Arc<Mutex<Vec<Held>>>,
     clock: Arc<AtomicU64>,
+    /// Edits are refused for good (403).
+    refuse_edits: Arc<AtomicBool>,
+    /// Reactions with this key are refused for good.
+    refuse_key: Arc<Mutex<Option<String>>>,
 }
 
 impl Fake {
@@ -85,6 +89,8 @@ impl Fake {
             seen: Arc::default(),
             reactions: Arc::default(),
             clock: Arc::new(AtomicU64::new(1_000)),
+            refuse_edits: Arc::default(),
+            refuse_key: Arc::default(),
         }
     }
 
@@ -193,6 +199,17 @@ impl Respond for Fake {
                         content,
                     )
                 };
+                let refused = (content["m.relates_to"]["rel_type"] == "m.replace"
+                    && self.refuse_edits.load(Ordering::SeqCst))
+                    || (kind == "m.reaction"
+                        && self.refuse_key.lock().unwrap().as_deref()
+                            == content["m.relates_to"]["key"].as_str());
+                if refused {
+                    content["_refused"] = Value::Bool(true);
+                    self.seen.lock().unwrap().push((room, kind, txn, content));
+                    return ResponseTemplate::new(403)
+                        .set_body_json(json!({"errcode": "M_FORBIDDEN", "error": "no"}));
+                }
                 if self.down.load(Ordering::SeqCst) {
                     content["_refused"] = Value::Bool(true);
                     self.seen.lock().unwrap().push((room, kind, txn, content));
@@ -259,6 +276,12 @@ struct Board {
     text: Arc<Mutex<String>>,
     events: Arc<Mutex<HashMap<(String, OwnedRoomId), OwnedEventId>>>,
     posted: Arc<AtomicU64>,
+    /// The buttons it shows (else ✅ ❌).
+    keys: Arc<Mutex<Option<Vec<String>>>>,
+    /// What it heard: (event, edit).
+    edited: Arc<Mutex<Vec<(String, String)>>>,
+    /// What it heard: (event, with all its buttons).
+    showing: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 impl Board {
@@ -298,7 +321,27 @@ impl Source for Board {
             Purpose::Post => format!("new: {text}"),
             Purpose::Edit => text,
         };
-        Some(View::new(Message::plain(text)).buttons(&["✅", "❌"]))
+        let keys = self
+            .keys
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| vec!["✅".to_owned(), "❌".to_owned()]);
+        Some(View::new(Message::plain(text)).buttons(&keys))
+    }
+
+    async fn edited(&self, _id: &str, _room: &RoomId, event: &EventId, edit: &EventId) {
+        self.edited
+            .lock()
+            .unwrap()
+            .push((event.to_string(), edit.to_string()));
+    }
+
+    async fn showing(&self, _id: &str, _room: &RoomId, event: &EventId, complete: bool) {
+        self.showing
+            .lock()
+            .unwrap()
+            .push((event.to_string(), complete));
     }
 
     async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
@@ -816,4 +859,176 @@ async fn consume_takes_a_tap_away_only_with_the_power_to_redact_and_once() {
         ["$tap:example.org"],
         "one redaction, one transaction"
     );
+}
+
+// ── Posting with the bot's own key, hearing what was shown, reading buttons back, a refused
+// edit, what the bot says a message shows ────────────────────────────────────────────────
+
+impl Board {
+    fn shows_buttons(&self, keys: &[&str]) {
+        *self.keys.lock().unwrap() = Some(keys.iter().map(|k| k.to_string()).collect());
+    }
+
+    fn heard_showing(&self) -> Vec<(String, bool)> {
+        std::mem::take(&mut *self.showing.lock().unwrap())
+    }
+}
+
+impl Fake {
+    /// The transaction IDs of what the server took, by type.
+    fn txns(&self, kind: &str) -> Vec<String> {
+        let mut txns = Vec::new();
+        for (_, k, txn, content) in self.seen.lock().unwrap().iter() {
+            if k == kind && content.get("_refused").is_none() && !txns.contains(txn) {
+                txns.push(txn.clone());
+            }
+        }
+        txns
+    }
+}
+
+#[tokio::test]
+async fn a_post_goes_with_the_key_it_is_given_and_the_bot_hears_when_it_shows_with_all_its_buttons()
+{
+    let s = setup().await;
+    let live = s.live().await;
+    s.board.says("one");
+    let key = SendKey::stored("row-txn");
+    assert!(live
+        .show_as("screen", room(A), Show::default().keyed(key.clone()))
+        .await
+        .unwrap());
+    assert_eq!(s.fake.txns("m.room.message"), ["row-txn"]);
+    assert_eq!(
+        s.fake.txns("m.reaction"),
+        ["row-txn-buttons-0", "row-txn-buttons-1"]
+    );
+    let event = s.board.event("screen", A).unwrap();
+    assert_eq!(s.board.heard_showing(), [(event.to_string(), true)]);
+
+    // the bot's row tried again after a restart that cut it off: the same event, no second
+    // post, no second button
+    let live = s.live().await;
+    assert!(live
+        .show_as("screen", room(A), Show::anew(false).keyed(key))
+        .await
+        .unwrap());
+    assert_eq!(s.fake.posts(), ["new: one"]);
+    assert_eq!(s.fake.buttons().len(), 2);
+    assert_eq!(
+        s.board.posted.load(Ordering::SeqCst),
+        2,
+        "told again: the same event"
+    );
+    assert_eq!(s.board.event("screen", A).unwrap(), event);
+    assert_eq!(s.board.heard_showing(), [(event.to_string(), true)]);
+
+    // a button the server refuses: shown, not with all its buttons
+    *s.fake.refuse_key.lock().unwrap() = Some("❌".to_owned());
+    assert!(live
+        .show_as("other", room(A), Show::default())
+        .await
+        .unwrap());
+    let other = s.board.event("other", A).unwrap();
+    assert_eq!(s.board.heard_showing(), [(other.to_string(), false)]);
+    // while the server is away it is not out
+    s.fake.down(true);
+    s.board.says("two");
+    assert!(!live
+        .show_as("third", room(A), Show::default())
+        .await
+        .unwrap());
+    assert!(s.board.heard_showing().is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_tells_its_event_and_reads_the_buttons_back_from_the_server_after_a_restart() {
+    let s = setup().await;
+    let live = s.live().await.reading_buttons_back();
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    let event = s.board.event("card:1", A).unwrap();
+    s.board.heard_showing();
+    // after a restart: other buttons and text; what is under the message is read back
+    let live = s.live().await.reading_buttons_back();
+    s.board.says("two");
+    s.board.shows_buttons(&["✅", "🔁"]);
+    assert!(live
+        .show_as("card:1", room(A), Show::default())
+        .await
+        .unwrap());
+    let edits = s.fake.edits();
+    assert_eq!(edits.len(), 1);
+    let edit = format!("$ev-{}", s.fake.txns("m.room.message")[1]);
+    assert_eq!(*s.board.edited.lock().unwrap(), [(event.to_string(), edit)]);
+    let buttons: Vec<String> = s
+        .fake
+        .reactions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.target == event.as_str())
+        .map(|r| r.key.clone())
+        .collect();
+    assert_eq!(buttons, ["✅", "🔁"], "❌ taken away, 🔁 added after ✅");
+    assert_eq!(s.board.heard_showing(), [(event.to_string(), true)]);
+    // the same again: nothing sent, still shown
+    let sent = s.fake.seen.lock().unwrap().len();
+    live.show("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.seen.lock().unwrap().len(), sent);
+    assert_eq!(s.board.heard_showing(), [(event.to_string(), true)]);
+}
+
+#[tokio::test]
+async fn an_edit_refused_for_good_is_posted_anew() {
+    let s = setup().await;
+    let live = s.live().await.reposting_refused_edits();
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    let first = s.board.event("card:1", A).unwrap();
+    s.fake.refuse_edits.store(true, Ordering::SeqCst);
+    s.board.says("two");
+    assert!(live
+        .show_as("card:1", room(A), Show::default())
+        .await
+        .unwrap());
+    assert_eq!(s.fake.posts(), ["new: one", "new: two"]);
+    let second = s.board.event("card:1", A).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(s.fake.buttons().len(), 4, "the new one has its buttons");
+    // without it, the edit is given up
+    let s = setup().await;
+    let live = s.live().await;
+    live.show("card:1", room(A)).await.unwrap();
+    s.fake.refuse_edits.store(true, Ordering::SeqCst);
+    s.board.says("two");
+    assert!(!live
+        .show_as("card:1", room(A), Show::default())
+        .await
+        .unwrap());
+    assert_eq!(s.fake.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_message_the_bot_says_it_shows_is_not_edited_to_the_same_text_after_a_restart() {
+    let s = setup().await;
+    let live = s.live().await;
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    live.update("card:1", room(A)).await.unwrap();
+    assert_eq!(
+        s.fake.edits().len(),
+        1,
+        "the edit text differs from the post's"
+    );
+    let event = s.board.event("card:1", A).unwrap();
+    // after a restart the bot says what it shows: the same text is no edit
+    let live = s.live().await;
+    live.know_shown(room(A), &event, &Message::plain("one"));
+    live.update("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.edits().len(), 1);
+    // without it, the first edit goes
+    let live = s.live().await;
+    live.update("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.edits().len(), 2);
 }

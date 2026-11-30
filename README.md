@@ -254,9 +254,23 @@ redacts the old one once the new one is out, if asked). `live.reconcile()` (at a
 wanted): what each message shows on the server is compared with what it should show, edited
 where it differs, and the gone ones are returned. What `Live` knows of the buttons under a
 message is in memory: after a restart it leaves them as they are until the bot tells it
-(`live.know_buttons(..)`, from what `Source::buttons_placed` handed it) or posts anew. A bot
-with an outbox of its own delivers through its own `Sender`, which hands the rows
-`Live::owns` to `Live` (a `Sender` too).
+(`live.know_buttons(..)`, from what `Source::buttons_placed` handed it) or posts anew;
+`.reading_buttons_back()` reads them from the server before they are brought in line. Likewise
+the text: `live.know_shown(room, event, &message)` from a bot that keeps what a message shows,
+so the same text is no edit after a restart either.
+
+```rust
+// a post with the transaction ID of the bot's own outbox row; whether it went out
+let out = live.show_as("screen", &room, live::Show::anew(false).keyed(row.send_key())).await?;
+```
+
+The bot hears `Source::posted`, `Source::edited` (the edit's event) and
+`Source::buttons_placed`, and `Source::showing(.., complete)` once a message shows what it
+rendered (`complete`: with all its buttons). `.reposting_refused_edits()` posts a message anew
+when the server refuses its edit for good. `Live` delivers every row of its outbox itself, so
+its outbox holds its rows only; for messages the bot shows again from its own state after a
+start, `outbox::memory::MemoryStore` keeps nothing on disk (with `Policy::forget_done`, nothing
+of a done row either).
 
 ## Scheduled posts (feature `schedule`)
 
@@ -515,6 +529,14 @@ if outbox.group_done("notice:7").await? { outbox.remove_group("notice:7").await?
   `Change::TooLate` with the row. A `Sender` answering `Sent::NotNeeded` cancels it too
   (`Round::cancelled`).
 * Groups (`Outgoing::group`): `group_done`, then `remove_group` drops its rows at once.
+* `Policy::forget_done`: a row that is done is removed at the end of the round (a follow-up
+  still to do keeps it), for a bot that keeps nothing of what it sent where.
+* A redaction (`Outgoing::redaction(key, &room, &event, reason)`) stands alone: it does not
+  wait for its room's rows nor they for it; it is tried again after any failure, a refusal
+  too, as long as the policy lets it, and is cancelled when the server says the event is not
+  there.
+* Stores: `json::JsonStore` (a file), `sqlite::SqliteStore` (a table of the bot's database),
+  `memory::MemoryStore` (nothing on disk; lost with a restart).
 * A follow-up (`Outgoing::follow_up`): `Sender::after_send` right after the send, before the
   next row of the room; returning `true` acknowledges it (`ack`). The row keeps its `meta`
   until then; a step a stop cut off is done by the first round after the restart.
