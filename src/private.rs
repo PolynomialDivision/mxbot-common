@@ -46,7 +46,7 @@ use tokio::time::Instant;
 
 mod chats;
 
-pub use chats::{Book, Chats, Found, Joined, Kept, Opened};
+pub use chats::{Book, Chats, Found, Joined, Kept, NoBook, Opened};
 
 /// Room versions the fleet has tested for new private chats, best first.
 pub const PREFERRED_ROOM_VERSIONS: [RoomVersionId; 3] =
@@ -1337,6 +1337,65 @@ mod tests {
         assert_eq!(
             book.kept(USER).map(|k| k.room),
             Some(room.room_id().to_owned())
+        );
+    }
+
+    /// A bot that keeps no chats: their direct chat when it is private, nothing while the
+    /// server cannot say, else a new one (and nothing it keeps or greets).
+    #[tokio::test]
+    async fn a_bot_that_keeps_no_chats_takes_their_direct_chat_or_opens_one() {
+        let state = Arc::new(Mutex::new(
+            ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+        ));
+        let answer = state.clone();
+        let (server, client, room) =
+            private_chat(ResponseTemplate::new(200).set_body_json(json!([]))).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/[^/]+/state$"))
+            .respond_with(move |_: &wiremock::Request| answer.lock().unwrap().clone())
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_custom_global_account_data(json!({
+                    "type": "m.direct", "content": {USER: [room.room_id()]},
+                }));
+            })
+            .await;
+        answers_create_and_invite(&server).await;
+        let chats = Chats::new(client.clone(), Verdicts::new(), NoBook).finding_direct_chats();
+        assert!(matches!(
+            chats.open(&user()).await.unwrap(),
+            Opened::Existing(r) if r.room_id() == room.room_id()
+        ));
+        assert_eq!(requests(&server, "POST", "/createRoom").await, 0);
+
+        *state.lock().unwrap() = ResponseTemplate::new(502);
+        chats.privacy().forget(room.room_id());
+        assert!(matches!(chats.open(&user()).await.unwrap(), Opened::Unsure));
+        assert_eq!(requests(&server, "POST", "/createRoom").await, 0);
+
+        // the server shows a third person in it: a new chat
+        let mut crowded = chat_state("@example:localhost");
+        crowded.as_array_mut().unwrap().push(json!(
+            {"type": "m.room.member", "state_key": THIRD, "sender": THIRD,
+             "content": {"membership": "join"}, "event_id": "$m3", "origin_server_ts": 0}
+        ));
+        *state.lock().unwrap() = ResponseTemplate::new(200).set_body_json(crowded);
+        assert!(matches!(
+            chats.open(&user()).await.unwrap(),
+            Opened::Created(r) if r.room_id() == "!new:example.org"
+        ));
+        assert_eq!(requests(&server, "POST", "/invite").await, 0);
+        assert_eq!(chats.owner(room.room_id()).await.unwrap(), None);
+        assert_eq!(
+            chats
+                .joined(&room, &joining(user(), Some(MembershipState::Invite)))
+                .await
+                .unwrap(),
+            Joined::Nothing
         );
     }
 

@@ -479,8 +479,10 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   again to the kept one, else `create` a new one; nothing while the server
   cannot say: `Opened::Unsure`), `adopt` (a chat they opened, kept as theirs if
   private), `joined` (a member event: `Joined::Greet` when they joined their
-  chat, it is private and the book says greet). Who may write to the bot stays
-  the bot's decision, before it asks the register; what it says, too.
+  chat, it is private and the book says greet). A bot that keeps no chats
+  takes `NoBook` with `finding_direct_chats`: their private direct chat, else a
+  new one. Who may write to the bot stays the bot's decision, before it asks
+  the register; what it says, too.
 
   ```rust
   match bot.privacy().of(&room, &user).await {

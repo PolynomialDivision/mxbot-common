@@ -253,6 +253,42 @@ impl Homeserver {
         })
         .await;
     }
+
+    /// What the server says about `room` from now on, ahead of other answers: its `/state` is
+    /// the bot and `user` joined and the room encrypted (a private chat:
+    /// [`crate::private::judge_state`]); while the switch it returns is set away, a 502 (the
+    /// server cannot say).
+    pub async fn private_state(&self, room: &RoomId, user: &UserId) -> Away {
+        let away = Away::default();
+        let switch = away.clone();
+        let member = |who: &str| {
+            json!({"type": "m.room.member", "state_key": who, "sender": who,
+                   "content": {"membership": "join"}, "event_id": format!("$member-{who}"),
+                   "origin_server_ts": 0})
+        };
+        let state = json!([
+            member(BOT_USER),
+            member(user.as_str()),
+            {"type": "m.room.encryption", "state_key": "", "sender": BOT_USER,
+             "content": {"algorithm": "m.megolm.v1.aes-sha2"}, "event_id": "$encryption",
+             "origin_server_ts": 0},
+        ]);
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/_matrix/client/v3/rooms/{room}/state"
+            )))
+            .respond_with(move |_: &wiremock::Request| {
+                if switch.is_away() {
+                    ResponseTemplate::new(502)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(state.clone())
+                }
+            })
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+        away
+    }
 }
 
 /// One sync of `client` answered with what `build` puts in, ahead of every other answer, under
@@ -513,6 +549,10 @@ impl Away {
     /// Away (`true`) or back.
     pub fn set(&self, away: bool) {
         self.0.store(away, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_away(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

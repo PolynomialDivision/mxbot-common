@@ -45,6 +45,26 @@ pub trait Book: Send + Sync {
     fn joined(&self, user: &UserId, room: &RoomId) -> impl Future<Output = Result<bool>> + Send;
 }
 
+/// The book of a bot that keeps no chats: it finds them among the person's direct chats
+/// ([`Chats::finding_direct_chats`]) and opens a new one where none is private.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoBook;
+
+impl Book for NoBook {
+    async fn chat_of(&self, _: &UserId) -> Result<Option<Kept>> {
+        Ok(None)
+    }
+    async fn owner_of(&self, _: &RoomId) -> Result<Option<OwnedUserId>> {
+        Ok(None)
+    }
+    async fn keep(&self, _: &UserId, _: &RoomId) -> Result<()> {
+        Ok(())
+    }
+    async fn joined(&self, _: &UserId, _: &RoomId) -> Result<bool> {
+        Ok(false)
+    }
+}
+
 /// A chat a bot keeps for someone ([`Book::chat_of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
