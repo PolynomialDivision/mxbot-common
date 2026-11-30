@@ -416,7 +416,8 @@ pub enum Outcome {
     RetryIn(Duration),
     /// Nothing to do yet, and that may change (an empty day whose source may still fill
     /// in): looked at again after this long while the window lasts. Not recorded, not a
-    /// failure: the window ending on it gives nothing up.
+    /// failure: the window ending on it gives nothing up. Planned, not late: meanwhile the
+    /// status file shows the next slot as due, not this one.
     NothingYet(Duration),
 }
 
@@ -612,7 +613,8 @@ impl Job {
 
     /// While `busy` says so (a game is running), a due slot waits: it is not recorded, asked
     /// again after `recheck`, and runs when the bot is free within its window; after the
-    /// window it is not run.
+    /// window it is not run. Meanwhile it stays due in the status file: it has not run, and a
+    /// bot busy for longer than a short window is stuck.
     pub fn wait_while(
         mut self,
         busy: impl Fn() -> bool + Send + Sync + 'static,
@@ -698,7 +700,7 @@ pub struct Runner {
     /// The next slot last logged.
     announced: Option<DateTime<Utc>>,
     disabled: bool,
-    /// When the next slot (or the one being retried) is due; `None` while the job is off.
+    /// [`Runner::due`].
     due: Option<DateTime<Utc>>,
     /// What the work of the last round did, for [`Runner::poll`].
     ran: Option<(Slot, Outcome)>,
@@ -714,7 +716,8 @@ pub struct Polled {
     /// When the job wants its next round: the next slot, a retry, or now (a run happened and
     /// the job plans again); `None` while it is off.
     pub wake: Option<DateTime<Utc>>,
-    /// When the next slot (or the one being retried) is due, for the status file.
+    /// When the next slot (or the one being retried) is due, for the status file
+    /// ([`Runner::due`]).
     pub due: Option<DateTime<Utc>>,
 }
 
@@ -743,8 +746,10 @@ impl Runner {
         self
     }
 
-    /// When the next slot (or the one being retried) is due; `None` while the job is off or
-    /// before the first round.
+    /// When the next slot is due, or the one being retried after a failure or waiting for the
+    /// bot to be free ([`Job::wait_while`]); a slot looked at again because there was nothing
+    /// yet ([`Outcome::NothingYet`]) or because it was handled ([`Job::look_again_every`])
+    /// does not count. `None` while the job is off or before the first round.
     pub fn due(&self) -> Option<DateTime<Utc>> {
         self.due
     }
@@ -819,7 +824,7 @@ impl Runner {
             Some(slot) if self.handled.as_ref() != Some(&slot) || self.looks_again(now) => {
                 if let Some(again) = self.again {
                     if again.period == slot.period && again.not_before > now {
-                        self.due_at(slot.at);
+                        self.due_at(if again.failed { slot.at } else { next.at });
                         return Some(again.not_before.min(next.at));
                     }
                     if again.period != slot.period {
@@ -857,8 +862,10 @@ impl Runner {
                         self.waiting = None;
                         let at = slot.at;
                         self.execute(ledger, now, slot, work).await;
-                        // to be looked at again: still due; handled: the next slot is
-                        self.due_at(if self.again.is_some() { at } else { next.at });
+                        // failed, to be tried again: still due; handled, or nothing yet
+                        // (planned, not late): the next slot is
+                        let failed = self.again.is_some_and(|again| again.failed);
+                        self.due_at(if failed { at } else { next.at });
                         return Some(now);
                     }
                     Err(error) => {
@@ -2400,6 +2407,92 @@ mod tests {
             .await;
         assert_eq!(work.ran().len(), 2);
         assert_eq!(ledger.recorded("reminder").as_deref(), Some("2026-11-30"));
+    }
+
+    /// "Nothing yet" is planned, not late: the status file shows the next slot while such a
+    /// slot is looked at again, the round counts as healthy, and the window ending on it is no
+    /// give-up and no failure (a day without a collection the next day).
+    #[tokio::test]
+    async fn a_slot_with_nothing_yet_shows_the_next_slot_and_counts_as_healthy() {
+        use crate::supervise::{report, snapshot, Outcome as Round};
+        let name = "schedule nothing yet due under test";
+        let status = || {
+            snapshot()
+                .into_iter()
+                .find(|t| t.name == name)
+                .expect("listed")
+        };
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let quarter = Duration::from_secs(15 * 60);
+        let mut runner = Runner::new(
+            Job::new("reminder", BERLIN, Delivery::AtLeastOnce, HOUR, || {
+                Some(Rule::daily(hm(18, 0)))
+            })
+            .until_day_end(),
+        )
+        .report_to(report(name));
+        let work = Work::new(&[Outcome::NothingYet(quarter); 3]);
+        let tomorrow = Some(utc("2026-12-01T17:00:00Z"));
+
+        // 18:00 (17:00 UTC): nothing yet. Tomorrow's slot shown, looked at again at 18:15.
+        work.round(&mut runner, &ledger, "2026-11-30T17:00:00Z")
+            .await;
+        assert_eq!(runner.due(), tomorrow);
+        let t = status();
+        assert_eq!(t.next_due, tomorrow.map(Into::into));
+        assert_eq!(
+            (t.last_outcome, t.consecutive_failures),
+            (Some(Round::Idle), 0)
+        );
+        // Between the looks, and at the next look: still tomorrow's.
+        let wake = work
+            .round(&mut runner, &ledger, "2026-11-30T17:05:00Z")
+            .await;
+        assert_eq!(wake, Some(utc("2026-11-30T17:15:00Z")));
+        assert_eq!(status().next_due, tomorrow.map(Into::into));
+        work.round(&mut runner, &ledger, "2026-11-30T17:15:00Z")
+            .await;
+        assert_eq!(status().next_due, tomorrow.map(Into::into));
+        // A poll sees the same.
+        let mut polled = Runner::new(
+            Job::new("reminder", BERLIN, Delivery::AtLeastOnce, HOUR, || {
+                Some(Rule::daily(hm(18, 0)))
+            })
+            .until_day_end(),
+        );
+        let mut nothing = |_: Slot| async { Outcome::NothingYet(SECOND) };
+        let (empty, _empty_dir) = open_ledger(false, None).await;
+        let poll = polled
+            .poll(&empty, utc("2026-11-30T17:00:00Z"), &mut nothing)
+            .await;
+        assert_eq!(poll.due, tomorrow);
+
+        // The day ends with nothing: no give-up, no failure; tomorrow's still shown.
+        work.round(&mut runner, &ledger, "2026-11-30T23:00:00Z")
+            .await;
+        let t = status();
+        assert_eq!(work.ran().len(), 2);
+        assert_eq!((t.idle_total, t.failed_total, t.gave_up_total), (2, 0, 0));
+        assert_eq!(t.last_outcome, Some(Round::Idle));
+        assert_eq!(t.next_due, tomorrow.map(Into::into));
+    }
+
+    /// A slot that waits for the bot to be free has not run: it stays due (its window is
+    /// minutes; a bot busy past it is stuck, and the alert says so).
+    #[tokio::test]
+    async fn a_slot_waiting_for_the_bot_stays_due() {
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let mut runner = Runner::new(
+            Job::new("game", BERLIN, Delivery::AtMostOnce, HOUR, || {
+                Some(Rule::daily(hm(9, 0)))
+            })
+            .wait_while(|| true, Duration::from_secs(60)),
+        );
+        let work = Work::new(&[]);
+        work.round(&mut runner, &ledger, "2026-11-30T08:10:00Z")
+            .await;
+        assert!(work.ran().is_empty());
+        assert_eq!(runner.due(), Some(utc("2026-11-30T08:00:00Z")));
     }
 
     #[tokio::test]
