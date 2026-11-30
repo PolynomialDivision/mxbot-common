@@ -425,7 +425,7 @@ async fn accept_private_dm(client: &Client, room: &Room, user: &UserId) {
     }
     match crate::private::private_dm_state(client, room_id, user).await {
         Privacy::Private => {}
-        Privacy::NotPrivate => {
+        Privacy::NotPrivate(_) => {
             warn!(room_id = %room_id, inviter = %user, "Direct chat is not private; leaving");
             if let Err(error) = room.leave().await {
                 warn!(room_id = %room_id, %error, "Failed to leave a non-private chat");

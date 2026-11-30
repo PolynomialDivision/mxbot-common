@@ -154,10 +154,34 @@ async fn create_room_rate_limited(
     }
 }
 
-/// Whether the room state `events` (as served by `/state`) describe a
-/// private chat of exactly `bot` and `user`, both joined, nobody else
-/// joined, invited or knocking, and end-to-end encrypted.
+/// Whether the room state `events` (as served by `/state`) describe a private chat of exactly
+/// `bot` and `user` ([`judge_state`]).
 pub fn is_private_state(events: &[Value], bot: &str, user: &str) -> bool {
+    judge_state(events, bot, user).is_ok()
+}
+
+/// Why a chat is not private ([`judge_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Someone besides the bot and the user is joined, invited or knocking, or the bot itself
+    /// is not joined.
+    Others,
+    /// The user is not joined (only invited, gone, never there).
+    NotJoined,
+    /// Someone could come in without the bot's invitation: the join rule is not `invite`.
+    JoinRule,
+    /// Not end-to-end encrypted.
+    Unencrypted,
+    /// The server would not show the room's state.
+    Refused,
+}
+
+/// The one definition of a private chat, for the room state `events` (as served by
+/// `/state`): `bot` and `user` are both joined, nobody else is joined, invited or knocking,
+/// the join rule is `invite` (no `m.room.join_rules` event means `invite`, as in the
+/// server's auth rules), and the room is encrypted with Megolm. The first thing that is
+/// not so, in this order.
+pub fn judge_state(events: &[Value], bot: &str, user: &str) -> Result<(), Why> {
     let active: Vec<&Value> = events
         .iter()
         .filter(|e| e["type"] == "m.room.member")
@@ -168,31 +192,59 @@ pub fn is_private_state(events: &[Value], bot: &str, user: &str) -> bool {
             )
         })
         .collect();
-    bot != user
-        && active.len() == 2
-        && [bot, user].iter().all(|id| {
-            active
-                .iter()
-                .any(|e| e["state_key"] == *id && e["content"]["membership"] == "join")
-        })
-        && events.iter().any(|e| {
-            e["type"] == "m.room.encryption" && e["content"]["algorithm"] == "m.megolm.v1.aes-sha2"
-        })
+    let joined = |id: &str| {
+        active
+            .iter()
+            .any(|e| e["state_key"] == *id && e["content"]["membership"] == "join")
+    };
+    if bot == user
+        || active
+            .iter()
+            .any(|e| e["state_key"] != *bot && e["state_key"] != *user)
+        || !joined(bot)
+    {
+        return Err(Why::Others);
+    }
+    if !joined(user) {
+        return Err(Why::NotJoined);
+    }
+    let rule = events
+        .iter()
+        .find(|e| e["type"] == "m.room.join_rules" && e["state_key"] == "")
+        .map(|e| e["content"]["join_rule"].as_str());
+    if !matches!(rule, None | Some(Some("invite"))) {
+        return Err(Why::JoinRule);
+    }
+    if !events
+        .iter()
+        .any(|e| e["type"] == "m.room.encryption" && e["content"]["algorithm"] == MEGOLM)
+    {
+        return Err(Why::Unencrypted);
+    }
+    Ok(())
 }
+
+const MEGOLM: &str = "m.megolm.v1.aes-sha2";
 
 /// What the server says about a chat that should be private ([`private_dm_state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Privacy {
-    /// Exactly the bot and the user, both joined, encrypted.
+    /// Private ([`judge_state`]).
     Private,
     /// The server answered, and it is not (or refused to show its state).
-    NotPrivate,
+    NotPrivate(Why),
     /// No answer it could not get over (none at all, 429, a 5xx of an overload): ask again later.
     Unknown,
 }
 
-/// [`is_private_state`] for `room_id`, from the server's current state, telling "not
-/// private" apart from "the server did not answer".
+impl Privacy {
+    pub fn is_private(self) -> bool {
+        self == Privacy::Private
+    }
+}
+
+/// [`judge_state`] for `room_id`, from the server's current state, telling "not private"
+/// apart from "the server did not answer".
 pub async fn private_dm_state(client: &Client, room_id: &RoomId, user: &UserId) -> Privacy {
     let Some(bot) = client.user_id() else {
         return Privacy::Unknown;
@@ -203,17 +255,16 @@ pub async fn private_dm_state(client: &Client, room_id: &RoomId, user: &UserId) 
     {
         Ok(response) => response,
         Err(error) if no_answer(&error) => return Privacy::Unknown,
-        Err(_) => return Privacy::NotPrivate,
+        Err(_) => return Privacy::NotPrivate(Why::Refused),
     };
     let events: Vec<Value> = response
         .room_state
         .iter()
         .filter_map(|e| e.deserialize_as::<Value>().ok())
         .collect();
-    if is_private_state(&events, bot.as_str(), user.as_str()) {
-        Privacy::Private
-    } else {
-        Privacy::NotPrivate
+    match judge_state(&events, bot.as_str(), user.as_str()) {
+        Ok(()) => Privacy::Private,
+        Err(why) => Privacy::NotPrivate(why),
     }
 }
 
@@ -312,6 +363,52 @@ mod tests {
         // No encryption.
         events.pop();
         assert!(!is_private_state(&events, "@bot:x", "@a:x"));
+    }
+
+    fn join_rule(rule: &str) -> Value {
+        json!({"type":"m.room.join_rules", "state_key":"", "content":{"join_rule":rule}})
+    }
+
+    #[test]
+    fn a_chat_anyone_may_come_into_without_an_invite_is_not_private() {
+        let events = |rule: Option<&str>| {
+            let mut events = vec![
+                member("@bot:x", "join"),
+                member("@a:x", "join"),
+                json!({"type":"m.room.encryption","content":{"algorithm":"m.megolm.v1.aes-sha2"}}),
+            ];
+            events.extend(rule.map(join_rule));
+            events
+        };
+        // no join rule is `invite` (the server's auth rules say so)
+        assert!(is_private_state(&events(None), "@bot:x", "@a:x"));
+        assert!(is_private_state(&events(Some("invite")), "@bot:x", "@a:x"));
+        for rule in ["public", "knock", "restricted", "knock_restricted", "private", "x"] {
+            assert!(
+                !is_private_state(&events(Some(rule)), "@bot:x", "@a:x"),
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn why_a_chat_is_not_private() {
+        let enc = json!({"type":"m.room.encryption","content":{"algorithm":"m.megolm.v1.aes-sha2"}});
+        let two = vec![member("@bot:x", "join"), member("@a:x", "join")];
+        assert_eq!(judge_state(&two, "@bot:x", "@a:x"), Err(Why::Unencrypted));
+        let mut chat = two.clone();
+        chat.push(enc.clone());
+        assert_eq!(judge_state(&chat, "@bot:x", "@a:x"), Ok(()));
+        chat.push(join_rule("public"));
+        assert_eq!(judge_state(&chat, "@bot:x", "@a:x"), Err(Why::JoinRule));
+        // someone else outweighs the rest
+        let mut crowded = vec![member("@third:x", "invite"), member("@bot:x", "join")];
+        crowded.push(member("@a:x", "invite"));
+        assert_eq!(judge_state(&crowded, "@bot:x", "@a:x"), Err(Why::Others));
+        let invited = vec![member("@bot:x", "join"), member("@a:x", "invite"), enc.clone()];
+        assert_eq!(judge_state(&invited, "@bot:x", "@a:x"), Err(Why::NotJoined));
+        let without_bot = vec![member("@bot:x", "leave"), member("@a:x", "join"), enc];
+        assert_eq!(judge_state(&without_bot, "@bot:x", "@a:x"), Err(Why::Others));
     }
 
     fn capability(available: &[(&str, RoomVersionStability)]) -> RoomVersionsCapability {
