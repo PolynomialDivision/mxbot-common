@@ -459,6 +459,32 @@ async fn a_post_due_while_the_homeserver_restarts_arrives_once_after_it_also_aft
 }
 
 #[tokio::test]
+async fn a_waiting_post_of_a_message_the_bot_has_meanwhile_is_not_posted_twice() {
+    let s = setup().await;
+    s.fake.down(true);
+    let live = s.live().await;
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    // an older image (a rollback) posted it meanwhile and keeps it
+    s.board.keeps("card:1", A, "$by-the-old-image:example.org");
+    s.fake.down(false);
+    live.deliver().await.unwrap();
+    assert_eq!(s.fake.posts(), Vec::<String>::new());
+    // and a room the bot is not in is not edited
+    s.board
+        .keeps("card:1", "!left:example.org", "$gone:example.org");
+    live.update_everywhere("card:1").await.unwrap();
+    assert!(s.fake.taken().iter().all(|(r, _, _)| r == A));
+    assert!(live
+        .outbox()
+        .rows()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.state != State::Failed));
+}
+
+#[tokio::test]
 async fn an_edit_never_overtakes_the_one_before_it() {
     let s = setup().await;
     let live = s.live().await;

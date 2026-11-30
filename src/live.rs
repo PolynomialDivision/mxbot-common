@@ -268,6 +268,7 @@ impl<R: Source, S: Store> Live<R, S> {
             false => None,
         };
         let mut meta = meta(id, Purpose::Post);
+        meta["anew"] = Value::Bool(true);
         if let Some(old) = &old {
             meta["replaces"] = Value::from(old.to_string());
         }
@@ -286,10 +287,11 @@ impl<R: Source, S: Store> Live<R, S> {
         self.deliver().await.map(drop)
     }
 
-    /// [`Self::update`] of `id` in every room it is shown in.
+    /// [`Self::update`] of `id` in every room it is shown in that the bot is in.
     pub async fn update_everywhere(&self, id: &str) -> Result<()> {
         for shown in self.inner.source.shown().await {
-            if shown.id == id {
+            // a room the bot left: nothing to edit there
+            if shown.id == id && self.joined(&shown.room).is_some() {
                 self.queue_edit(id, &shown.room).await?;
             }
         }
@@ -476,6 +478,13 @@ impl<R: Source, S: Store> Live<R, S> {
     }
 
     async fn send_post(&self, room: &Room, row: &Row, id: &str, retry: Retry) -> Sent {
+        // the bot has it already (posted by an earlier image while this row waited): edited,
+        // not posted twice; posted anew on purpose only by show_anew
+        if row.meta["anew"] != Value::Bool(true)
+            && self.event_of(id, room.room_id()).await.is_some()
+        {
+            return Sent::NotNeeded;
+        }
         let Some(view) = self
             .inner
             .source
