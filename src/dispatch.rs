@@ -299,6 +299,8 @@ struct Options {
     max_age: HashMap<Kind, Duration>,
     /// Commands of the table, by name, with an age of their own.
     max_age_of: HashMap<&'static str, Duration>,
+    /// Kinds whose events a recovery read back are not held to their age.
+    recovered_at_any_age: HashSet<Kind>,
     console: bool,
     recover_messages: Option<Duration>,
     /// Messages and edits that first reach the bot later than this after they were sent are
@@ -350,6 +352,7 @@ impl InboundBuilder {
                 always_encrypted: None,
                 max_age: HashMap::new(),
                 max_age_of: HashMap::new(),
+                recovered_at_any_age: HashSet::new(),
                 console: true,
                 recover_messages: None,
                 catch_up: None,
@@ -414,6 +417,14 @@ impl InboundBuilder {
     /// while the bot was away).
     pub fn max_age_of(mut self, name: &'static str, age: Duration) -> Self {
         self.options.max_age_of.insert(name, age);
+        self
+    }
+
+    /// Events of `kind` that a recovery reads back ([`Origin::Recovered`]) count at any age;
+    /// [`Self::max_age`] holds for the rest. For taps on messages the bot tracks
+    /// ([`Self::recover_reactions`]): their buttons still count, however long the bot was away.
+    pub fn recovered_at_any_age(mut self, kind: Kind) -> Self {
+        self.options.recovered_at_any_age.insert(kind);
         self
     }
 
@@ -1212,6 +1223,10 @@ impl Core {
         if let Some(max) = own_age
             .or_else(|| self.options.max_age.get(&kind))
             .filter(|_| event.origin != Origin::Requested)
+            .filter(|_| {
+                !(event.origin == Origin::Recovered
+                    && self.options.recovered_at_any_age.contains(&kind))
+            })
         {
             let sent = event.sent_at.to_system_time().unwrap_or(UNIX_EPOCH);
             if self.now().duration_since(sent).unwrap_or_default() > *max {

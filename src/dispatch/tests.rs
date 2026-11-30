@@ -10,7 +10,7 @@ use matrix_sdk::{
     deserialized_responses::TimelineEvent,
     ruma::{
         event_id, events::AnySyncTimelineEvent, owned_event_id, room_id, serde::Raw, user_id,
-        OwnedEventId, RoomId,
+        EventId, OwnedEventId, RoomId,
     },
     test_utils::mocks::{RoomMessagesResponseTemplate, RoomRelationsResponseTemplate},
     Client,
@@ -1004,6 +1004,73 @@ async fn the_tracked_messages_are_asked_for_when_a_gap_comes_from_the_bots_state
     )
     .await;
     assert_eq!(counted.lines(), ["$tap ✅"]);
+}
+
+#[tokio::test]
+async fn a_tap_read_back_may_be_older_than_the_live_ones_where_the_bot_says_so() {
+    for any_age in [false, true] {
+        let setup = setup().await;
+        let counted = Seen::default();
+        let alert: OwnedEventId = owned_event_id!("$alert");
+        let tracked = alert.clone();
+        let mut builder = setup
+            .builder()
+            .ledger_started(SystemTime::now() - Duration::from_secs(3 * 3600))
+            .max_age(Kind::Reaction, Duration::from_secs(15 * 60));
+        if any_age {
+            builder = builder.recovered_at_any_age(Kind::Reaction);
+        }
+        let inbound = builder
+            .recover_reactions(move |_| {
+                let tracked = tracked.clone();
+                async move { vec![tracked] }
+            })
+            .on_reaction({
+                let counted = counted.clone();
+                move |ev: Event, reaction: Reaction| {
+                    let counted = counted.clone();
+                    async move { counted.push(format!("{} {}", ev.event_id, reaction.key)) }
+                }
+            })
+            .start()
+            .await
+            .unwrap();
+        inbound.settled().await;
+        let hour_ago = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0) - 3_600_000;
+        let tap = |id: &EventId| {
+            from(room_id!("!room:example.org"), "@alice:example.org")
+                .server_ts(hour_ago)
+                .reaction(&alert, "✅")
+                .event_id(id)
+        };
+        setup
+            .server
+            .mock_room_relations()
+            .match_target_event(alert.clone())
+            .ok(RoomRelationsResponseTemplate::default()
+                .events(vec![tap(event_id!("$tap")).into_raw_timeline()]))
+            .mount()
+            .await;
+        deliver_after_gap(
+            &setup.server,
+            &setup.client,
+            &inbound,
+            room_id!("!room:example.org"),
+            "before-the-gap",
+            vec![],
+        )
+        .await;
+        // the same age live: dropped either way
+        setup
+            .deliver(
+                &inbound,
+                room_id!("!room:example.org"),
+                vec![tap(event_id!("$live")).into_raw_sync()],
+            )
+            .await;
+        let want: &[&str] = if any_age { &["$tap ✅"] } else { &[] };
+        assert_eq!(counted.lines(), want, "recovered_at_any_age: {any_age}");
+    }
 }
 
 #[tokio::test]
