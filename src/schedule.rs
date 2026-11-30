@@ -1003,13 +1003,16 @@ pub trait Rounds {
 /// The loop of a scheduled task, for the rest of the bot's life: each round ticks `alive`,
 /// runs `rounds` at the current UTC time and sleeps until the time it returns, `max_sleep`
 /// at most, or until `changes` changes. A bot reports its slots through the runners
-/// (`report_to`); `alive` is only ticked here.
+/// (`report_to`); `alive` is shown as a scheduled task and ticked here.
 pub async fn drive<R: Rounds>(
     mut rounds: R,
     alive: Option<Alive>,
     max_sleep: Duration,
     mut changes: Option<watch::Receiver<u64>>,
 ) {
+    if let Some(alive) = &alive {
+        alive.mark_scheduled();
+    }
     loop {
         if let Some(alive) = &alive {
             alive.tick();
