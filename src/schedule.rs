@@ -605,6 +605,11 @@ impl Job {
         &self.name
     }
 
+    /// The zone the job plans in.
+    pub fn zone(&self) -> Zone {
+        self.zone
+    }
+
     /// The job's ledger entry.
     pub fn ledger_entry(&self) -> &str {
         &self.entry
