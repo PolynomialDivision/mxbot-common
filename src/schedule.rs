@@ -1202,6 +1202,21 @@ impl<T> Pending<T> {
     }
 }
 
+/// A pending post reads as its item (`pending.date`).
+impl<T> std::ops::Deref for Pending<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.item
+    }
+}
+
+impl<T> std::ops::DerefMut for Pending<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.item
+    }
+}
+
 /// The pause before trying a pending post again after `attempt` failed rounds: 5 s, 10 s,
 /// 20 s … at most 5 minutes. No limit in number: [`Pending::expired`] ends it in time.
 pub fn backoff(attempt: u32) -> Duration {
@@ -1218,12 +1233,13 @@ pub trait Deliver {
     fn rooms(&self) -> Vec<OwnedRoomId>;
     /// Whether it is past being worth delivering at `now` ([`Pending::expired`]).
     fn expired(&self, pending: &Pending<Self::Item>, now: DateTime<Utc>) -> bool;
-    /// Post it into `room` (with a transaction ID of its own per room) and record where it
-    /// is; `Ok`: the room has it.
+    /// Post it into `room` at `now` (with a transaction ID of its own per room) and record
+    /// where it is; `Ok`: the room has it.
     fn send(
         &self,
         pending: &Pending<Self::Item>,
         room: &RoomId,
+        now: DateTime<Utc>,
     ) -> impl Future<Output = Result<()>>;
     /// Keep what happened: still pending (with the rooms that have it), delivered everywhere,
     /// or expired.
@@ -1302,7 +1318,7 @@ impl Deliveries {
             if pending.sent_room_ids.contains(&id) {
                 continue;
             }
-            match deliver.send(&pending, room).await {
+            match deliver.send(&pending, room, now).await {
                 Ok(()) => {
                     pending.sent_room_ids.insert(id);
                 }
@@ -2501,7 +2517,12 @@ mod tests {
             )
         }
 
-        async fn send(&self, _pending: &Pending<Note>, room: &RoomId) -> Result<()> {
+        async fn send(
+            &self,
+            _pending: &Pending<Note>,
+            room: &RoomId,
+            _now: DateTime<Utc>,
+        ) -> Result<()> {
             if lock(&self.refusing).contains(room.as_str()) {
                 anyhow::bail!("away");
             }
@@ -2546,6 +2567,7 @@ mod tests {
         assert_eq!(old.attempt, 0);
         assert!(Utc::now() - old.created_at < TimeDelta::minutes(1));
 
+        assert_eq!(pending.date, date(2026, 12, 1), "reads as its item");
         let rooms = ["!a:x".to_owned(), "!b:x".to_owned()];
         assert_eq!(pending.missing(&rooms), ["!b:x"]);
         assert!(!pending.delivered(&rooms));
