@@ -382,6 +382,32 @@ impl wiremock::Respond for NewEventIds {
     }
 }
 
+/// A homeserver that is away for a while: while [`Away::set`] says so, every request this
+/// answers gets 503 (`M_UNKNOWN`), as from a homeserver restarting; else an event ID made from
+/// the request's transaction ID (`$ev-<txn>`), as a homeserver answers a transaction it has seen
+/// with the event it made then. Mounted on the requests it is to answer
+/// (`Mock::given(..).respond_with(away.clone())`). A switch: wiremock's scoped mocks do not
+/// reliably stop answering when dropped.
+#[derive(Clone, Default)]
+pub struct Away(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Away {
+    /// Away (`true`) or back.
+    pub fn set(&self, away: bool) {
+        self.0.store(away, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl wiremock::Respond for Away {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return matrix_error(503, "M_UNKNOWN");
+        }
+        let txn = request.url.path().rsplit('/').next().unwrap_or_default();
+        ResponseTemplate::new(200).set_body_json(json!({ "event_id": format!("$ev-{txn}") }))
+    }
+}
+
 impl Homeserver {
     /// From now on every send and redaction succeeds, each with an event ID of its own
     /// (`$sent-1`, `$sent-2`, …), the rooms say they are not encrypted, and their member
