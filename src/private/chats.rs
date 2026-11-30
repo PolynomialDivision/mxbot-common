@@ -43,6 +43,11 @@ pub trait Book: Send + Sync {
     /// `user` joined their chat `room` and it is private: note it, and say whether the bot
     /// greets them now (`false`: it did already, or it never greets).
     fn joined(&self, user: &UserId, room: &RoomId) -> impl Future<Output = Result<bool>> + Send;
+    /// Whether the book keeps the bot's chats (`true`, the default): then the chat a person is
+    /// invited to is the one the book keeps ([`Chats::open`] invites them again), never another.
+    fn keeps_chats(&self) -> bool {
+        true
+    }
 }
 
 /// The book of a bot that keeps no chats: it finds them among the person's direct chats
@@ -62,6 +67,9 @@ impl Book for NoBook {
     }
     async fn joined(&self, _: &UserId, _: &RoomId) -> Result<bool> {
         Ok(false)
+    }
+    fn keeps_chats(&self) -> bool {
+        false
     }
 }
 
@@ -96,6 +104,11 @@ pub enum Opened {
     Reinvited(Room),
     /// A new chat, they are invited ([`Chats::create`]).
     Created(Room),
+    /// Their direct chat with the bot that waits for them: they are invited and have not joined
+    /// yet, and it is private once they do ([`super::judge_waiting_state`]). Only for a book that
+    /// keeps no chats ([`Book::keeps_chats`]), with [`Chats::finding_direct_chats`]: what the
+    /// bot writes there waits for them, and no new chat is opened beside it.
+    Waiting(Room),
     /// The server could not say whether their chat is private: nothing done, ask again later.
     Unsure,
 }
@@ -193,13 +206,27 @@ impl<B: Book> Chats<B> {
     }
 
     /// Open `user`'s chat: theirs if it is private ([`Chats::find`]); else invite them again to
-    /// the one the bot keeps (until they joined it, see [`Kept::joined`]); else a new one. Never
-    /// a second chat while the server cannot say whether theirs is private.
+    /// the one the bot keeps (until they joined it, see [`Kept::joined`]); for a bot that keeps
+    /// none, a direct chat that waits for them ([`Opened::Waiting`]); else a new one. Never a
+    /// second chat while the server cannot say whether theirs is private.
     pub async fn open(&self, user: &UserId) -> Result<Opened> {
         match self.find(user).await? {
             Found::Private(room) => return Ok(Opened::Existing(room)),
             Found::Unsure => return Ok(Opened::Unsure),
             Found::None => {}
+        }
+        if self.direct && !self.book.keeps_chats() {
+            let mut unsure = false;
+            for room in self.client.get_dm_rooms(user) {
+                match super::waiting_dm_state(&self.client, room.room_id(), user).await {
+                    Privacy::Private => return Ok(Opened::Waiting(room)),
+                    Privacy::Unknown => unsure = true,
+                    Privacy::NotPrivate(_) => {}
+                }
+            }
+            if unsure {
+                return Ok(Opened::Unsure);
+            }
         }
         if let Some(room) = self
             .book

@@ -248,6 +248,31 @@ pub fn judge_state(events: &[Value], bot: &str, user: &str) -> Result<(), Why> {
 
 const MEGOLM: &str = "m.megolm.v1.aes-sha2";
 
+/// A chat that waits for `user`: [`judge_state`] holds once `user`, now invited, joins (the bot
+/// joined, `user` invited, nobody else joined, invited or knocking, the join rule `invite`,
+/// encrypted). What the bot writes there only `user` can read, as in a chat it has just opened.
+pub fn judge_waiting_state(events: &[Value], bot: &str, user: &str) -> Result<(), Why> {
+    let invited = events.iter().any(|e| {
+        e["type"] == "m.room.member"
+            && e["state_key"] == *user
+            && e["content"]["membership"] == "invite"
+    });
+    if !invited {
+        return Err(Why::NotJoined);
+    }
+    let joined: Vec<Value> = events
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            if e["type"] == "m.room.member" && e["state_key"] == *user {
+                e["content"]["membership"] = "join".into();
+            }
+            e
+        })
+        .collect();
+    judge_state(&joined, bot, user)
+}
+
 /// What the server says about a chat that should be private ([`private_dm_state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Privacy {
@@ -268,6 +293,20 @@ impl Privacy {
 /// [`judge_state`] for `room_id`, from the server's current state, telling "not private"
 /// apart from "the server did not answer".
 pub async fn private_dm_state(client: &Client, room_id: &RoomId, user: &UserId) -> Privacy {
+    state_judged(client, room_id, user, judge_state).await
+}
+
+/// [`judge_waiting_state`] for `room_id`, from the server's current state (asked every time).
+pub async fn waiting_dm_state(client: &Client, room_id: &RoomId, user: &UserId) -> Privacy {
+    state_judged(client, room_id, user, judge_waiting_state).await
+}
+
+async fn state_judged(
+    client: &Client,
+    room_id: &RoomId,
+    user: &UserId,
+    judge: fn(&[Value], &str, &str) -> Result<(), Why>,
+) -> Privacy {
     let Some(bot) = client.user_id() else {
         return Privacy::Unknown;
     };
@@ -284,7 +323,7 @@ pub async fn private_dm_state(client: &Client, room_id: &RoomId, user: &UserId) 
         .iter()
         .filter_map(|e| e.deserialize_as::<Value>().ok())
         .collect();
-    match judge_state(&events, bot.as_str(), user.as_str()) {
+    match judge(&events, bot.as_str(), user.as_str()) {
         Ok(()) => Privacy::Private,
         Err(why) => Privacy::NotPrivate(why),
     }
@@ -1397,6 +1436,106 @@ mod tests {
                 .unwrap(),
             Joined::Nothing
         );
+    }
+
+    /// The server's state of a chat the bot opened for `USER`, who has not joined yet.
+    fn waiting_state(bot: &str) -> Value {
+        let mut state = chat_state(bot);
+        for e in state.as_array_mut().unwrap() {
+            if e["state_key"] == USER {
+                e["content"]["membership"] = "invite".into();
+            }
+        }
+        state
+    }
+
+    #[test]
+    fn a_chat_waits_for_them_when_it_is_private_once_they_join() {
+        let bot = "@example:localhost";
+        assert_eq!(
+            judge_waiting_state(waiting_state(bot).as_array().unwrap(), bot, USER),
+            Ok(())
+        );
+        // joined already: private, not waiting
+        assert_eq!(
+            judge_waiting_state(chat_state(bot).as_array().unwrap(), bot, USER),
+            Err(Why::NotJoined)
+        );
+        let mut crowded = waiting_state(bot);
+        crowded.as_array_mut().unwrap().push(json!(
+            {"type": "m.room.member", "state_key": THIRD, "sender": bot,
+             "content": {"membership": "invite"}, "event_id": "$m3", "origin_server_ts": 0}
+        ));
+        assert_eq!(
+            judge_waiting_state(crowded.as_array().unwrap(), bot, USER),
+            Err(Why::Others)
+        );
+        let unencrypted: Vec<Value> = waiting_state(bot)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] != "m.room.encryption")
+            .cloned()
+            .collect();
+        assert_eq!(
+            judge_waiting_state(&unencrypted, bot, USER),
+            Err(Why::Unencrypted)
+        );
+    }
+
+    /// A bot that keeps no chats writes into the direct chat that waits for them (no second
+    /// one); nothing while the server cannot say; a bot with a book invites them to its own
+    /// chat or opens one, as before.
+    #[tokio::test]
+    async fn a_chat_that_waits_for_them_is_taken_by_a_bot_that_keeps_none() {
+        let state = Arc::new(Mutex::new(
+            ResponseTemplate::new(200).set_body_json(waiting_state("@example:localhost")),
+        ));
+        let answer = state.clone();
+        let (server, client, room) =
+            private_chat(ResponseTemplate::new(200).set_body_json(json!([]))).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/[^/]+/state$"))
+            .respond_with(move |_: &wiremock::Request| answer.lock().unwrap().clone())
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_custom_global_account_data(json!({
+                    "type": "m.direct", "content": {USER: [room.room_id()]},
+                }));
+            })
+            .await;
+        answers_create_and_invite(&server).await;
+        let chats = Chats::new(client.clone(), Verdicts::new(), NoBook).finding_direct_chats();
+        assert!(matches!(chats.find(&user()).await.unwrap(), Found::None));
+        assert!(matches!(
+            chats.open(&user()).await.unwrap(),
+            Opened::Waiting(r) if r.room_id() == room.room_id()
+        ));
+        assert_eq!(requests(&server, "POST", "/createRoom").await, 0);
+        assert_eq!(requests(&server, "POST", "/invite").await, 0);
+
+        // a bot with a book: its own chat, never one it does not keep
+        let book = Memory::default();
+        assert!(matches!(
+            chats_finding(&client, book.clone())
+                .open(&user())
+                .await
+                .unwrap(),
+            Opened::Created(_)
+        ));
+        assert_eq!(requests(&server, "POST", "/createRoom").await, 1);
+
+        *state.lock().unwrap() = ResponseTemplate::new(502);
+        assert!(matches!(chats.open(&user()).await.unwrap(), Opened::Unsure));
+        assert_eq!(requests(&server, "POST", "/createRoom").await, 1);
+    }
+
+    fn chats_finding(client: &Client, book: Memory) -> Chats<Memory> {
+        Chats::new(client.clone(), Verdicts::new(), book).finding_direct_chats()
     }
 
     fn joining(user: OwnedUserId, before: Option<MembershipState>) -> Member {

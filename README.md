@@ -480,8 +480,9 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   cannot say: `Opened::Unsure`), `adopt` (a chat they opened, kept as theirs if
   private), `joined` (a member event: `Joined::Greet` when they joined their
   chat, it is private and the book says greet). A bot that keeps no chats
-  takes `NoBook` with `finding_direct_chats`: their private direct chat, else a
-  new one. Who may write to the bot stays the bot's decision, before it asks
+  takes `NoBook` with `finding_direct_chats`: their private direct chat, else
+  one the bot opened that waits for them to join (`Opened::Waiting`: private
+  once they do; no second chat beside it), else a new one. Who may write to the bot stays the bot's decision, before it asks
   the register; what it says, too.
 
   ```rust
