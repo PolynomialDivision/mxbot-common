@@ -241,6 +241,18 @@ impl Homeserver {
             .mount(self.server.server())
             .await;
     }
+
+    /// The bot's `m.direct` names `room` (one it is in) as its direct chat with `user` (one
+    /// sync). What the server says about the room is the test's.
+    pub async fn direct(&self, bot: &Bot, room: &RoomId, user: &UserId) {
+        let factory = sdk_test::event_factory::EventFactory::new().room(room);
+        sync_with(&self.server, &bot.client, |builder| {
+            builder.add_global_account_data(
+                factory.direct().add_user(user.to_owned(), room.to_owned()),
+            );
+        })
+        .await;
+    }
 }
 
 /// One sync of `client` answered with what `build` puts in, ahead of every other answer, under
