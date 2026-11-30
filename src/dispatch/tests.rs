@@ -1918,3 +1918,548 @@ fn a_fetched_message_reads_as_a_received_one() {
     };
     assert_eq!((edit.target.as_str(), edit.body.as_str()), ("$old", "new"));
 }
+
+// ── Lanes, the reader behind the sync, pages read back, the sweep ─────────
+
+fn id(event_id: &str) -> OwnedEventId {
+    OwnedEventId::try_from(event_id).unwrap()
+}
+
+/// Events of `room` from alice, sent now.
+fn now_in(room: &RoomId) -> EventFactory {
+    from(room, "@alice:example.org").server_ts(u64::from(
+        matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0,
+    ))
+}
+
+/// A handler of messages that notes "<body> <origin>"; `hold` waits for `release`, after
+/// telling `started`.
+fn holding(
+    builder: InboundBuilder,
+    seen: &Seen,
+    hold: &'static str,
+    started: &Arc<Notify>,
+    release: &Arc<Notify>,
+) -> InboundBuilder {
+    let (seen, started, release) = (seen.clone(), Arc::clone(started), Arc::clone(release));
+    builder.on_message(move |ev: Event, said: Said| {
+        let (seen, started, release) = (seen.clone(), Arc::clone(&started), Arc::clone(&release));
+        async move {
+            if said.body == hold {
+                started.notify_one();
+                release.notified().await;
+            }
+            seen.push(format!("{} {:?}", said.body, ev.origin));
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_full_lane_holds_the_reader_and_what_the_sync_moved_on_past_meanwhile_is_read_back() {
+    let setup = setup().await;
+    let (seen, started, release) = (Seen::default(), Arc::default(), Arc::default());
+    let inbound = holding(
+        setup
+            .builder()
+            .ledger_started(SystemTime::now() - Duration::from_secs(3600))
+            .lane_capacity(2)
+            .recover_messages(Duration::from_secs(600)),
+        &seen,
+        "e1",
+        &started,
+        &release,
+    )
+    .start()
+    .await
+    .unwrap();
+    let (room, other) = (
+        room_id!("!room:example.org"),
+        room_id!("!other:example.org"),
+    );
+    let f = |n: u32| {
+        now_in(other)
+            .text_msg(format!("f{n}"))
+            .event_id(id(&format!("$f{n}")))
+    };
+    // what the server reads back of the other room, newest first
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(
+            r"^/_matrix/client/v3/rooms/!other:example\.org/messages$",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "start": "now",
+                "chunk": (1..=40).rev().map(|n| f(n).into_raw_timeline()).collect::<Vec<_>>(),
+            })),
+        )
+        .mount(setup.server.server())
+        .await;
+    // four events for a lane of two: the first runs and waits, two wait in the lane, the
+    // reader waits with the fourth
+    crate::testing::sync_timeline(
+        &setup.server,
+        &setup.client,
+        room,
+        (1..=4).map(|n| {
+            now_in(room)
+                .text_msg(format!("e{n}"))
+                .event_id(id(&format!("$e{n}")))
+                .into_raw_sync()
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("the first handler runs");
+    // the sync goes on meanwhile, with more answers than the SDK keeps for a reader (32)
+    for n in 1..=40 {
+        crate::testing::sync_timeline(&setup.server, &setup.client, other, [f(n).into_raw_sync()])
+            .await;
+    }
+    assert_eq!(inbound.backlog(), 4, "the reader waits at the full lane");
+    release.notify_one();
+    inbound.settled().await;
+    let lines = seen.lines();
+    let of = |prefix: char| {
+        lines
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of('e'), ["e1 Live", "e2 Live", "e3 Live", "e4 Live"]);
+    let want: Vec<String> = (1..=40).map(|n| format!("f{n} Recovered")).collect();
+    assert_eq!(
+        of('f'),
+        want,
+        "each once, in order, the ones the reader missed too"
+    );
+}
+
+/// Handlers that note when each message starts and ends; `a1` waits up to `wait` for `b1`
+/// to start and says whether it did.
+fn a1_waits_for_b1(builder: InboundBuilder, seen: &Seen, wait: Duration) -> InboundBuilder {
+    let (seen, b1) = (seen.clone(), Arc::new(Notify::new()));
+    builder.on_message(move |_: Event, said: Said| {
+        let (seen, b1) = (seen.clone(), Arc::clone(&b1));
+        async move {
+            seen.push(format!("start {}", said.body));
+            match said.body.as_str() {
+                "a1" => {
+                    let met = tokio::time::timeout(wait, b1.notified()).await.is_ok();
+                    seen.push(format!("end a1, b1 meanwhile: {met}"));
+                    return;
+                }
+                "b1" => b1.notify_one(),
+                _ => {}
+            }
+            seen.push(format!("end {}", said.body));
+        }
+    })
+}
+
+#[tokio::test]
+async fn one_lane_for_the_bot_takes_its_rooms_one_after_another() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = a1_waits_for_b1(
+        setup.builder().lanes(Lanes::One),
+        &seen,
+        Duration::from_millis(500),
+    )
+    .start()
+    .await
+    .unwrap();
+    let (room, other) = (
+        room_id!("!room:example.org"),
+        room_id!("!other:example.org"),
+    );
+    let a = from(room, "@alice:example.org");
+    crate::testing::sync_timeline(
+        &setup.server,
+        &setup.client,
+        room,
+        [
+            a.text_msg("a1").event_id(event_id!("$a1")).into_raw_sync(),
+            a.text_msg("a2").event_id(event_id!("$a2")).into_raw_sync(),
+        ],
+    )
+    .await;
+    setup
+        .deliver(
+            &inbound,
+            other,
+            vec![from(other, "@bob:example.org")
+                .text_msg("b1")
+                .event_id(event_id!("$b1"))
+                .into_raw_sync()],
+        )
+        .await;
+    assert_eq!(
+        seen.lines(),
+        [
+            "start a1",
+            "end a1, b1 meanwhile: false",
+            "start a2",
+            "end a2",
+            "start b1",
+            "end b1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn lanes_by_a_key_take_two_senders_of_a_room_side_by_side_each_in_order() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = a1_waits_for_b1(
+        setup
+            .builder()
+            .lanes(Lanes::by(|event| event.sender.to_string())),
+        &seen,
+        Duration::from_secs(5),
+    )
+    .start()
+    .await
+    .unwrap();
+    let room = room_id!("!room:example.org");
+    let (a, b) = (
+        from(room, "@alice:example.org"),
+        from(room, "@bob:example.org"),
+    );
+    setup
+        .deliver(
+            &inbound,
+            room,
+            vec![
+                a.text_msg("a1").event_id(event_id!("$a1")).into_raw_sync(),
+                a.text_msg("a2").event_id(event_id!("$a2")).into_raw_sync(),
+                b.text_msg("b1").event_id(event_id!("$b1")).into_raw_sync(),
+            ],
+        )
+        .await;
+    let lines = seen.lines();
+    let at = |line: &str| {
+        lines
+            .iter()
+            .position(|l| l == line)
+            .unwrap_or_else(|| panic!("{line} in {lines:?}"))
+    };
+    assert!(
+        at("start b1") < at("end a1, b1 meanwhile: true"),
+        "bob did not wait for alice: {lines:?}"
+    );
+    assert!(
+        at("end a1, b1 meanwhile: true") < at("start a2"),
+        "alice's in order: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_lane_without_an_event_for_a_minute_ends_and_the_next_event_starts_one_again() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = recording(setup.builder(), &seen).start().await.unwrap();
+    let room = room_id!("!room:example.org");
+    let message = |body: &str| {
+        from(room, "@alice:example.org")
+            .text_msg(body)
+            .event_id(id(&format!("${body}")))
+            .into_raw_sync()
+    };
+    setup.deliver(&inbound, room, vec![message("one")]).await;
+    assert_eq!(inbound.lanes_open(), 1);
+    pass(58).await;
+    assert_eq!(inbound.lanes_open(), 1, "not before a minute");
+    pass(3).await;
+    assert_eq!(
+        inbound.lanes_open(),
+        0,
+        "ended a minute after its last event"
+    );
+    setup.deliver(&inbound, room, vec![message("two")]).await;
+    assert_eq!(inbound.lanes_open(), 1);
+    assert_eq!(seen.lines(), ["message $one one", "message $two two"]);
+}
+
+#[tokio::test]
+async fn reactions_are_read_back_over_pages_and_a_message_the_server_fails_for_leaves_the_others() {
+    let setup = setup().await;
+    let counted = Seen::default();
+    let room = room_id!("!room:example.org");
+    let (q1, q2, q3) = (
+        owned_event_id!("$q1"),
+        owned_event_id!("$q2"),
+        owned_event_id!("$q3"),
+    );
+    let tap = |tap: &str, target: &EventId| {
+        now_in(room)
+            .reaction(target, tap.trim_start_matches('$'))
+            .event_id(id(tap))
+            .into_raw_timeline()
+    };
+    // q1 on two pages, newest first: the second asked for with the first one's token
+    setup
+        .server
+        .mock_room_relations()
+        .match_target_event(q1.clone())
+        .match_from("page-2")
+        .ok(RoomRelationsResponseTemplate::default().events(vec![tap("$r1", &q1)]))
+        .mount()
+        .await;
+    setup
+        .server
+        .mock_room_relations()
+        .match_target_event(q1.clone())
+        .ok(RoomRelationsResponseTemplate::default()
+            .events(vec![tap("$r3", &q1), tap("$r2", &q1)])
+            .next_batch("page-2"))
+        .mount()
+        .await;
+    // q2: the server fails
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"/relations/\$q2/"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(500)
+                .set_body_json(serde_json::json!({"errcode": "M_UNKNOWN", "error": "broken"})),
+        )
+        .mount(setup.server.server())
+        .await;
+    setup
+        .server
+        .mock_room_relations()
+        .match_target_event(q3.clone())
+        .ok(RoomRelationsResponseTemplate::default().events(vec![tap("$r4", &q3)]))
+        .mount()
+        .await;
+    let tracked = vec![q1.clone(), q2.clone(), q3.clone()];
+    let inbound = setup
+        .builder()
+        .ledger_started(SystemTime::now() - Duration::from_secs(3600))
+        .recover_reactions(move |at| {
+            let tracked = tracked.clone();
+            async move {
+                if at == room_id!("!room:example.org") {
+                    tracked
+                } else {
+                    Vec::new()
+                }
+            }
+        })
+        .on_reaction({
+            let counted = counted.clone();
+            move |ev: Event, reaction: Reaction| {
+                let counted = counted.clone();
+                async move {
+                    counted.push(format!(
+                        "{} on {} {:?}",
+                        reaction.key, reaction.target, ev.origin
+                    ))
+                }
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    inbound.settled().await;
+    assert_eq!(
+        counted.lines(),
+        [
+            "r1 on $q1 Recovered",
+            "r2 on $q1 Recovered",
+            "r3 on $q1 Recovered",
+            "r4 on $q3 Recovered"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_gap_is_read_back_over_pages_and_a_page_the_server_fails_for_keeps_what_came_before() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = recording(
+        setup
+            .builder()
+            .ledger_started(SystemTime::now() - Duration::from_secs(3600))
+            .recover_messages(Duration::from_secs(600)),
+        &seen,
+    )
+    .start()
+    .await
+    .unwrap();
+    let room = room_id!("!room:example.org");
+    let message = |body: &str| {
+        now_in(room)
+            .text_msg(body)
+            .event_id(id(&format!("${body}")))
+    };
+    let page = |bodies: &[&str], end: &str| {
+        RoomMessagesResponseTemplate::default()
+            .events(
+                bodies
+                    .iter()
+                    .map(|b| message(b).into_raw_timeline())
+                    .collect(),
+            )
+            .end_token(end)
+    };
+    for (from, bodies, end) in [
+        ("before-the-gap", &["m4", "m3"][..], "page-2"),
+        ("page-2", &["m2", "m1"][..], "page-3"),
+    ] {
+        setup
+            .server
+            .mock_room_messages()
+            .match_from(from)
+            .ok(page(bodies, end))
+            .mount()
+            .await;
+    }
+    for broken in ["page-3", "broken-at-once"] {
+        setup
+            .server
+            .mock_room_messages()
+            .match_from(broken)
+            .error500()
+            .mount()
+            .await;
+    }
+    deliver_after_gap(
+        &setup.server,
+        &setup.client,
+        &inbound,
+        room,
+        "before-the-gap",
+        vec![message("new").into_raw_sync()],
+    )
+    .await;
+    assert_eq!(
+        seen.lines(),
+        [
+            "message $m1 m1",
+            "message $m2 m2",
+            "message $m3 m3",
+            "message $m4 m4",
+            "message $new new"
+        ]
+    );
+    // a gap whose first page fails: nothing read back, the new events still go
+    deliver_after_gap(
+        &setup.server,
+        &setup.client,
+        &inbound,
+        room,
+        "broken-at-once",
+        vec![message("newer").into_raw_sync()],
+    )
+    .await;
+    assert_eq!(seen.lines().last().unwrap(), "message $newer newer");
+    assert_eq!(seen.lines().len(), 6);
+}
+
+/// An encrypted event of alice's for which the bot has no key.
+fn unreadable(event_id: &EventId) -> TimelineEvent {
+    EventFactory::new()
+        .room(room_id!("!room:example.org"))
+        .sender(user_id!("@alice:example.org"))
+        .event(
+            matrix_sdk::ruma::events::room::encrypted::RoomEncryptedEventContent::new(
+                matrix_sdk::ruma::events::room::encrypted::EncryptedEventScheme::MegolmV1AesSha2(
+                    matrix_sdk::ruma::events::room::encrypted::MegolmV1AesSha2ContentInit {
+                        ciphertext: "unreadable".to_owned(),
+                        sender_key: "key".to_owned(),
+                        device_id: "DEVICE".into(),
+                        session_id: "session".to_owned(),
+                    }
+                    .into(),
+                ),
+                None,
+            ),
+        )
+        .event_id(event_id)
+        .into_utd_sync_timeline_event()
+}
+
+/// Until `event`'s state in the ledger is `state` (at most 5 s): what it is then.
+async fn state_becomes(inbound: &Inbound, event: &OwnedEventId, state: &str) -> Option<String> {
+    for _ in 0..100 {
+        if inbound.ledger().state(event).await.as_deref() == Some(state) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    inbound.ledger().state(event).await
+}
+
+#[tokio::test]
+async fn every_five_minutes_the_sweep_tries_waiting_events_again_and_gives_up_the_old_ones() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = setup
+        .builder()
+        .clock(tokio_clock())
+        .late_decryption_window(Duration::from_secs(400))
+        .on_message({
+            let seen = seen.clone();
+            move |ev: Event, said: Said| {
+                let seen = seen.clone();
+                async move { seen.push(format!("{} {} {:?}", ev.event_id, said.body, ev.origin)) }
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let room = setup
+        .client
+        .get_room(room_id!("!room:example.org"))
+        .unwrap();
+    let (backup, never) = (owned_event_id!("$backup"), owned_event_id!("$never"));
+    // the server gives one readable by now (its key came from a backup, no notice of it), the
+    // other one still not
+    setup
+        .server
+        .mock_room_event()
+        .match_event_id()
+        .ok(TimelineEvent::from_plaintext(
+            from(room_id!("!room:example.org"), "@alice:example.org")
+                .text_msg("from the backup")
+                .event_id(&backup)
+                .into_raw_sync(),
+        ))
+        .mount()
+        .await;
+    setup
+        .server
+        .mock_room_event()
+        .match_event_id()
+        .ok(unreadable(&never))
+        .mount()
+        .await;
+    for event in [&backup, &never] {
+        inbound
+            .core
+            .accept(&room, &unreadable(event), Origin::Live)
+            .await;
+    }
+    pass(298).await;
+    // time for a fetch that should not come
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(seen.lines().is_empty(), "not before five minutes");
+    pass(3).await;
+    assert_eq!(
+        seen_lines(&seen, 1).await,
+        ["$backup from the backup LateDecrypted"]
+    );
+    assert_eq!(
+        state_becomes(&inbound, &never, "expired").await.as_deref(),
+        Some("undecrypted"),
+        "still in its window"
+    );
+    pass(300).await;
+    assert_eq!(
+        state_becomes(&inbound, &never, "expired").await.as_deref(),
+        Some("expired"),
+        "given up at the sweep after its window"
+    );
+    assert_eq!(seen.lines().len(), 1);
+}

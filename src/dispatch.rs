@@ -313,6 +313,8 @@ struct Options {
     ids_only: bool,
     /// With when the bot's register saw them (Unix seconds), if it says.
     handled_before: Vec<(OwnedEventId, Option<u64>)>,
+    /// Events one lane holds ([`LANE_CAPACITY`]; tests take fewer).
+    lane_capacity: usize,
     /// Tests: the ledger's first start, as if it were made then.
     #[cfg(test)]
     ledger_started: Option<SystemTime>,
@@ -362,6 +364,7 @@ impl InboundBuilder {
                 keep_handled: ledger::KEEP_FINISHED,
                 ids_only: false,
                 handled_before: Vec::new(),
+                lane_capacity: LANE_CAPACITY,
                 #[cfg(test)]
                 ledger_started: None,
             },
@@ -1062,7 +1065,7 @@ impl Core {
                 lanes
                     .entry(key.clone())
                     .or_insert_with(|| {
-                        let (tx, rx) = mpsc::channel(LANE_CAPACITY);
+                        let (tx, rx) = mpsc::channel(self.options.lane_capacity);
                         self.spawn(Arc::clone(self).lane(key.clone(), rx));
                         tx
                     })
@@ -1577,12 +1580,26 @@ impl InboundBuilder {
         self.options.ledger_started = Some(at);
         self
     }
+
+    pub(crate) fn lane_capacity(mut self, events: usize) -> Self {
+        self.options.lane_capacity = events;
+        self
+    }
 }
 
 #[cfg(test)]
 impl Inbound {
     pub(crate) fn ledger(&self) -> &Ledger {
         &self.core.ledger
+    }
+
+    /// The lanes open now.
+    pub(crate) fn lanes_open(&self) -> usize {
+        self.core
+            .lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub(crate) async fn tidy_now(&self) {
