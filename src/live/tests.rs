@@ -752,6 +752,51 @@ async fn reconcile_edits_what_shows_something_else_and_names_what_is_gone() {
 }
 
 #[tokio::test]
+async fn reconcile_where_reads_and_edits_only_the_messages_it_picks() {
+    let s = setup().await;
+    s.board.says("now");
+    for (id, event) in [
+        ("picked", "$picked:example.org"),
+        ("left", "$left:example.org"),
+    ] {
+        s.board.keeps(id, A, event);
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path_regex(format!(r"/event/(%24|\$){id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "m.room.message", "event_id": event, "sender": s.fake.bot,
+                "origin_server_ts": 1, "room_id": A,
+                "content": {"msgtype": "m.text", "body": "new: before"}})))
+            .mount(s.server.server())
+            .await;
+    }
+    let live = s.live().await;
+    let gone = live
+        .reconcile_where(|shown| shown.id == "picked")
+        .await
+        .unwrap();
+    assert!(gone.is_empty());
+    assert_eq!(
+        s.fake.edits(),
+        [(
+            "$picked:example.org".to_owned(),
+            "now".to_owned(),
+            json!({})
+        )]
+    );
+    let asked: Vec<String> = s
+        .server
+        .server()
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path().contains("/event/"))
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+}
+
+#[tokio::test]
 async fn shown_anew_the_message_is_posted_again_and_the_old_one_taken_away_once_it_is_out() {
     let s = setup().await;
     let live = s.live().await;

@@ -266,7 +266,8 @@ let edited = bars.edit_to("question", vec![(room_id, event, live::View::new(text
 `live.show_anew(id, &room, remove_old)` posts a message again instead of editing it (and
 redacts the old one once the new one is out, if asked). `live.reconcile()` (at a start, if
 wanted): what each message shows on the server is compared with what it should show, edited
-where it differs, and the gone ones are returned. What `Live` knows of the buttons under a
+where it differs, and the gone ones are returned; `live.reconcile_where(|shown| ..)` does it
+for the ones picked (one request each). What `Live` knows of the buttons under a
 message is in memory: after a restart it leaves them as they are until the bot tells it
 (`live.know_buttons(..)`, from what `Source::buttons_placed` handed it) or posts anew;
 `.reading_buttons_back()` reads them from the server before they are brought in line. Likewise

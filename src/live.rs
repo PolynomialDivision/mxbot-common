@@ -38,6 +38,7 @@
 //! * [`Live::reconcile`] (at the start, for a bot that wants it): what each live message shows
 //!   on the server (its newest edit) is compared with what it should show, and edited where it
 //!   differs; the ones that are gone are returned, the bot decides about them.
+//!   [`Live::reconcile_where`] does that for the ones the bot picks.
 //!
 //! A bot whose outbox has rows of its own too shares it: [`Live::new`] on that outbox, and
 //! [`Live::sent_by`] the bot's one [`Sender`], which hands the rows [`Live::owns`] to [`Live`]
@@ -700,8 +701,21 @@ impl<R: Source, S: Store> Live<R, S> {
     /// ones the server does not have any more (gone, redacted) are returned; one that could
     /// not be read is left as it is.
     pub async fn reconcile(&self) -> Result<Vec<Shown>> {
+        self.reconcile_where(|_| true).await
+    }
+
+    /// [`Self::reconcile`] of the live messages `which` picks only (a bot that checks some of
+    /// them at the start: one request each); the others are left as they are.
+    pub async fn reconcile_where(&self, which: impl Fn(&Shown) -> bool) -> Result<Vec<Shown>> {
         let mut gone = Vec::new();
-        for shown in self.inner.source.shown().await {
+        for shown in self
+            .inner
+            .source
+            .shown()
+            .await
+            .into_iter()
+            .filter(|s| which(s))
+        {
             let Some(room) = self.joined(&shown.room) else {
                 continue;
             };
