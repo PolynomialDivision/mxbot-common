@@ -19,7 +19,8 @@
 //! * [`Runner`]: one job's state between rounds, for a loop that is not [`run`]'s: a poll loop
 //!   offers the job a round with its data ([`Runner::poll`]), and [`drive`] runs several
 //!   runners in one task ([`Rounds`]).
-//! * [`Every`]: work in a fixed rhythm (every six hours), not at wall-clock times.
+//! * [`Every`]: work in a fixed rhythm (every six hours), not at wall-clock times; alone for
+//!   the bot's life with [`Every::run`].
 //! * [`Once`] and [`Book`]: one-time slots a bot keeps in its own state (a game scheduled by
 //!   command): run at most once within their window, dropped when missed.
 //! * [`Pending`] and [`Deliveries`]: a post on its way into several rooms, with the rooms
@@ -1216,6 +1217,48 @@ impl Every {
             .unwrap_or(now);
         self.next = Some(next);
         next
+    }
+
+    /// The work in its rhythm for the rest of the bot's life ([`drive`] with this one
+    /// [`Every`]): at once, then `every` after each start of a run that did its work. `alive`,
+    /// if given, is ticked at each round and expects one every `every`; the work reports its
+    /// own outcome to it. The task keeps the kind it was declared with (ticking, supervised,
+    /// reported): work in a rhythm is no wall-clock schedule and has no due time.
+    pub async fn run<F, Fut>(self, alive: Option<Alive>, work: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Outcome>,
+    {
+        if let Some(alive) = &alive {
+            alive.expect_every(self.every);
+        }
+        let max_sleep = self.every.max(Duration::from_secs(1));
+        let alone = Alone {
+            every: self,
+            alive,
+            work,
+        };
+        drive(alone, None, max_sleep, None).await
+    }
+}
+
+/// One [`Every`] as [`Rounds`] ([`Every::run`]).
+struct Alone<F> {
+    every: Every,
+    alive: Option<Alive>,
+    work: F,
+}
+
+impl<F, Fut> Rounds for Alone<F>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Outcome>,
+{
+    async fn round(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if let Some(alive) = &self.alive {
+            alive.tick();
+        }
+        Some(self.every.round(now, &mut self.work).await)
     }
 }
 
@@ -3167,6 +3210,38 @@ mod tests {
         assert_eq!((*runs.borrow(), next), (2, utc("2026-11-30T16:01:00Z")));
         let next = every.round(utc("2026-11-30T16:05:00Z"), &mut work).await;
         assert_eq!((*runs.borrow(), next), (3, utc("2026-11-30T22:05:00Z")));
+    }
+
+    /// [`Every::run`]: at once, then in its rhythm; the task's kind stays as declared, it
+    /// expects a round every `every` and has no due time.
+    #[tokio::test]
+    async fn work_every_so_often_runs_at_once_then_in_its_rhythm_for_the_bot_s_life() {
+        use crate::supervise::{report, snapshot, Kind};
+        let name = "every run under test";
+        let alive = report(name);
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = runs.clone();
+        let task = tokio::spawn(Every::new(name, Duration::from_millis(300)).run(
+            Some(alive.clone()),
+            move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Outcome::Done }
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "at once");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a rhythm on"
+        );
+        task.abort();
+        let t = snapshot().into_iter().find(|t| t.name == name).unwrap();
+        assert_eq!(t.kind, Kind::Reported);
+        assert_eq!(t.expected, Some(Duration::from_millis(300)));
+        assert_eq!(t.next_due, None);
+        assert!(t.last_tick.is_some());
     }
 
     #[tokio::test]
