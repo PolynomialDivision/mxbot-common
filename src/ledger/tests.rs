@@ -459,3 +459,55 @@ async fn an_edit_and_a_redaction_reach_every_message_made_of_a_source() {
     assert_eq!(ledger.entries("$far").await.unwrap().len(), 1);
     assert_eq!(server.sent().await.len(), 7);
 }
+
+#[tokio::test]
+async fn a_source_whose_message_was_taken_away_gets_a_new_one_and_a_restart_no_second() {
+    let server = Homeserver::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bot = server
+        .start_bot(&dir.path().join("bot"), &security(""))
+        .await
+        .unwrap();
+    server.join(&bot, room(A)).await;
+    server.accept_sends().await;
+    server.serves_what_it_made().await;
+    let a = bot.client.get_room(room(A)).unwrap();
+    let ledger = Ledger::new("test", SqliteStore::new(database(), SINGLE));
+    let message = Message::plain("made of $src");
+    let send = || ledger.send_anew(&a, "$src", "", &message);
+
+    let first = send().await.unwrap();
+    // sent again before it was kept (a restart): the same message
+    assert_eq!(send().await.unwrap(), first);
+    ledger
+        .record("$src", room(A), "", first.clone())
+        .await
+        .unwrap();
+    assert!(ledger
+        .redact(&bot.client, "$src", None, |_| true)
+        .await
+        .unwrap());
+
+    // taken away: a new one, the same again after a restart
+    let second = send().await.unwrap();
+    assert_ne!(second, first);
+    assert_eq!(send().await.unwrap(), second);
+    // what send_key alone gives is the one taken away
+    let plain = send::post(&a, &message, &ledger.send_key("$src", ""))
+        .await
+        .unwrap();
+    assert_eq!(plain, first);
+
+    // taken away once more: a third
+    ledger
+        .record("$src", room(A), "", second.clone())
+        .await
+        .unwrap();
+    assert!(ledger
+        .redact(&bot.client, "$src", None, |_| true)
+        .await
+        .unwrap());
+    let third = send().await.unwrap();
+    assert!(third != first && third != second, "{third}");
+    assert_eq!(send().await.unwrap(), third);
+}

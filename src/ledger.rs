@@ -13,7 +13,9 @@
 //!   same event, an edit and its original).
 //! * [`Ledger::send_key`]: the transaction ID of a derived message, from the source's key, the
 //!   part and the room: sent again for the same source (a restart between the send and
-//!   [`Ledger::record`]), the homeserver answers with the event it made then. Outbox rows of
+//!   [`Ledger::record`]), the homeserver answers with the event it made then. A source whose
+//!   message the bot took away and that needs one again (a retry by hand) is sent with
+//!   [`Ledger::send_anew`]. Outbox rows of
 //!   derived messages: [`Ledger::post`], [`Ledger::later`] (key `"{source}:{part}:{room}"`,
 //!   grouped by the source).
 //! * The ledger sends nothing itself. Posts go through the bot's port or outbox; an edit of the
@@ -33,9 +35,10 @@ use std::{
 
 use anyhow::Result;
 use matrix_sdk::{
-    ruma::{OwnedEventId, OwnedRoomId, RoomId},
-    Client,
+    ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId},
+    Client, Room,
 };
+use serde_json::Value;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::warn;
 
@@ -160,6 +163,30 @@ impl<S: Store> Ledger<S> {
         send_key(&self.inner.name, source, part)
     }
 
+    /// Send `message`, made from `source` as `part`, into `room` through the port, for a source
+    /// the bot may have taken a message of away before ([`Ledger::redact`], which forgets it).
+    /// Sent with [`Ledger::send_key`], the homeserver would answer with the message it made then,
+    /// the one taken away: here a message the server says is redacted is sent anew, keyed after
+    /// that one, once for each taken away. The keys are the same each time, so a restart between
+    /// this and [`Ledger::record`] gives the same message. One read of the message per send.
+    pub async fn send_anew(
+        &self,
+        room: &Room,
+        source: &str,
+        part: &str,
+        message: &Message,
+    ) -> Result<OwnedEventId> {
+        let mut key = self.send_key(source, part);
+        for _ in 0..TAKEN_AWAY_AT_MOST {
+            let event = send::post(room, message, &key).await?;
+            if !taken_away(room, &event).await {
+                return Ok(event);
+            }
+            key = self.send_key(source, &format!("{part}/after/{event}"));
+        }
+        anyhow::bail!("more than {TAKEN_AWAY_AT_MOST} messages of {source} were taken away")
+    }
+
     /// The outbox row of `message`, made from `source` as `part`, into `room` ([`post`]).
     pub fn post(&self, source: &str, part: &str, room: &RoomId, message: &Message) -> Outgoing {
         post(&self.inner.name, source, part, room, message)
@@ -276,6 +303,24 @@ impl<S: Store> Ledger<S> {
             self.forget(source).await?;
         }
         Ok(all)
+    }
+}
+
+/// How many messages of one source [`Ledger::send_anew`] steps over.
+const TAKEN_AWAY_AT_MOST: usize = 32;
+
+/// Whether the server says `event` in `room` is redacted; a message it cannot read back counts
+/// as there.
+async fn taken_away(room: &Room, event: &EventId) -> bool {
+    match room.event(event, None).await {
+        Ok(read) => {
+            let raw: Value = read.raw().deserialize_as_unchecked().unwrap_or_default();
+            !raw["unsigned"]["redacted_because"].is_null()
+        }
+        Err(error) => {
+            warn!(room_id = %room.room_id(), event_id = %event, "Ledger: could not read a message back, taken as there: {error}");
+            false
+        }
     }
 }
 
