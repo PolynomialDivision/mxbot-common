@@ -238,6 +238,10 @@ async fn sync_with(
     let mut builder = sdk_test::SyncResponseBuilder::new();
     build(&mut builder);
     let mut response = builder.build_json_sync_response();
+    // what the default `/keys/upload` answer said: without it the SDK takes a missing count for
+    // none left and makes, signs and uploads 50 new one-time keys after every sync (about half
+    // a second in a debug build)
+    response["device_one_time_keys_count"] = json!({"signed_curve25519": 50});
     response["next_batch"] = format!(
         "mxbot-test-{}",
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
