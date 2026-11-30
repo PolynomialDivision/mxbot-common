@@ -1257,3 +1257,38 @@ async fn a_message_given_its_view_with_each_change_is_edited_to_it_once_per_text
     assert!(live.source().shown().await.is_empty());
     assert!(live.outbox().rows().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_message_that_is_gone_is_forgotten_whichever_way_its_edit_went() {
+    let s = setup().await;
+    let live = s.live().await;
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    let event = s.board.event("card:1", A).unwrap();
+    let known = |live: &Live<Board>| {
+        let gone = live.inner.gone.lock().unwrap().len();
+        let seen = live
+            .inner
+            .seen
+            .lock()
+            .unwrap()
+            .contains_key(&(room(A).to_owned(), event.clone()));
+        (gone, seen)
+    };
+    assert_eq!(known(&live), (0, true));
+
+    // the message is gone: an edit through update, then one through show
+    s.fake.edits_gone.store(true, Ordering::SeqCst);
+    s.board.says("two");
+    live.update("card:1", room(A)).await.unwrap();
+    assert_eq!(known(&live), (0, false), "after update");
+    s.board.says("three");
+    live.show("card:1", room(A)).await.unwrap();
+    assert_eq!(known(&live), (0, false), "after show");
+    // and one a round of the bot's own found
+    s.board.says("four");
+    live.queue_edit("card:1", room(A)).await.unwrap();
+    live.deliver().await.unwrap();
+    assert_eq!(known(&live), (0, false), "after a round");
+    assert_eq!(s.fake.edits().len(), 0, "none of them went out");
+}

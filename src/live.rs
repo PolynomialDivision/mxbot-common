@@ -407,7 +407,8 @@ struct Inner<R, S: Store> {
     reposts: StdMutex<HashMap<String, String>>,
     /// The bot's rounds of the outbox it shares ([`Live::sent_by`]).
     rounds: OnceLock<Rounds>,
-    /// The rows of edits whose message the server said was not there.
+    /// The rows of edits in the round under way whose message the server said was not there
+    /// (emptied after each round).
     gone: StdMutex<HashSet<String>>,
 }
 
@@ -605,14 +606,13 @@ impl<R: Source, S: Store> Live<R, S> {
                 edits.push((shown.room, key));
             }
         }
-        let round = self.deliver().await?;
+        let (round, gone) = self.deliver_noting_gone().await?;
         let rows = self.inner.outbox.rows().await?;
-        let mut gone = self.inner.gone.lock().expect("live gone");
         Ok(edits
             .into_iter()
             .map(|(room, key)| {
                 let edited = if round.failed.iter().any(|row| row.key == key) {
-                    match gone.remove(&key) {
+                    match gone.contains(&key) {
                         true => Edited::Gone,
                         false => Edited::GivenUp,
                     }
@@ -629,9 +629,21 @@ impl<R: Source, S: Store> Live<R, S> {
     /// One round of the outbox: what is due goes out. A bot runs [`Self::run`] for the rows
     /// that had to wait.
     pub async fn deliver(&self) -> Result<Round> {
+        self.deliver_noting_gone().await.map(|(round, _)| round)
+    }
+
+    /// [`Self::deliver`], and the rows of the round whose edit found its message gone. What
+    /// [`Live`] noted of them is let go here, after every round, whoever started it.
+    async fn deliver_noting_gone(&self) -> Result<(Round, HashSet<String>)> {
         let _one_round = self.inner.delivering.lock().await;
+        let round = self.rounds_now().await;
+        let gone = std::mem::take(&mut *self.inner.gone.lock().expect("live gone"));
+        Ok((round?, gone))
+    }
+
+    /// A round, and a second one for a post queued during it (an edit refused for good).
+    async fn rounds_now(&self) -> Result<Round> {
         let mut round = self.round().await?;
-        // a post queued during the round (an edit refused for good) goes now
         if self.inner.again.swap(false, Ordering::SeqCst) {
             let more = self.round().await?;
             round.sent.extend(more.sent);
@@ -910,6 +922,8 @@ impl<R: Source, S: Store> Live<R, S> {
                 }
                 Err(error) => {
                     if matches!(error.client_api_error_kind(), Some(ErrorKind::NotFound)) {
+                        // the message is gone: nothing of it is kept
+                        self.forget(room.room_id(), &event);
                         self.inner
                             .gone
                             .lock()
