@@ -49,7 +49,7 @@
 //! nothing is on disk.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -152,6 +152,7 @@ pub struct View {
     message: Message,
     buttons: Vec<String>,
     notify: Notify,
+    edit_key: Option<SendKey>,
 }
 
 impl View {
@@ -161,6 +162,7 @@ impl View {
             message,
             buttons: Vec::new(),
             notify: Notify::Nobody,
+            edit_key: None,
         }
     }
 
@@ -179,6 +181,27 @@ impl View {
     pub fn message(&self) -> &Message {
         &self.message
     }
+
+    /// An edit to this view goes with `key`'s transaction ID instead of its row's: for a bot
+    /// whose edits were keyed by their text, so that the same edit after a restart is the same
+    /// event on the server, as before.
+    pub fn edit_key(mut self, key: SendKey) -> Self {
+        self.edit_key = Some(key);
+        self
+    }
+}
+
+/// What became of a live message's edit in a room ([`Live::update_everywhere`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edited {
+    /// It went out, or the message showed it already.
+    Out,
+    /// It waits for the server (or for the room).
+    Waiting,
+    /// The server says the message is not there (`M_NOT_FOUND`): given up.
+    Gone,
+    /// Given up for another reason.
+    GivenUp,
 }
 
 /// The bot's side of its live messages: where they are and what they show, from its own
@@ -284,6 +307,8 @@ struct Inner<R, S: Store> {
     reposts: StdMutex<HashMap<String, String>>,
     /// The bot's rounds of the outbox it shares ([`Live::sent_by`]).
     rounds: OnceLock<Rounds>,
+    /// The rows of edits whose message the server said was not there.
+    gone: StdMutex<HashSet<String>>,
 }
 
 /// A round of a shared outbox through the bot's sender.
@@ -327,6 +352,7 @@ impl<R: Source, S: Store> Live<R, S> {
                 again: AtomicBool::new(false),
                 reposts: StdMutex::new(HashMap::new()),
                 rounds: OnceLock::new(),
+                gone: StdMutex::new(HashSet::new()),
             }),
         }
     }
@@ -468,15 +494,36 @@ impl<R: Source, S: Store> Live<R, S> {
         self.deliver().await.map(drop)
     }
 
-    /// [`Self::update`] of `id` in every room it is shown in that the bot is in.
-    pub async fn update_everywhere(&self, id: &str) -> Result<()> {
+    /// [`Self::update`] of `id` in every room it is shown in that the bot is in: what became
+    /// of the edit in each of them in this round.
+    pub async fn update_everywhere(&self, id: &str) -> Result<Vec<(OwnedRoomId, Edited)>> {
+        let mut edits = Vec::new();
         for shown in self.inner.source.shown().await {
             // a room the bot left: nothing to edit there
             if shown.id == id && self.joined(&shown.room).is_some() {
-                self.queue_edit(id, &shown.room).await?;
+                let key = self.queue_edit(id, &shown.room).await?;
+                edits.push((shown.room, key));
             }
         }
-        self.deliver().await.map(drop)
+        let round = self.deliver().await?;
+        let rows = self.inner.outbox.rows().await?;
+        let mut gone = self.inner.gone.lock().expect("live gone");
+        Ok(edits
+            .into_iter()
+            .map(|(room, key)| {
+                let edited = if round.failed.iter().any(|row| row.key == key) {
+                    match gone.remove(&key) {
+                        true => Edited::Gone,
+                        false => Edited::GivenUp,
+                    }
+                } else if rows.iter().any(|row| row.key == key && row.state.is_open()) {
+                    Edited::Waiting
+                } else {
+                    Edited::Out
+                };
+                (room, edited)
+            })
+            .collect())
     }
 
     /// One round of the outbox: what is due goes out. A bot runs [`Self::run`] for the rows
@@ -752,7 +799,8 @@ impl<R: Source, S: Store> Live<R, S> {
         }
         if !same_text {
             let edit = view.message.clone().edit(&event, view.notify.clone());
-            match send::post_with(room, &edit, &row.send_key(), retry).await {
+            let key = view.edit_key.clone().unwrap_or_else(|| row.send_key());
+            match send::post_with(room, &edit, &key, retry).await {
                 Ok(edit) => {
                     self.remember(room.room_id(), &event, |seen| seen.digest = Some(new));
                     self.inner
@@ -761,6 +809,13 @@ impl<R: Source, S: Store> Live<R, S> {
                         .await;
                 }
                 Err(error) => {
+                    if matches!(error.client_api_error_kind(), Some(ErrorKind::NotFound)) {
+                        self.inner
+                            .gone
+                            .lock()
+                            .expect("live gone")
+                            .insert(row.key.clone());
+                    }
                     if !classify_error(&error).0 && self.inner.repost_refused.load(Ordering::SeqCst)
                     {
                         self.repost(id, room.room_id(), &row.key).await;

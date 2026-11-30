@@ -20,7 +20,7 @@ use wiremock::{matchers, Mock, Request, Respond, ResponseTemplate};
 
 use super::*;
 use crate::{
-    outbox::Policy,
+    outbox::{memory::MemoryStore, Policy},
     reaction::{collect, consume},
     send::SendKey,
     testing::MatrixMockServer,
@@ -77,6 +77,8 @@ struct Fake {
     clock: Arc<AtomicU64>,
     /// Edits are refused for good (403).
     refuse_edits: Arc<AtomicBool>,
+    /// Edits are answered "no such event" (404, `M_NOT_FOUND`).
+    edits_gone: Arc<AtomicBool>,
     /// Reactions with this key are refused for good.
     refuse_key: Arc<Mutex<Option<String>>>,
 }
@@ -90,6 +92,7 @@ impl Fake {
             reactions: Arc::default(),
             clock: Arc::new(AtomicU64::new(1_000)),
             refuse_edits: Arc::default(),
+            edits_gone: Arc::default(),
             refuse_key: Arc::default(),
         }
     }
@@ -209,6 +212,15 @@ impl Respond for Fake {
                     self.seen.lock().unwrap().push((room, kind, txn, content));
                     return ResponseTemplate::new(403)
                         .set_body_json(json!({"errcode": "M_FORBIDDEN", "error": "no"}));
+                }
+                if content["m.relates_to"]["rel_type"] == "m.replace"
+                    && self.edits_gone.load(Ordering::SeqCst)
+                {
+                    content["_refused"] = Value::Bool(true);
+                    self.seen.lock().unwrap().push((room, kind, txn, content));
+                    return ResponseTemplate::new(404).set_body_json(
+                        json!({"errcode": "M_NOT_FOUND", "error": "no such event"}),
+                    );
                 }
                 if self.down.load(Ordering::SeqCst) {
                     content["_refused"] = Value::Bool(true);
@@ -1121,4 +1133,98 @@ async fn a_row_of_the_bots_own_in_the_outbox_it_shares_goes_out_through_its_send
         rows.iter().all(|row| row.state != State::Failed),
         "{rows:?}"
     );
+}
+
+#[tokio::test]
+async fn an_edit_everywhere_says_per_room_whether_it_went_out_waits_or_its_message_is_gone() {
+    let s = setup().await;
+    let live = s.live().await;
+    s.board.keeps("card:1", A, "$a");
+    s.board.keeps("card:1", B, "$b");
+    s.board.says("one");
+    let edited = live.update_everywhere("card:1").await.unwrap();
+    assert_eq!(
+        sorted(edited),
+        [
+            (room(A).to_owned(), Edited::Out),
+            (room(B).to_owned(), Edited::Out)
+        ]
+    );
+    // the same text: nothing to send, out all the same
+    let edited = live.update_everywhere("card:1").await.unwrap();
+    assert!(edited.iter().all(|(_, e)| *e == Edited::Out), "{edited:?}");
+    assert_eq!(s.fake.edits().len(), 2);
+
+    s.board.says("two");
+    s.fake.down(true);
+    let edited = live.update_everywhere("card:1").await.unwrap();
+    assert!(
+        edited.iter().all(|(_, e)| *e == Edited::Waiting),
+        "{edited:?}"
+    );
+    s.fake.down(false);
+
+    // the server says the message is not there: gone, not tried again
+    s.fake.edits_gone.store(true, Ordering::SeqCst);
+    s.board.says("three");
+    let edited = live.update_everywhere("card:1").await.unwrap();
+    assert!(edited.iter().all(|(_, e)| *e == Edited::Gone), "{edited:?}");
+    s.fake.edits_gone.store(false, Ordering::SeqCst);
+
+    // refused otherwise: given up
+    s.fake.refuse_edits.store(true, Ordering::SeqCst);
+    s.board.says("four");
+    let edited = live.update_everywhere("card:1").await.unwrap();
+    assert!(
+        edited.iter().all(|(_, e)| *e == Edited::GivenUp),
+        "{edited:?}"
+    );
+}
+
+fn sorted(mut edited: Vec<(OwnedRoomId, Edited)>) -> Vec<(OwnedRoomId, Edited)> {
+    edited.sort_by(|a, b| a.0.cmp(&b.0));
+    edited
+}
+
+/// The test bot's live messages, its edits keyed by their text.
+#[derive(Clone, Default)]
+struct KeyedByText(Board);
+
+impl Source for KeyedByText {
+    async fn shown(&self) -> Vec<Shown> {
+        self.0.shown().await
+    }
+    async fn render(&self, id: &str, room: &RoomId, purpose: Purpose) -> Option<View> {
+        let view = self.0.render(id, room, purpose).await?;
+        let text = view.message().to_json(None)["body"].as_str()?.to_owned();
+        Some(view.edit_key(SendKey::stored(format!("edit-{text}"))))
+    }
+    async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
+        self.0.posted(id, room, event).await
+    }
+}
+
+#[tokio::test]
+async fn an_edit_goes_with_the_key_its_view_gives() {
+    let s = setup().await;
+    s.board.keeps("card:1", A, "$a");
+    let outbox = Outbox::new("live", MemoryStore::default()).with_policy(fast());
+    let live = Live::new(s.client.clone(), KeyedByText(s.board.clone()), outbox);
+    s.board.says("one");
+    live.update("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.txns("m.room.message"), ["edit-one"]);
+    // after a restart the same edit is the same event on the server
+    let outbox = Outbox::new("live", MemoryStore::default()).with_policy(fast());
+    let live = Live::new(s.client.clone(), KeyedByText(s.board.clone()), outbox);
+    live.update("card:1", room(A)).await.unwrap();
+    let tries: Vec<String> = s
+        .fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| t.2.clone())
+        .collect();
+    assert_eq!(tries, ["edit-one", "edit-one"]);
+    assert_eq!(s.fake.edits().len(), 1);
 }

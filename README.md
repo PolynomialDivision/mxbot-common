@@ -249,6 +249,12 @@ live.update("card:17", &room).await?;               // edit it, if it is there
 inbound.recover_reactions(move |room| { let live = live.clone(); async move { live.tracked(&room).await } });
 ```
 
+`live.update_everywhere(id)` says per room what became of the edit (`live::Edited`: out,
+waiting, gone, given up), for a bot that does something of its own when a message is gone. A
+view's `.edit_key(key)` sends its edit with that transaction ID instead of its row's (a bot
+whose edits were keyed by their text keeps its keys, so an edit after a restart is the same
+event as before).
+
 `live.show_anew(id, &room, remove_old)` posts a message again instead of editing it (and
 redacts the old one once the new one is out, if asked). `live.reconcile()` (at a start, if
 wanted): what each message shows on the server is compared with what it should show, edited
