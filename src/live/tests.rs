@@ -823,6 +823,42 @@ async fn shown_anew_the_message_is_posted_again_and_the_old_one_taken_away_once_
     assert_eq!(s.fake.redacted().len(), 1);
 }
 
+#[tokio::test]
+async fn shown_anew_while_a_post_of_it_waits_is_that_post() {
+    let s = setup().await;
+    s.fake.down(true);
+    let live = s.live().await;
+    s.board.says("one");
+    // the bot's post under its own key, then twice anew, while the homeserver is away
+    let tick = SendKey::stored("weekly");
+    live.show_as("plan", room(A), Show::default().keyed(tick))
+        .await
+        .unwrap();
+    live.show_anew("plan", room(A), false).await.unwrap();
+    live.show_anew("plan", room(A), false).await.unwrap();
+    // anew in another room is a post of its own
+    live.show_anew("plan", room(B), false).await.unwrap();
+    let open = |rows: Vec<Row>| {
+        rows.iter()
+            .filter(|r| r.state.is_open())
+            .map(|r| r.room.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(open(live.outbox().rows().await.unwrap()), [A, B]);
+    drop(live);
+
+    // a restart, the homeserver is back: one post in each room, the first with its own key
+    s.fake.down(false);
+    let live = s.live().await;
+    live.show_anew("plan", room(A), false).await.unwrap();
+    live.deliver().await.unwrap();
+    assert_eq!(s.fake.posts(), ["new: one", "new: one"]);
+    assert_eq!(s.board.event("plan", A).unwrap().as_str(), "$ev-weekly");
+    // once it is out, anew is a post again
+    live.show_anew("plan", room(A), false).await.unwrap();
+    assert_eq!(s.fake.posts().len(), 3);
+}
+
 // ── reaction: collect, consume ──────────────────────────────────────────────
 
 #[tokio::test]

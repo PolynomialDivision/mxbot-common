@@ -513,7 +513,9 @@ impl<R: Source, S: Store> Live<R, S> {
 
     /// Post the live message `id` in `room` anew, as it is now, instead of editing it (the
     /// one there is not where people look any more, or it is gone); with `remove_old`, the
-    /// one there now is redacted once the new one is out. Then a round.
+    /// one there now is redacted once the new one is out. While a post of it in `room` still
+    /// waits, that post is the new one (asked twice while the homeserver is away: one post).
+    /// Then a round.
     pub async fn show_anew(&self, id: &str, room: &RoomId, remove_old: bool) -> Result<()> {
         self.show_as(id, room, Show::anew(remove_old))
             .await
@@ -549,6 +551,16 @@ impl<R: Source, S: Store> Live<R, S> {
         remove_old: bool,
         key: Option<&SendKey>,
     ) -> Result<String> {
+        // a post of it still waits (or is on its way): that is the new one, not a second
+        let waiting = self.inner.outbox.rows().await?.into_iter().find(|row| {
+            row.state.is_open()
+                && row.room == room
+                && row.meta["live"].as_str() == Some(id)
+                && purpose_of(&row.meta) == Some(Purpose::Post)
+        });
+        if let Some(row) = waiting {
+            return Ok(row.key);
+        }
         let old = match remove_old {
             true => self.event_of(id, room).await,
             false => None,
