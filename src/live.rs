@@ -375,7 +375,11 @@ impl<R: Source, S: Store> Live<R, S> {
                 None => self.queue_post(id, room, how.key.as_ref()).await?,
             }
         };
-        let round = self.deliver().await?;
+        // boxed: a handler that shows something stays a shallow future (the round's sends and
+        // reads are deep enough to overflow the compiler's checks in the bot)
+        let round: std::pin::Pin<Box<dyn Future<Output = Result<Round>> + Send + '_>> =
+            Box::pin(self.deliver());
+        let round = round.await?;
         self.is_out(key, &round).await
     }
 
