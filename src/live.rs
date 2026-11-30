@@ -37,8 +37,10 @@
 //!   on the server (its newest edit) is compared with what it should show, and edited where it
 //!   differs; the ones that are gone are returned, the bot decides about them.
 //!
-//! A bot whose outbox has rows of its own too delivers through one [`Sender`]: its own, which
-//! hands the rows [`Live::owns`] to the live messages' (`Live` is a [`Sender`] itself).
+//! A bot whose outbox has rows of its own too shares it: [`Live::new`] on that outbox, and
+//! [`Live::sent_by`] the bot's one [`Sender`], which hands the rows [`Live::owns`] to [`Live`]
+//! (a [`Sender`] itself) and sends its own. Every round, also the one a show starts, then goes
+//! through the bot's sender: [`Live`] never sends or gives up a row of the bot's.
 //!
 //! What is on disk: the outbox's rows, which hold a live message's name and room, never its
 //! text (rows are rendered when they go out); a sent row is kept as long as the outbox keeps
@@ -50,9 +52,10 @@ use std::{
     collections::HashMap,
     future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
     },
     time::Duration,
 };
@@ -279,7 +282,12 @@ struct Inner<R, S: Store> {
     again: AtomicBool,
     /// The row of an edit refused for good → the row of the post instead.
     reposts: StdMutex<HashMap<String, String>>,
+    /// The bot's rounds of the outbox it shares ([`Live::sent_by`]).
+    rounds: OnceLock<Rounds>,
 }
+
+/// A round of a shared outbox through the bot's sender.
+type Rounds = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Round>> + Send>> + Send + Sync>;
 
 /// What a post showed: its digest and its buttons.
 type Posted = (Option<[u8; 32]>, Vec<String>);
@@ -318,6 +326,7 @@ impl<R: Source, S: Store> Live<R, S> {
                 repost_refused: AtomicBool::new(false),
                 again: AtomicBool::new(false),
                 reposts: StdMutex::new(HashMap::new()),
+                rounds: OnceLock::new(),
             }),
         }
     }
@@ -337,6 +346,25 @@ impl<R: Source, S: Store> Live<R, S> {
     pub fn reposting_refused_edits(self) -> Self {
         self.inner.repost_refused.store(true, Ordering::SeqCst);
         self
+    }
+
+    /// The outbox is the bot's, shared with its own rows: every round of [`Live`] goes through
+    /// the bot's `sender`, which hands the rows [`Self::owns`] to [`Live`] (its
+    /// [`Sender::send`] and [`Sender::after_send`]) and sends its own; [`Live`] never sends or
+    /// gives up a row of the bot's. Once, before the first show; a second one is ignored. The
+    /// bot then delivers through [`Self::deliver`] or [`Self::run`], so its rounds go one at a
+    /// time with those of [`Live`] (two rounds at once could send a room's rows out of order).
+    pub fn sent_by<T: Sender + Send + Sync + 'static>(&self, sender: T) {
+        let sender = Arc::new(sender);
+        let outbox = self.inner.outbox.clone();
+        let client = self.inner.client.clone();
+        let rounds: Rounds = Box::new(move || {
+            let (sender, outbox, client) = (Arc::clone(&sender), outbox.clone(), client.clone());
+            Box::pin(async move { outbox.deliver_with(&client, &*sender).await })
+        });
+        if self.inner.rounds.set(rounds).is_err() {
+            warn!("Live messages: a second sender for the shared outbox is ignored");
+        }
     }
 
     pub fn source(&self) -> &R {
@@ -377,7 +405,7 @@ impl<R: Source, S: Store> Live<R, S> {
         };
         // boxed: a handler that shows something stays a shallow future (the round's sends and
         // reads are deep enough to overflow the compiler's checks in the bot)
-        let round: std::pin::Pin<Box<dyn Future<Output = Result<Round>> + Send + '_>> =
+        let round: Pin<Box<dyn Future<Output = Result<Round>> + Send + '_>> =
             Box::pin(self.deliver());
         let round = round.await?;
         self.is_out(key, &round).await
@@ -455,18 +483,10 @@ impl<R: Source, S: Store> Live<R, S> {
     /// that had to wait.
     pub async fn deliver(&self) -> Result<Round> {
         let _one_round = self.inner.delivering.lock().await;
-        let mut round = self
-            .inner
-            .outbox
-            .deliver_with(&self.inner.client, self)
-            .await?;
+        let mut round = self.round().await?;
         // a post queued during the round (an edit refused for good) goes now
         if self.inner.again.swap(false, Ordering::SeqCst) {
-            let more = self
-                .inner
-                .outbox
-                .deliver_with(&self.inner.client, self)
-                .await?;
+            let more = self.round().await?;
             round.sent.extend(more.sent);
             round.failed.extend(more.failed);
             round.delivered.extend(more.delivered);
@@ -475,6 +495,20 @@ impl<R: Source, S: Store> Live<R, S> {
             round.error = more.error.or(round.error);
         }
         Ok(round)
+    }
+
+    /// One round of the outbox: through the bot's sender when it shares it, else with
+    /// [`Live`] as the sender of all its rows.
+    async fn round(&self) -> Result<Round> {
+        match self.inner.rounds.get() {
+            Some(rounds) => rounds().await,
+            None => {
+                self.inner
+                    .outbox
+                    .deliver_with(&self.inner.client, self)
+                    .await
+            }
+        }
     }
 
     /// Deliver what had to wait, for the rest of the bot's life: a round when something was

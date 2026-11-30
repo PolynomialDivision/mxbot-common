@@ -1048,3 +1048,77 @@ async fn a_message_the_bot_says_it_shows_is_not_edited_to_the_same_text_after_a_
     live.update("card:1", room(A)).await.unwrap();
     assert_eq!(s.fake.edits().len(), 2);
 }
+
+/// A bot's own sender on an outbox it shares with its live messages: its rows say what to post
+/// in `meta["says"]`; the live messages' rows go to [`Live`].
+#[derive(Clone)]
+struct BotSender {
+    live: Live<Board>,
+}
+
+impl Sender for BotSender {
+    async fn send(&self, room: &Room, row: &Row, retry: Retry) -> Sent {
+        if Live::<Board>::owns(row) {
+            return self.live.send(room, row, retry).await;
+        }
+        let Some(says) = row.meta["says"].as_str() else {
+            return Sent::Failed("not the bot's row".to_owned());
+        };
+        match send::post_with(room, &Message::plain(says), &row.send_key(), retry).await {
+            Ok(event) => Sent::Event(event),
+            Err(error) => Sent::Error(error),
+        }
+    }
+
+    async fn after_send(&self, room: &Room, row: &Row, event: &EventId) -> bool {
+        match Live::<Board>::owns(row) {
+            true => self.live.after_send(room, row, event).await,
+            false => true,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_row_of_the_bots_own_in_the_outbox_it_shares_goes_out_through_its_sender() {
+    let s = setup().await;
+    let outbox = Outbox::new(
+        "bot",
+        JsonStore::open(s.dir.path().join("bot.json")).unwrap(),
+    )
+    .with_policy(fast());
+    let live = Live::new(s.client.clone(), s.board.clone(), outbox.clone());
+    live.sent_by(BotSender { live: live.clone() });
+
+    // the bot's own rows, ahead of the live message in its room and in another room
+    for (key, room_id, says) in [("mine:1", A, "hello"), ("mine:2", B, "elsewhere")] {
+        outbox
+            .enqueue(Outgoing::later(key, room(room_id)).meta(json!({ "says": says })))
+            .await
+            .unwrap();
+    }
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+
+    assert_eq!(s.fake.posts(), ["hello", "new: one", "elsewhere"]);
+    let rows = outbox.rows().await.unwrap();
+    for key in ["mine:1", "mine:2"] {
+        let row = rows.iter().find(|row| row.key == key).unwrap();
+        assert_eq!(row.state, State::Sent, "{key}: {:?}", row.last_error);
+    }
+    assert!(s.board.event("card:1", A).is_some());
+
+    // an edit of the live message: through the bot's sender too, nothing given up
+    outbox
+        .enqueue(Outgoing::later("mine:3", room(A)).meta(json!({ "says": "again" })))
+        .await
+        .unwrap();
+    s.board.says("two");
+    live.update("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.posts(), ["hello", "new: one", "elsewhere", "again"]);
+    assert_eq!(s.fake.edits().len(), 1);
+    let rows = outbox.rows().await.unwrap();
+    assert!(
+        rows.iter().all(|row| row.state != State::Failed),
+        "{rows:?}"
+    );
+}

@@ -267,10 +267,19 @@ let out = live.show_as("screen", &room, live::Show::anew(false).keyed(row.send_k
 The bot hears `Source::posted`, `Source::edited` (the edit's event) and
 `Source::buttons_placed`, and `Source::showing(.., complete)` once a message shows what it
 rendered (`complete`: with all its buttons). `.reposting_refused_edits()` posts a message anew
-when the server refuses its edit for good. `Live` delivers every row of its outbox itself, so
-its outbox holds its rows only; for messages the bot shows again from its own state after a
-start, `outbox::memory::MemoryStore` keeps nothing on disk (with `Policy::forget_done`, nothing
-of a done row either).
+when the server refuses its edit for good. For messages the bot shows again from its own state
+after a start, `outbox::memory::MemoryStore` keeps nothing on disk (with `Policy::forget_done`,
+nothing of a done row either).
+
+A bot with an outbox of its own shares it with `Live` instead of keeping a second one: its one
+`Sender` hands the rows `Live::owns` to `Live` and sends its own, and every round (also the one
+a show starts) goes through it; `Live` never sends or gives up a row of the bot's.
+
+```rust
+let live = Live::new(client.clone(), Alerts(..), outbox.clone());
+live.sent_by(BotSender { live: live.clone(), .. });   // send: Live::owns(row) → live.send(..), after_send likewise
+supervise("outbox", live.clone().run());              // the bot's rounds, one at a time with Live's
+```
 
 ## Scheduled posts (feature `schedule`)
 
