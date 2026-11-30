@@ -222,6 +222,24 @@ impl Homeserver {
                 );
         })
         .await;
+        // what the server says about it, as the sync did (the console asks:
+        // `private::Verdicts`)
+        let member = |who: &UserId| {
+            json!({"type": "m.room.member", "state_key": who, "sender": who,
+                   "content": {"membership": "join"}, "event_id": format!("$member-{who}"),
+                   "origin_server_ts": 0})
+        };
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/_matrix/client/v3/rooms/{room}/state"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([member(&bot.user_id), member(admin)])),
+            )
+            .with_priority(DEFAULT_PRIORITY)
+            .mount(self.server.server())
+            .await;
     }
 }
 

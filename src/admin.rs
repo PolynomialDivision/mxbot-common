@@ -15,7 +15,10 @@
 //! ```
 //!
 //! Access requires, in this order: the sender is a configured admin; the
-//! room is the bot's direct chat with exactly that admin; the message was
+//! room is the bot's direct chat with exactly that admin (its `m.direct` names the admin) and
+//! a private chat of the two by the bot's one verdict ([`crate::private::Verdicts`]: nobody
+//! else in it, invited or knocking, the join rule `invite`, encrypted; with
+//! `require_encryption = false` an unencrypted one counts too); the message was
 //! end-to-end encrypted (unless `require_encryption = false`); and, if
 //! `require_verified_device = true`: it was sent from a device the bot has
 //! verified (from an unverified device only `!admin verify` runs, so the
@@ -24,7 +27,9 @@
 //! only work in a direct chat with the bot, anyone else gets no answer.
 //!
 //! Bot-specific commands sent by an admin in such a chat are reported as
-//! [`Dispatch::AdminDm`] so the bot can run them and answer privately.
+//! [`Dispatch::AdminDm`] so the bot can run them and answer privately. When the server could
+//! not say whether the chat is private, the console says [`Dispatch::Later`]: the pipeline
+//! hands the message over again a little later.
 //!
 //! Who is an admin ([`Admins`]): the configured `admin_users`, plus, for a bot that reads the
 //! directory, the house accounts of the members of `[security] admin_groups` while its last
@@ -55,6 +60,7 @@ use tracing::{info, warn};
 use crate::{
     command::{Commands, Parsed, Spec},
     config::{AdminDmConfig, Trust},
+    private::{Privacy, Verdicts, Why},
     rooms::admin_dm_partner,
     settings::SettingsStore,
     verify::VerificationService,
@@ -199,6 +205,9 @@ pub enum Dispatch {
     AdminDm,
     /// Not for the console: process normally.
     Continue,
+    /// Whether the chat is private could not be asked ([`crate::private::Privacy::Unknown`]):
+    /// again later.
+    Later,
 }
 
 /// Whether a message may use the admin console.
@@ -211,7 +220,11 @@ enum Access {
     /// only `!admin verify` runs, so the admin can fix exactly that.
     Unverified(&'static str),
     Granted,
+    /// Whether the chat is private could not be asked.
+    Unsure,
 }
+
+const ENCRYPT: &str = "Enable encryption here or start a new encrypted direct chat";
 
 struct Inner {
     client: Client,
@@ -224,6 +237,7 @@ struct Inner {
     settings: Option<SettingsStore>,
     help: Option<String>,
     started: Instant,
+    privacy: Verdicts,
 }
 
 /// Shared admin command handling; cheap to clone.
@@ -257,6 +271,7 @@ impl AdminConsole {
         verification: VerificationService,
         settings: Option<SettingsStore>,
         help: Option<String>,
+        privacy: Verdicts,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -270,6 +285,7 @@ impl AdminConsole {
                 settings,
                 help,
                 started: Instant::now(),
+                privacy,
             }),
         }
     }
@@ -288,9 +304,15 @@ impl AdminConsole {
         &self.inner.admins
     }
 
-    /// Whether `room` is a direct chat with one of the admins.
+    /// Whether `room` is a direct chat with one of the admins (its `m.direct` says so: where
+    /// the console listens; whether it is private, [`AdminConsole::is_console`] asks).
     pub fn is_admin_dm(&self, room: &Room) -> bool {
         admin_dm_partner(room, &self.admins()).is_some()
+    }
+
+    /// The bot's verdict on its private chats, the one the console asks.
+    pub fn privacy(&self) -> &Verdicts {
+        &self.inner.privacy
     }
 
     /// Whether a message that isn't text (a file, say) passes what a console
@@ -302,7 +324,22 @@ impl AdminConsole {
         sender: &UserId,
         encryption: Option<&EncryptionInfo>,
     ) -> bool {
-        self.access(room, sender, encryption).await == Access::Granted
+        self.console(room, sender, encryption).await == Some(true)
+    }
+
+    /// [`AdminConsole::is_console`], `None` when whether the chat is private could not be
+    /// asked.
+    pub(crate) async fn console(
+        &self,
+        room: &Room,
+        sender: &UserId,
+        encryption: Option<&EncryptionInfo>,
+    ) -> Option<bool> {
+        match self.access(room, sender, encryption).await {
+            Access::Granted => Some(true),
+            Access::Unsure => None,
+            _ => Some(false),
+        }
     }
 
     /// [`AdminConsole::is_console`] for a reaction (a keycap, a ✅ on the bot's question).
@@ -317,15 +354,48 @@ impl AdminConsole {
         sender: &UserId,
         encryption: Option<&EncryptionInfo>,
     ) -> bool {
+        self.console_reaction(room, sender, encryption).await == Some(true)
+    }
+
+    /// [`AdminConsole::is_console_reaction`], `None` when whether the chat is private could
+    /// not be asked.
+    pub(crate) async fn console_reaction(
+        &self,
+        room: &Room,
+        sender: &UserId,
+        encryption: Option<&EncryptionInfo>,
+    ) -> Option<bool> {
         if encryption.is_some() {
-            return self.is_console(room, sender, encryption).await;
+            return self.console(room, sender, encryption).await;
         }
         let policy = &self.inner.policy;
-        policy.enabled
+        if !(policy.enabled
             && !policy.require_verified_device
             && self.is_admin(sender)
-            && admin_dm_partner(room, &self.admins()).as_deref() == Some(sender)
-            && (!policy.require_encryption || room.encryption_state().is_encrypted())
+            && admin_dm_partner(room, &self.admins()).as_deref() == Some(sender))
+        {
+            return Some(false);
+        }
+        match self.private(room, sender).await {
+            Access::Granted => {}
+            Access::Unsure => return None,
+            _ => return Some(false),
+        }
+        Some(!policy.require_encryption || room.encryption_state().is_encrypted())
+    }
+
+    /// The one verdict on `room` as `sender`'s console chat: [`Access::Granted`] when it is
+    /// private (or only unencrypted, where encryption is not required).
+    async fn private(&self, room: &Room, sender: &UserId) -> Access {
+        match self.inner.privacy.of(room, sender).await {
+            Privacy::Private => Access::Granted,
+            Privacy::NotPrivate(Why::Unencrypted) if !self.inner.policy.require_encryption => {
+                Access::Granted
+            }
+            Privacy::NotPrivate(Why::Unencrypted) => Access::Denied(ENCRYPT),
+            Privacy::NotPrivate(_) => Access::None,
+            Privacy::Unknown => Access::Unsure,
+        }
     }
 
     async fn access(
@@ -340,10 +410,14 @@ impl AdminConsole {
         if admin_dm_partner(room, &self.admins()).as_deref() != Some(sender) {
             return Access::None;
         }
+        match self.private(room, sender).await {
+            Access::Granted => {}
+            other => return other,
+        }
         if self.inner.policy.require_encryption
             && (encryption.is_none() || !room.encryption_state().is_encrypted())
         {
-            return Access::Denied("Enable encryption here or start a new encrypted direct chat");
+            return Access::Denied(ENCRYPT);
         }
         if self.inner.policy.require_verified_device {
             let trust = self.inner.trust;
@@ -432,6 +506,7 @@ impl AdminConsole {
         let command = parse(body);
 
         match self.access(room, sender, encryption).await {
+            Access::Unsure => Dispatch::Later,
             Access::Granted => match command {
                 Some(command) => {
                     let reply = self.run(sender, command).await;
@@ -1002,6 +1077,12 @@ mod tests {
             }));
         }
         let count = members.len() as u32 + 1;
+        // the server's `/state`, as the sync has it (the console asks: `private::Verdicts`)
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(r"/rooms/[^/]+/state$"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(state.clone()))
+            .mount(server.server())
+            .await;
         server
             .mock_sync()
             .ok_and_run(&client, |builder| {
@@ -1053,6 +1134,7 @@ mod tests {
             verification,
             None,
             None,
+            Verdicts::new(),
         );
         let room = client.get_room(room_id).expect("the synced room");
         (server, console, room)
@@ -1159,6 +1241,52 @@ mod tests {
             !console
                 .is_console_reaction(&room, user_id!("@resident:example.org"), None)
                 .await
+        );
+    }
+
+    #[tokio::test]
+    async fn the_console_hands_a_command_back_when_the_server_cannot_say_whether_its_chat_is_private(
+    ) {
+        let (server, console, room) = console_in(room_id!("!dm:example.org"), &[ADMIN], true).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(r"/rooms/[^/]+/state$"))
+            .respond_with(wiremock::ResponseTemplate::new(502))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(server.server())
+            .await;
+        let dispatch = console.handle(&room, &command("!admin status"), None).await;
+        assert!(matches!(dispatch, Dispatch::Later), "{dispatch:?}");
+        assert!(replies(&server).await.is_empty());
+        // asked again, it answers
+        let dispatch = console.handle(&room, &command("!admin status"), None).await;
+        assert!(matches!(dispatch, Dispatch::Handled));
+        assert_eq!(replies(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_direct_chat_the_server_shows_someone_else_in_is_no_console() {
+        let (server, console, room) = console_in(room_id!("!dm:example.org"), &[ADMIN], true).await;
+        let bot = room.client().user_id().unwrap().to_string();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(r"/rooms/[^/]+/state$"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                member(&bot),
+                member(ADMIN),
+                {"type": "m.room.member", "state_key": "@eve:example.org", "sender": ADMIN,
+                 "event_id": "$invite-eve", "origin_server_ts": 1,
+                 "content": {"membership": "invite"}},
+            ])))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let dispatch = console.handle(&room, &command("!admin status"), None).await;
+        assert!(matches!(dispatch, Dispatch::Handled));
+        let replies = replies(&server).await;
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(
+            replies[0]["body"],
+            "🔒 Admin commands only work in a direct chat with me."
         );
     }
 }

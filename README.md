@@ -459,6 +459,23 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   `PREFERRED_ROOM_VERSIONS`), fresh checks asked of the server
   (`is_private_dm`, `is_joined_now`, and `is_private_chat_of_member`:
   joined to the main room and the chat still just the bot and them).
+  One definition of a private chat (`judge_state`: the bot and the user joined,
+  nobody else joined, invited or knocking, the join rule `invite`, encrypted)
+  and one verdict a bot holds on it (`bot.privacy()`, a `Verdicts`, shared with
+  the admin console): asked of the server once, then held while the room's
+  state as the sync brings it says nothing against it, for at most
+  `CONFIRMED_FOR`. A third person joining, invited or knocking, a new join rule
+  or the user leaving counts from the sync that brings it on. `Privacy` tells
+  "not private" (`NotPrivate(Why)`) from "could not ask" (`Unknown`: ask again,
+  `ASK_AGAIN`; never leave or answer elsewhere for it).
+
+  ```rust
+  match bot.privacy().of(&room, &user).await {
+      Privacy::Private => answer_there(&room).await,
+      Privacy::NotPrivate(_) => {}                                  // say nothing there
+      Privacy::Unknown => return Outcome::RetryIn(private::ASK_AGAIN),
+  }
+  ```
 * `persist`: atomic JSON load/save for bot state files.
 * `clock` / `schedule` (feature `schedule`): see above.
 * `retry`: `Backoff` with optional jitter.

@@ -173,6 +173,7 @@ impl BotBuilder {
             verification.clone(),
             self.settings,
             self.admin_help,
+            crate::private::Verdicts::new(),
         );
 
         Ok(Bot {
@@ -336,6 +337,12 @@ impl Bot {
             }
         }
         session_end()
+    }
+
+    /// The bot's one verdict on its private chats ([`crate::private::Verdicts`]), shared with
+    /// its admin console.
+    pub fn privacy(&self) -> crate::private::Verdicts {
+        self.admin.privacy().clone()
     }
 
     /// Whether `room` is `user`'s private chat with the bot and `user` is a

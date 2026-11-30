@@ -5,8 +5,19 @@
 //! mark any room as direct). Everything here fails closed: an error, an
 //! extra member, a pending invite or a missing encryption event all mean
 //! "not private" / "not a member".
+//!
+//! There is one definition of a private chat ([`judge_state`]) and one verdict on it that a
+//! bot keeps ([`Verdicts`]): asked of the server, then held while the room's state, as the
+//! sync brings it, says nothing against it.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use matrix_sdk::{
@@ -17,14 +28,21 @@ use matrix_sdk::{
             state::{get_state_event_for_key, get_state_events},
         },
         assign,
-        events::{room::encryption::RoomEncryptionEventContent, InitialStateEvent, StateEventType},
+        events::{
+            room::{
+                encryption::RoomEncryptionEventContent, join_rules::JoinRule,
+                member::MembershipState,
+            },
+            InitialStateEvent, StateEventType,
+        },
         int,
         serde::Raw,
-        RoomId, RoomVersionId, UserId,
+        OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
     },
-    Client, Room,
+    Client, Room, RoomMemberships, RoomState,
 };
 use serde_json::Value;
+use tokio::time::Instant;
 
 /// Room versions the fleet has tested for new private chats, best first.
 pub const PREFERRED_ROOM_VERSIONS: [RoomVersionId; 3] =
@@ -268,6 +286,252 @@ pub async fn private_dm_state(client: &Client, room_id: &RoomId, user: &UserId) 
     }
 }
 
+/// How long a bot waits before it asks again about a chat the server could not say anything
+/// about ([`Privacy::Unknown`]): for [`crate::dispatch::Outcome::RetryIn`].
+pub const ASK_AGAIN: Duration = Duration::from_secs(30);
+
+/// How long a verdict "private" is held before the server is asked again, even while the
+/// synced state says nothing against it (a sync that is stuck brings no news).
+pub const CONFIRMED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// The bot's verdict on its private chats ([`judge_state`]), cheap to clone: one per bot
+/// ([`crate::Bot::privacy`]), shared by the admin console and the bot's own private chats.
+///
+/// A chat is private when the server said so ([`private_dm_state`]) within
+/// [`CONFIRMED_FOR`] and the bot's store, as the sync has brought the room's state since,
+/// says nothing against it: nobody but the bot and the user joined, invited or knocking, the
+/// user not gone, the join rule still `invite`, the encryption unchanged. The store is read
+/// at every verdict, so a third person joining or invited, or a new join rule, counts from
+/// the sync that brings it on, before any event of that sync is handled; a task per chat
+/// follows the same state (`Room::subscribe_to_state_events`) and drops the verdict when it
+/// changes. Only "private" is held; "not private" and "could not ask" are asked again at
+/// the next verdict.
+///
+/// Held in memory only, per chat: its room ID, the user's ID, until when. Nothing on disk.
+#[derive(Clone)]
+pub struct Verdicts(Arc<VerdictsInner>);
+
+struct VerdictsInner {
+    held: Mutex<HashMap<OwnedRoomId, Held>>,
+    hold_for: Duration,
+    next: AtomicU64,
+}
+
+struct Held {
+    user: OwnedUserId,
+    until: Instant,
+    generation: u64,
+    watch: tokio::task::AbortHandle,
+}
+
+impl Default for Verdicts {
+    fn default() -> Self {
+        Self::holding_for(CONFIRMED_FOR)
+    }
+}
+
+impl Verdicts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Verdicts held for `hold_for` instead of [`CONFIRMED_FOR`].
+    pub fn holding_for(hold_for: Duration) -> Self {
+        Self(Arc::new(VerdictsInner {
+            held: Mutex::default(),
+            hold_for,
+            next: AtomicU64::new(0),
+        }))
+    }
+
+    /// Whether `room` is a private chat of the bot and `user` now.
+    pub async fn of(&self, room: &Room, user: &UserId) -> Privacy {
+        let client = room.client();
+        let Some(bot) = client.user_id().map(ToOwned::to_owned) else {
+            return Privacy::Unknown;
+        };
+        let room_id = room.room_id();
+        match against(room, &bot, user).await {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                self.forget(room_id);
+                return Privacy::NotPrivate(why);
+            }
+            Err(error) => {
+                tracing::warn!(%room_id, %error, "Could not read a chat's state from the store");
+                self.forget(room_id);
+                return Privacy::Unknown;
+            }
+        }
+        if self.holds(room_id, user) {
+            return Privacy::Private;
+        }
+        let privacy = match private_dm_state(&client, room_id, user).await {
+            // what the sync brought while the server was asked counts too
+            Privacy::Private => match against(room, &bot, user).await {
+                Ok(None) => Privacy::Private,
+                Ok(Some(why)) => Privacy::NotPrivate(why),
+                Err(_) => Privacy::Unknown,
+            },
+            other => other,
+        };
+        if privacy.is_private() {
+            self.hold(room, user);
+        } else {
+            self.forget(room_id);
+        }
+        privacy
+    }
+
+    /// [`Verdicts::of`] is [`Privacy::Private`].
+    pub async fn is_private(&self, room: &Room, user: &UserId) -> bool {
+        self.of(room, user).await.is_private()
+    }
+
+    /// Drop what is held about `room`: the next verdict asks the server.
+    pub fn forget(&self, room: &RoomId) {
+        if let Some(held) = self.lock().remove(room) {
+            held.watch.abort();
+        }
+    }
+
+    /// How many chats are held as private now.
+    pub fn held(&self) -> usize {
+        self.lock().len()
+    }
+
+    fn holds(&self, room: &RoomId, user: &UserId) -> bool {
+        let mut held = self.lock();
+        match held.get(room) {
+            Some(h) if h.user == user && Instant::now() < h.until => true,
+            Some(_) => {
+                if let Some(h) = held.remove(room) {
+                    h.watch.abort();
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn hold(&self, room: &Room, user: &UserId) {
+        let generation = self.0.next.fetch_add(1, Ordering::Relaxed);
+        let watch = tokio::spawn(watch(
+            Arc::downgrade(&self.0),
+            room.clone(),
+            user.to_owned(),
+            generation,
+            self.0.hold_for,
+        ))
+        .abort_handle();
+        let held = Held {
+            user: user.to_owned(),
+            until: Instant::now() + self.0.hold_for,
+            generation,
+            watch,
+        };
+        if let Some(old) = self.lock().insert(room.room_id().to_owned(), held) {
+            old.watch.abort();
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<OwnedRoomId, Held>> {
+        self.0.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Follow `room`'s members, join rule and encryption as the sync brings them; drop the verdict
+/// held under `generation` as soon as the store says something against it, or when it runs
+/// out.
+async fn watch(
+    verdicts: Weak<VerdictsInner>,
+    room: Room,
+    user: OwnedUserId,
+    generation: u64,
+    hold_for: Duration,
+) {
+    use futures_util::StreamExt;
+    let Some(bot) = room.client().user_id().map(ToOwned::to_owned) else {
+        return;
+    };
+    let mut changes = futures_util::stream::select_all([
+        room.subscribe_to_state_events(StateEventType::RoomMember)
+            .boxed(),
+        room.subscribe_to_state_events(StateEventType::RoomJoinRules)
+            .boxed(),
+        room.subscribe_to_state_events(StateEventType::RoomEncryption)
+            .boxed(),
+    ]);
+    let end = tokio::time::sleep(hold_for);
+    tokio::pin!(end);
+    loop {
+        tokio::select! {
+            () = &mut end => break,
+            change = changes.next() => {
+                if change.is_none() || !matches!(against(&room, &bot, &user).await, Ok(None)) {
+                    break;
+                }
+            }
+        }
+    }
+    let Some(inner) = verdicts.upgrade() else {
+        return;
+    };
+    let mut held = inner.held.lock().unwrap_or_else(|e| e.into_inner());
+    if held
+        .get(room.room_id())
+        .is_some_and(|h| h.generation == generation)
+    {
+        held.remove(room.room_id());
+    }
+}
+
+/// What the bot's store says against `room` being a private chat of `bot` and `user`: the
+/// room's state as the sync brought it. `None`: nothing (whatever it does not know, the
+/// server was asked about). `Err`: the store could not be read.
+async fn against(room: &Room, bot: &UserId, user: &UserId) -> matrix_sdk::Result<Option<Why>> {
+    if room.state() != RoomState::Joined
+        || room.joined_members_count() > 2
+        || room.invited_members_count() > 0
+    {
+        return Ok(Some(Why::Others));
+    }
+    let active = room
+        .members_no_sync(RoomMemberships::JOIN | RoomMemberships::INVITE | RoomMemberships::KNOCK)
+        .await?;
+    if active
+        .iter()
+        .any(|m| m.user_id() != bot && m.user_id() != user)
+    {
+        return Ok(Some(Why::Others));
+    }
+    if let Some(member) = room.get_member_no_sync(user).await? {
+        if *member.membership() != MembershipState::Join {
+            return Ok(Some(Why::NotJoined));
+        }
+    }
+    if room
+        .join_rule()
+        .is_some_and(|rule| !matches!(rule, JoinRule::Invite))
+    {
+        return Ok(Some(Why::JoinRule));
+    }
+    if let Some(raw) = room
+        .get_state_event_static::<RoomEncryptionEventContent>()
+        .await?
+    {
+        use matrix_sdk::deserialized_responses::RawSyncOrStrippedState;
+        let event: Option<Value> = match raw {
+            RawSyncOrStrippedState::Sync(raw) => raw.deserialize_as().ok(),
+            RawSyncOrStrippedState::Stripped(raw) => raw.deserialize_as().ok(),
+        };
+        if event.is_some_and(|e| e["content"]["algorithm"] != MEGOLM) {
+            return Ok(Some(Why::Unencrypted));
+        }
+    }
+    Ok(None)
+}
+
 /// No answer a client can act on: a network error, or a status the server may get over
 /// ([`crate::send::classify_error`]).
 fn no_answer(error: &matrix_sdk::HttpError) -> bool {
@@ -383,7 +647,14 @@ mod tests {
         // no join rule is `invite` (the server's auth rules say so)
         assert!(is_private_state(&events(None), "@bot:x", "@a:x"));
         assert!(is_private_state(&events(Some("invite")), "@bot:x", "@a:x"));
-        for rule in ["public", "knock", "restricted", "knock_restricted", "private", "x"] {
+        for rule in [
+            "public",
+            "knock",
+            "restricted",
+            "knock_restricted",
+            "private",
+            "x",
+        ] {
             assert!(
                 !is_private_state(&events(Some(rule)), "@bot:x", "@a:x"),
                 "{rule}"
@@ -393,7 +664,8 @@ mod tests {
 
     #[test]
     fn why_a_chat_is_not_private() {
-        let enc = json!({"type":"m.room.encryption","content":{"algorithm":"m.megolm.v1.aes-sha2"}});
+        let enc =
+            json!({"type":"m.room.encryption","content":{"algorithm":"m.megolm.v1.aes-sha2"}});
         let two = vec![member("@bot:x", "join"), member("@a:x", "join")];
         assert_eq!(judge_state(&two, "@bot:x", "@a:x"), Err(Why::Unencrypted));
         let mut chat = two.clone();
@@ -405,10 +677,17 @@ mod tests {
         let mut crowded = vec![member("@third:x", "invite"), member("@bot:x", "join")];
         crowded.push(member("@a:x", "invite"));
         assert_eq!(judge_state(&crowded, "@bot:x", "@a:x"), Err(Why::Others));
-        let invited = vec![member("@bot:x", "join"), member("@a:x", "invite"), enc.clone()];
+        let invited = vec![
+            member("@bot:x", "join"),
+            member("@a:x", "invite"),
+            enc.clone(),
+        ];
         assert_eq!(judge_state(&invited, "@bot:x", "@a:x"), Err(Why::NotJoined));
         let without_bot = vec![member("@bot:x", "leave"), member("@a:x", "join"), enc];
-        assert_eq!(judge_state(&without_bot, "@bot:x", "@a:x"), Err(Why::Others));
+        assert_eq!(
+            judge_state(&without_bot, "@bot:x", "@a:x"),
+            Err(Why::Others)
+        );
     }
 
     fn capability(available: &[(&str, RoomVersionStability)]) -> RoomVersionsCapability {
@@ -533,5 +812,281 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(requests, 1, "no second room");
         }
+    }
+
+    // ── The verdict a bot holds ──────────────────────────────────────────────
+
+    use matrix_sdk::ruma::{
+        event_id,
+        events::room::{join_rules::JoinRule, member::MembershipState},
+        room_id, OwnedUserId,
+    };
+    use matrix_sdk_test::{event_factory::EventFactory, JoinedRoomBuilder};
+
+    const USER: &str = "@resident:example.org";
+    const THIRD: &str = "@third:example.org";
+
+    fn chat_state(bot: &str) -> Value {
+        json!([
+            {"type": "m.room.member", "state_key": bot, "sender": bot,
+             "content": {"membership": "join"}, "event_id": "$m1", "origin_server_ts": 0},
+            {"type": "m.room.member", "state_key": USER, "sender": USER,
+             "content": {"membership": "join"}, "event_id": "$m2", "origin_server_ts": 0},
+            {"type": "m.room.join_rules", "state_key": "", "sender": bot,
+             "content": {"join_rule": "invite"}, "event_id": "$j", "origin_server_ts": 0},
+            {"type": "m.room.encryption", "state_key": "", "sender": bot,
+             "content": {"algorithm": "m.megolm.v1.aes-sha2"}, "event_id": "$e",
+             "origin_server_ts": 0},
+        ])
+    }
+
+    /// A private chat of the bot and [`USER`], as the store knows it from a sync and as the
+    /// server's `/state` says it is: answered with `state` (a mock that stays, so it says
+    /// "private" also after the sync has brought something else).
+    async fn private_chat(state: ResponseTemplate) -> (MatrixMockServer, Client, Room) {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!chat:example.org");
+        let bot = client.user_id().unwrap().to_owned();
+        let user = OwnedUserId::try_from(USER).unwrap();
+        let f = EventFactory::new().room(room_id);
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(room_id)
+                        .add_state_event(f.member(&bot).into_raw_sync_state())
+                        .add_state_event(f.member(&user).into_raw_sync_state())
+                        .add_state_event(
+                            f.room_join_rules(JoinRule::Invite)
+                                .sender(&bot)
+                                .into_raw_sync_state(),
+                        )
+                        .add_state_event(f.room_encryption().sender(&bot).into_raw_sync_state())
+                        .set_joined_members_count(2),
+                );
+            })
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/[^/]+/state$"))
+            .respond_with(state)
+            .mount(server.server())
+            .await;
+        let room = client.get_room(room_id).unwrap();
+        (server, client, room)
+    }
+
+    async fn state_requests(server: &MatrixMockServer) -> usize {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/state"))
+            .count()
+    }
+
+    /// One sync of `client` that brings `event` into the chat's timeline.
+    async fn sync_event(
+        server: &MatrixMockServer,
+        client: &Client,
+        event: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>,
+    ) {
+        server
+            .mock_sync()
+            .ok_and_run(client, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(room_id!("!chat:example.org")).add_timeline_event(event),
+                );
+            })
+            .await;
+    }
+
+    fn user() -> OwnedUserId {
+        OwnedUserId::try_from(USER).unwrap()
+    }
+
+    fn third() -> OwnedUserId {
+        OwnedUserId::try_from(THIRD).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_private_chat_is_asked_of_the_server_once_and_then_held() {
+        let (server, client, room) = private_chat(
+            ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+        )
+        .await;
+        assert_eq!(client.user_id().unwrap(), "@example:localhost");
+        let verdicts = Verdicts::new();
+        assert_eq!(verdicts.of(&room, &user()).await, Privacy::Private);
+        assert_eq!(verdicts.of(&room, &user()).await, Privacy::Private);
+        assert_eq!(state_requests(&server).await, 1);
+        assert_eq!(verdicts.held(), 1);
+        // someone else in that room: not their private chat, asked again
+        assert_eq!(
+            verdicts.of(&room, &third()).await,
+            Privacy::NotPrivate(Why::Others)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_the_server_cannot_say_anything_about_is_asked_again() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!chat:example.org");
+        server.sync_joined_room(&client, room_id).await;
+        let room = client.get_room(room_id).unwrap();
+        Mock::given(method("GET"))
+            .and(path_regex(r"/state$"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .mount(server.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/state$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+            )
+            .mount(server.server())
+            .await;
+        let verdicts = Verdicts::new();
+        assert_eq!(verdicts.of(&room, &user()).await, Privacy::Unknown);
+        assert_eq!(verdicts.held(), 0);
+        assert_eq!(verdicts.of(&room, &user()).await, Privacy::Private);
+    }
+
+    /// The verdict is right from the sync that brings a change on (the next event of the
+    /// room is handled after it), though the server's `/state` mock still says "private".
+    async fn after(
+        change: impl FnOnce(
+            &EventFactory,
+            &OwnedUserId,
+        ) -> matrix_sdk::ruma::serde::Raw<
+            matrix_sdk::ruma::events::AnySyncTimelineEvent,
+        >,
+        why: Why,
+    ) {
+        let (server, client, room) = private_chat(
+            ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+        )
+        .await;
+        let bot = client.user_id().unwrap().to_owned();
+        let verdicts = Verdicts::new();
+        assert_eq!(verdicts.of(&room, &user()).await, Privacy::Private);
+        let f = EventFactory::new().room(room.room_id());
+        sync_event(&server, &client, change(&f, &bot)).await;
+        assert_eq!(verdicts.of(&room, &user()).await, Privacy::NotPrivate(why));
+        assert_eq!(verdicts.held(), 0);
+        assert_eq!(
+            state_requests(&server).await,
+            1,
+            "the store said so; the server was not asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_third_person_joining_ends_the_verdict_at_once() {
+        after(|f, _| f.member(third()).into_raw_sync(), Why::Others).await;
+    }
+
+    #[tokio::test]
+    async fn a_third_person_invited_ends_the_verdict_at_once() {
+        after(
+            |f, _| f.member(user()).invited(third()).into_raw_sync(),
+            Why::Others,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_third_person_knocking_ends_the_verdict_at_once() {
+        after(
+            |f, _| {
+                f.member(third())
+                    .membership(MembershipState::Knock)
+                    .into_raw_sync()
+            },
+            Why::Others,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_join_rule_ends_the_verdict_at_once() {
+        after(
+            |f, _| {
+                f.room_join_rules(JoinRule::Public)
+                    .sender(user())
+                    .into_raw_sync()
+            },
+            Why::JoinRule,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_user_leaving_ends_the_verdict_at_once() {
+        after(
+            |f, _| {
+                f.member(user())
+                    .membership(MembershipState::Leave)
+                    .into_raw_sync()
+            },
+            Why::NotJoined,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_state_the_sync_brings_drops_the_held_verdict_by_itself() {
+        let (server, client, room) = private_chat(
+            ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+        )
+        .await;
+        let verdicts = Verdicts::new();
+        assert!(verdicts.is_private(&room, &user()).await);
+        assert_eq!(verdicts.held(), 1);
+        // a server that sends the state after the timeline (MSC4222, which the SDK asks for)
+        let f = EventFactory::new().room(room.room_id());
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(room.room_id())
+                        .use_state_after()
+                        .add_timeline_event(f.member(third()).event_id(event_id!("$third")))
+                        .add_state_event(
+                            f.member(third())
+                                .event_id(event_id!("$third"))
+                                .into_raw_sync_state(),
+                        ),
+                );
+            })
+            .await;
+        // nobody asks: the task that follows the room's state drops it
+        for _ in 0..100 {
+            if verdicts.held() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(verdicts.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_held_verdict_runs_out_and_the_server_is_asked_again() {
+        let (server, _client, room) = private_chat(
+            ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+        )
+        .await;
+        let verdicts = Verdicts::holding_for(Duration::from_millis(200));
+        assert!(verdicts.is_private(&room, &user()).await);
+        assert!(verdicts.is_private(&room, &user()).await);
+        assert_eq!(state_requests(&server).await, 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(verdicts.held(), 0, "its task let it go");
+        assert!(verdicts.is_private(&room, &user()).await);
+        assert_eq!(state_requests(&server).await, 2);
     }
 }

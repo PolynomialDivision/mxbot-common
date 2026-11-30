@@ -1192,21 +1192,26 @@ impl Core {
                         Dispatch::Handled => return Outcome::Done,
                         Dispatch::AdminDm => event.console = true,
                         Dispatch::Continue => {}
+                        Dispatch::Later => return Outcome::RetryIn(crate::private::ASK_AGAIN),
                     }
                 }
                 What::Said(_) | What::Edit(_) if admin.is_admin_dm(&event.room) => {
-                    event.console = admin
-                        .is_console(&event.room, &event.sender, event.encryption.as_deref())
-                        .await;
+                    match admin
+                        .console(&event.room, &event.sender, event.encryption.as_deref())
+                        .await
+                    {
+                        Some(console) => event.console = console,
+                        None => return Outcome::RetryIn(crate::private::ASK_AGAIN),
+                    }
                 }
                 What::Reaction(_) if admin.is_admin_dm(&event.room) => {
-                    event.console = admin
-                        .is_console_reaction(
-                            &event.room,
-                            &event.sender,
-                            event.encryption.as_deref(),
-                        )
-                        .await;
+                    match admin
+                        .console_reaction(&event.room, &event.sender, event.encryption.as_deref())
+                        .await
+                    {
+                        Some(console) => event.console = console,
+                        None => return Outcome::RetryIn(crate::private::ASK_AGAIN),
+                    }
                 }
                 _ => {}
             }
