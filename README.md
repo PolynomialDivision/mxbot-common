@@ -469,6 +469,16 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   "not private" (`NotPrivate(Why)`) from "could not ask" (`Unknown`: ask again,
   `ASK_AGAIN`; never leave or answer elsewhere for it).
 
+  The register of a bot's private chats (`Chats`, over the bot's own `Book`:
+  whose chat is which room and whether they joined it, kept where the bot keeps
+  it): `find` (the kept chat, with `finding_direct_chats` also their `m.direct`
+  chats, each only if private now), `open` (theirs if private, else invite them
+  again to the kept one, else `create` a new one; nothing while the server
+  cannot say: `Opened::Unsure`), `adopt` (a chat they opened, kept as theirs if
+  private), `joined` (a member event: `Joined::Greet` when they joined their
+  chat, it is private and the book says greet). Who may write to the bot stays
+  the bot's decision, before it asks the register; what it says, too.
+
   ```rust
   match bot.privacy().of(&room, &user).await {
       Privacy::Private => answer_there(&room).await,

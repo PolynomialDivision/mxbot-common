@@ -44,6 +44,10 @@ use matrix_sdk::{
 use serde_json::Value;
 use tokio::time::Instant;
 
+mod chats;
+
+pub use chats::{Book, Chats, Found, Joined, Kept, Opened};
+
 /// Room versions the fleet has tested for new private chats, best first.
 pub const PREFERRED_ROOM_VERSIONS: [RoomVersionId; 3] =
     [RoomVersionId::V12, RoomVersionId::V11, RoomVersionId::V10];
@@ -1088,5 +1092,286 @@ mod tests {
         assert_eq!(verdicts.held(), 0, "its task let it go");
         assert!(verdicts.is_private(&room, &user()).await);
         assert_eq!(state_requests(&server).await, 2);
+    }
+
+    // ── The register ────────────────────────────────────────────────────────
+
+    use crate::dispatch::Member;
+
+    /// A book in memory: user → (room, joined), and whether `joined` greets.
+    #[derive(Clone, Default)]
+    struct Memory {
+        chats: Arc<Mutex<HashMap<OwnedUserId, Kept>>>,
+        /// Greets only at the first join (`false`: at every join, a bot that keeps no flag).
+        greets_once: bool,
+    }
+
+    impl Memory {
+        fn with(user: &str, room: &str, joined: Option<bool>) -> Self {
+            let book = Self::default();
+            book.chats.lock().unwrap().insert(
+                OwnedUserId::try_from(user).unwrap(),
+                Kept {
+                    room: OwnedRoomId::try_from(room).unwrap(),
+                    joined,
+                },
+            );
+            book
+        }
+        fn kept(&self, user: &str) -> Option<Kept> {
+            self.chats
+                .lock()
+                .unwrap()
+                .get(&OwnedUserId::try_from(user).unwrap())
+                .cloned()
+        }
+    }
+
+    impl Book for Memory {
+        async fn chat_of(&self, user: &UserId) -> Result<Option<Kept>> {
+            Ok(self.chats.lock().unwrap().get(user).cloned())
+        }
+        async fn owner_of(&self, room: &RoomId) -> Result<Option<OwnedUserId>> {
+            Ok(self
+                .chats
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, k)| k.room == room)
+                .map(|(u, _)| u.clone()))
+        }
+        async fn keep(&self, user: &UserId, room: &RoomId) -> Result<()> {
+            self.chats.lock().unwrap().insert(
+                user.to_owned(),
+                Kept {
+                    room: room.to_owned(),
+                    joined: Some(false),
+                },
+            );
+            Ok(())
+        }
+        async fn joined(&self, user: &UserId, _room: &RoomId) -> Result<bool> {
+            let mut chats = self.chats.lock().unwrap();
+            let kept = chats.get_mut(user).unwrap();
+            let greet = !self.greets_once || kept.joined != Some(true);
+            kept.joined = Some(true);
+            Ok(greet)
+        }
+    }
+
+    async fn requests(server: &MatrixMockServer, verb: &str, end: &str) -> usize {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == verb && r.url.path().ends_with(end))
+            .count()
+    }
+
+    async fn answers_create_and_invite(server: &MatrixMockServer) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"/createRoom$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"room_id": "!new:example.org"})),
+            )
+            .mount(server.server())
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/invite$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(server.server())
+            .await;
+    }
+
+    fn chats(client: &Client, book: Memory) -> Chats<Memory> {
+        Chats::new(client.clone(), Verdicts::new(), book)
+    }
+
+    #[tokio::test]
+    async fn opening_a_chat_that_is_private_writes_there_and_opens_no_other() {
+        let (server, client, room) = private_chat(
+            ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+        )
+        .await;
+        answers_create_and_invite(&server).await;
+        for joined in [Some(true), None] {
+            let chats = chats(&client, Memory::with(USER, room.room_id().as_str(), joined));
+            assert!(matches!(
+                chats.open(&user()).await.unwrap(),
+                Opened::Existing(r) if r.room_id() == room.room_id()
+            ));
+        }
+        assert_eq!(requests(&server, "POST", "/createRoom").await, 0);
+        assert_eq!(requests(&server, "POST", "/invite").await, 0);
+    }
+
+    #[tokio::test]
+    async fn while_the_server_cannot_say_nothing_is_opened() {
+        let (server, client, room) = private_chat(ResponseTemplate::new(502)).await;
+        answers_create_and_invite(&server).await;
+        for joined in [Some(true), None] {
+            let chats = chats(&client, Memory::with(USER, room.room_id().as_str(), joined));
+            assert!(matches!(chats.open(&user()).await.unwrap(), Opened::Unsure));
+            assert!(matches!(chats.find(&user()).await.unwrap(), Found::Unsure));
+        }
+        assert_eq!(requests(&server, "POST", "/createRoom").await, 0);
+        assert_eq!(requests(&server, "POST", "/invite").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_chat_they_have_not_joined_yet_is_theirs_again_by_invitation() {
+        // the server: only the bot is in it so far
+        let (server, client, room) =
+            private_chat(ResponseTemplate::new(200).set_body_json(json!([
+                {"type": "m.room.member", "state_key": "@example:localhost",
+                 "sender": "@example:localhost", "content": {"membership": "join"},
+                 "event_id": "$m1", "origin_server_ts": 0},
+            ])))
+            .await;
+        answers_create_and_invite(&server).await;
+        let book = Memory::with(USER, room.room_id().as_str(), Some(false));
+        assert!(matches!(
+            chats(&client, book.clone()).open(&user()).await.unwrap(),
+            Opened::Reinvited(r) if r.room_id() == room.room_id()
+        ));
+        // a bot that does not keep whether they joined: the same
+        let book = Memory::with(USER, room.room_id().as_str(), None);
+        assert!(matches!(
+            chats(&client, book).open(&user()).await.unwrap(),
+            Opened::Reinvited(_)
+        ));
+        assert_eq!(requests(&server, "POST", "/invite").await, 2);
+        assert_eq!(requests(&server, "POST", "/createRoom").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_is_not_private_any_more_gives_way_to_a_new_one() {
+        let mut state = chat_state("@example:localhost");
+        state.as_array_mut().unwrap().push(json!(
+            {"type": "m.room.member", "state_key": THIRD, "sender": THIRD,
+             "content": {"membership": "join"}, "event_id": "$m3", "origin_server_ts": 0}
+        ));
+        let (server, client, room) =
+            private_chat(ResponseTemplate::new(200).set_body_json(state)).await;
+        answers_create_and_invite(&server).await;
+        let book = Memory::with(USER, room.room_id().as_str(), Some(true));
+        let opened = chats(&client, book.clone()).open(&user()).await.unwrap();
+        assert!(
+            matches!(&opened, Opened::Created(r) if r.room_id() == "!new:example.org"),
+            "{opened:?}"
+        );
+        assert_eq!(
+            requests(&server, "POST", "/invite").await,
+            0,
+            "joined: not again"
+        );
+        assert_eq!(
+            book.kept(USER),
+            Some(Kept {
+                room: OwnedRoomId::try_from("!new:example.org").unwrap(),
+                joined: Some(false)
+            })
+        );
+        // nobody kept: a new one
+        let book = Memory::default();
+        assert!(matches!(
+            chats(&client, book.clone()).open(&user()).await.unwrap(),
+            Opened::Created(_)
+        ));
+        assert!(book.kept(USER).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_direct_chat_they_opened_counts_when_the_bot_finds_them() {
+        let (server, client, room) = private_chat(
+            ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+        )
+        .await;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_custom_global_account_data(json!({
+                    "type": "m.direct", "content": {USER: [room.room_id()]},
+                }));
+            })
+            .await;
+        let plain = chats(&client, Memory::default());
+        assert!(matches!(plain.find(&user()).await.unwrap(), Found::None));
+        let finding = chats(&client, Memory::default()).finding_direct_chats();
+        assert!(matches!(
+            finding.find(&user()).await.unwrap(),
+            Found::Private(r) if r.room_id() == room.room_id()
+        ));
+        // taken up as theirs
+        let book = Memory::default();
+        let adopting = chats(&client, book.clone());
+        assert_eq!(
+            adopting.adopt(&room, &user()).await.unwrap(),
+            Privacy::Private
+        );
+        assert_eq!(
+            book.kept(USER).map(|k| k.room),
+            Some(room.room_id().to_owned())
+        );
+    }
+
+    fn joining(user: OwnedUserId, before: Option<MembershipState>) -> Member {
+        Member {
+            user,
+            membership: MembershipState::Join,
+            before,
+            display_name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_person_joining_their_private_chat_is_greeted_as_the_book_says() {
+        let (_server, client, room) = private_chat(
+            ResponseTemplate::new(200).set_body_json(chat_state("@example:localhost")),
+        )
+        .await;
+        let once = Memory {
+            greets_once: true,
+            ..Memory::with(USER, room.room_id().as_str(), Some(false))
+        };
+        let chats_once = chats(&client, once);
+        let join = joining(user(), Some(MembershipState::Invite));
+        assert_eq!(
+            chats_once.joined(&room, &join).await.unwrap(),
+            Joined::Greet
+        );
+        assert_eq!(
+            chats_once.joined(&room, &join).await.unwrap(),
+            Joined::Nothing
+        );
+        // every join, for a bot that keeps no flag; a profile change is no join
+        let every = chats(&client, Memory::with(USER, room.room_id().as_str(), None));
+        assert_eq!(every.joined(&room, &join).await.unwrap(), Joined::Greet);
+        assert_eq!(every.joined(&room, &join).await.unwrap(), Joined::Greet);
+        let profile = joining(user(), Some(MembershipState::Join));
+        assert_eq!(
+            every.joined(&room, &profile).await.unwrap(),
+            Joined::Nothing
+        );
+        // someone else joining it, or a chat the bot does not keep
+        let other = joining(third(), None);
+        assert_eq!(every.joined(&room, &other).await.unwrap(), Joined::Nothing);
+        let unkept = chats(&client, Memory::default());
+        assert_eq!(unkept.joined(&room, &join).await.unwrap(), Joined::Nothing);
+    }
+
+    #[tokio::test]
+    async fn a_join_the_server_cannot_say_anything_about_is_asked_again_not_greeted() {
+        let (_server, client, room) = private_chat(ResponseTemplate::new(502)).await;
+        let book = Memory {
+            greets_once: true,
+            ..Memory::with(USER, room.room_id().as_str(), Some(false))
+        };
+        let chats = chats(&client, book.clone());
+        let join = joining(user(), Some(MembershipState::Invite));
+        assert_eq!(chats.joined(&room, &join).await.unwrap(), Joined::Unsure);
+        assert_eq!(book.kept(USER).unwrap().joined, Some(false), "not noted");
     }
 }
