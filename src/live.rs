@@ -228,6 +228,20 @@ pub trait Source: Send + Sync + 'static {
         purpose: Purpose,
     ) -> impl Future<Output = Option<View>> + Send;
 
+    /// [`Self::render`], or not yet: `Err(reason)` when the bot cannot say now whether the
+    /// message may go out at all (a check it makes against the server got no answer). The post
+    /// or edit then waits and is tried again later, as a send the server may get over
+    /// ([`crate::outbox::Sent::Later`]); it is not dropped. By default what [`Self::render`]
+    /// says.
+    fn render_or_wait(
+        &self,
+        id: &str,
+        room: &RoomId,
+        purpose: Purpose,
+    ) -> impl Future<Output = Result<Option<View>, String>> + Send {
+        async move { Ok(self.render(id, room, purpose).await) }
+    }
+
     /// `id` was posted into `room` as `event`: keep it (from now on [`Self::shown`] names
     /// it). After a restart that cut this off it is called again for the same event.
     fn posted(&self, id: &str, room: &RoomId, event: &EventId) -> impl Future<Output = ()> + Send;
@@ -888,13 +902,15 @@ impl<R: Source, S: Store> Live<R, S> {
         {
             return Sent::NotNeeded;
         }
-        let Some(view) = self
+        let view = match self
             .inner
             .source
-            .render(id, room.room_id(), Purpose::Post)
+            .render_or_wait(id, room.room_id(), Purpose::Post)
             .await
-        else {
-            return Sent::NotNeeded;
+        {
+            Ok(Some(view)) => view,
+            Ok(None) => return Sent::NotNeeded,
+            Err(reason) => return Sent::Later(reason),
         };
         match send::post_with(room, &view.message, &row.send_key(), retry).await {
             Ok(event) => {
@@ -913,13 +929,15 @@ impl<R: Source, S: Store> Live<R, S> {
         let Some(event) = self.event_of(id, room.room_id()).await else {
             return Sent::NotNeeded;
         };
-        let Some(view) = self
+        let view = match self
             .inner
             .source
-            .render(id, room.room_id(), Purpose::Edit)
+            .render_or_wait(id, room.room_id(), Purpose::Edit)
             .await
-        else {
-            return Sent::NotNeeded;
+        {
+            Ok(Some(view)) => view,
+            Ok(None) => return Sent::NotNeeded,
+            Err(reason) => return Sent::Later(reason),
         };
         let read_back = self.inner.read_back.load(Ordering::SeqCst);
         let seen = self.seen(room.room_id(), &event);

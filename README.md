@@ -284,7 +284,10 @@ let out = live.show_as("screen", &room, live::Show::anew(false).keyed(row.send_k
 The bot hears `Source::posted`, `Source::edited` (the edit's event) and
 `Source::buttons_placed`, and `Source::showing(.., complete)` once a message shows what it
 rendered (`complete`: with all its buttons). `.reposting_refused_edits()` posts a message anew
-when the server refuses its edit for good. For messages the bot shows again from its own state
+when the server refuses its edit for good. A source that cannot say yet whether a message may
+go out at all (a check against the server got no answer: is that chat still private?) implements
+`Source::render_or_wait` and returns `Err(reason)`: the post or edit waits and is tried again,
+not dropped. For messages the bot shows again from its own state
 after a start, `outbox::memory::MemoryStore` keeps nothing on disk (with `Policy::forget_done`,
 nothing of a done row either).
 

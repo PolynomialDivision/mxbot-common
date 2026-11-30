@@ -1433,3 +1433,71 @@ async fn a_post_and_an_edit_the_bot_queued_itself_go_out_with_its_own_rows_in_on
         "{rows:?}"
     );
 }
+
+/// A board that cannot say yet whether it may go out (a check against the server that failed)
+/// while `unsure` is set.
+#[derive(Clone, Default)]
+struct NotYet(Board, Arc<std::sync::atomic::AtomicBool>);
+
+impl NotYet {
+    fn unsure(&self, unsure: bool) {
+        self.1.store(unsure, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Source for NotYet {
+    async fn shown(&self) -> Vec<Shown> {
+        self.0.shown().await
+    }
+    async fn render(&self, id: &str, room: &RoomId, purpose: Purpose) -> Option<View> {
+        self.0.render(id, room, purpose).await
+    }
+    async fn render_or_wait(
+        &self,
+        id: &str,
+        room: &RoomId,
+        purpose: Purpose,
+    ) -> Result<Option<View>, String> {
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the server could not say".to_owned());
+        }
+        Ok(self.render(id, room, purpose).await)
+    }
+    async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
+        self.0.posted(id, room, event).await
+    }
+}
+
+#[tokio::test]
+async fn a_message_whose_source_cannot_say_yet_waits_and_goes_out_once_it_can() {
+    let s = setup().await;
+    let outbox = Outbox::new(
+        "live",
+        JsonStore::open(s.dir.path().join("live.json")).unwrap(),
+    )
+    .with_policy(fast());
+    let source = NotYet(s.board.clone(), Arc::default());
+    let live = Live::new(s.client.clone(), source.clone(), outbox);
+    s.board.says("first");
+    live.show("screen", room(A)).await.unwrap();
+    let event = s.board.event("screen", A).unwrap();
+
+    // an edit and a post while the source cannot say: neither goes out, neither is dropped
+    source.unsure(true);
+    s.board.says("second");
+    live.update("screen", room(A)).await.unwrap();
+    live.show("other", room(B)).await.unwrap();
+    assert_eq!(s.fake.edits().len(), 0);
+    assert_eq!(s.fake.posts().len(), 1);
+
+    source.unsure(false);
+    live.deliver().await.unwrap();
+    let edits = s.fake.edits();
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(edits[0].0, event.to_string());
+    assert_eq!(s.fake.posts().len(), 2);
+    assert!(s.board.event("other", B).is_some());
+    live.deliver().await.unwrap();
+    assert_eq!(s.fake.edits().len(), 1);
+    assert_eq!(s.fake.posts().len(), 2);
+}
