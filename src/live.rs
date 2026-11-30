@@ -42,7 +42,9 @@
 //! A bot whose outbox has rows of its own too shares it: [`Live::new`] on that outbox, and
 //! [`Live::sent_by`] the bot's one [`Sender`], which hands the rows [`Live::owns`] to [`Live`]
 //! (a [`Sender`] itself) and sends its own. Every round, also the one a show starts, then goes
-//! through the bot's sender: [`Live`] never sends or gives up a row of the bot's.
+//! through the bot's sender: [`Live`] never sends or gives up a row of the bot's. Such a bot
+//! may queue a live message's post ([`post_row`], under a key of its own) and its edits
+//! ([`edit_row`]) itself, in the transaction that decided them.
 //!
 //! What is on disk: the outbox's rows, which hold a live message's name and room, never its
 //! text (rows are rendered when they go out); a sent row is kept as long as the outbox keeps
@@ -753,9 +755,11 @@ impl<R: Source, S: Store> Live<R, S> {
         self.remember(room, event, |seen| seen.digest = Some(shown));
     }
 
-    /// Whether `row` is one of the live messages' (for a bot's own [`Sender`]).
+    /// Whether `row` is one of the live messages' (for a bot's own [`Sender`]): queued by
+    /// [`Live`], or by the bot itself ([`post_row`], [`edit_row`]).
     pub fn owns(row: &Row) -> bool {
         row.key.starts_with(PREFIX)
+            || (row.meta["live"].is_string() && purpose_of(&row.meta).is_some())
     }
 
     fn joined(&self, room: &RoomId) -> Option<Room> {
@@ -804,11 +808,9 @@ impl<R: Source, S: Store> Live<R, S> {
         if let Some(row) = waiting {
             return Ok(row.key);
         }
-        let key = format!("{prefix}{}", TransactionId::new());
-        self.inner
-            .outbox
-            .enqueue(Outgoing::later(key.clone(), room).meta(meta(id, Purpose::Edit)))
-            .await?;
+        let edit = edit_row(id, room);
+        let key = edit.key().to_owned();
+        self.inner.outbox.enqueue(edit).await?;
         Ok(key)
     }
 
@@ -1062,6 +1064,27 @@ impl<R: Source, S: Store> Sender for Live<R, S> {
 /// The outbox key of `id`'s post in `room`; its edits are `"{key}:edit:{random}"`.
 fn post_key(id: &str, room: &RoomId) -> String {
     format!("{PREFIX}{id}:{room}")
+}
+
+/// The row of a post of the live message `id` in `room`, under the bot's own outbox key
+/// `key`: for a bot that shares its outbox with [`Live`] ([`Live::sent_by`]) and queues the
+/// post itself, in the transaction that decided it ([`crate::outbox::sqlite::enqueue`]).
+/// [`Live`] sends it as it sends its own posts (rendered when it goes out, its buttons,
+/// [`Source::posted`]); [`Live::owns`] knows it by its `meta`. Such a message is edited with
+/// [`edit_row`] or [`Live::update`], not shown with [`Live::show`]: that looks for a post
+/// under its own key, and while the bot's waits it would queue a second one.
+pub fn post_row(key: impl Into<String>, id: &str, room: &RoomId) -> Outgoing {
+    Outgoing::later(key, room)
+        .follow_up()
+        .meta(meta(id, Purpose::Post))
+}
+
+/// The row of an edit of the live message `id` in `room`, as [`Live::update`] queues it: for
+/// a bot that queues it itself, in its own transaction. It renders what the message shows
+/// when it goes out, and is not sent where that is the text shown already.
+pub fn edit_row(id: &str, room: &RoomId) -> Outgoing {
+    let key = format!("{}:edit:{}", post_key(id, room), TransactionId::new());
+    Outgoing::later(key, room).meta(meta(id, Purpose::Edit))
 }
 
 fn meta(id: &str, purpose: Purpose) -> Value {

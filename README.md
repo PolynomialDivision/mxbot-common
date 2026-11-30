@@ -295,6 +295,11 @@ live.sent_by(BotSender { live: live.clone(), .. });   // send: Live::owns(row) â
 supervise("outbox", live.clone().run());              // the bot's rounds, one at a time with Live's
 ```
 
+Such a bot may queue a live message's post and its edits itself, in the transaction that
+decided them (`outbox::sqlite::enqueue`): `live::post_row(key, id, &room)` under a key of its
+own, `live::edit_row(id, &room)` for an edit. They go out as `Live`'s own do; a message posted
+so is edited with `edit_row` or `update`, not shown with `show`.
+
 ## Scheduled posts (feature `schedule`)
 
 `clock::Zone` is a bot's time zone (`timezone` from its config, else `TZ`,

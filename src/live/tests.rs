@@ -1292,3 +1292,63 @@ async fn a_message_that_is_gone_is_forgotten_whichever_way_its_edit_went() {
     assert_eq!(known(&live), (0, false), "after a round");
     assert_eq!(s.fake.edits().len(), 0, "none of them went out");
 }
+
+#[tokio::test]
+async fn a_post_and_an_edit_the_bot_queued_itself_go_out_with_its_own_rows_in_one_round() {
+    let s = setup().await;
+    let outbox = Outbox::new(
+        "bot",
+        JsonStore::open(s.dir.path().join("bot.json")).unwrap(),
+    )
+    .with_policy(fast());
+    let live = Live::new(s.client.clone(), s.board.clone(), outbox.clone());
+    live.sent_by(BotSender { live: live.clone() });
+
+    // the bot queues the live message's post under its own key, then a row of its own
+    s.board.says("one");
+    outbox
+        .enqueue(post_row("mine:card", "card:1", room(A)))
+        .await
+        .unwrap();
+    outbox
+        .enqueue(Outgoing::later("mine:1", room(A)).meta(json!({ "says": "hello" })))
+        .await
+        .unwrap();
+    let round = live.deliver().await.unwrap();
+    assert!(round.failed.is_empty(), "{:?}", round.failed);
+    assert_eq!(s.fake.posts(), ["new: one", "hello"]);
+    let event = s
+        .board
+        .event("card:1", A)
+        .expect("the bot heard of its post");
+    assert_eq!(
+        s.fake.buttons(),
+        [
+            (event.to_string(), "✅".to_owned()),
+            (event.to_string(), "❌".to_owned())
+        ]
+    );
+
+    // an edit it queued itself and a row of its own; the same edit again is none
+    s.board.says("two");
+    for row in [
+        edit_row("card:1", room(A)),
+        Outgoing::later("mine:2", room(A)).meta(json!({ "says": "again" })),
+        edit_row("card:1", room(A)),
+    ] {
+        outbox.enqueue(row).await.unwrap();
+    }
+    let round = live.deliver().await.unwrap();
+    assert!(round.failed.is_empty(), "{:?}", round.failed);
+    assert_eq!(s.fake.posts(), ["new: one", "hello", "again"]);
+    assert_eq!(
+        s.fake.edits(),
+        [(event.to_string(), "two".to_owned(), json!({}))]
+    );
+    assert_eq!(s.fake.buttons().len(), 2, "no buttons again");
+    let rows = outbox.rows().await.unwrap();
+    assert!(
+        rows.iter().all(|row| row.state != State::Failed),
+        "{rows:?}"
+    );
+}
