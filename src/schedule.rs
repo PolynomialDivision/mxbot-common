@@ -249,6 +249,9 @@ pub enum Window {
     /// Until the rule's next slot takes its place: a slot missed (the bot was down) still runs
     /// however late, but only the most recent one.
     UntilNext,
+    /// Up to this long after its time, the end included, and only on the slot's own local day
+    /// ("made up for six hours, but not after midnight").
+    ForThatDay(Duration),
 }
 
 impl Window {
@@ -262,6 +265,10 @@ impl Window {
             Window::DayEnd => now < day_end(zone, slot.local.date()),
             // the most recent slot ([`Rule::due_in`]) is open until the next one is
             Window::UntilNext => true,
+            Window::ForThatDay(catch_up) => {
+                (now - slot.at).to_std().unwrap_or_default() <= catch_up
+                    && now < day_end(zone, slot.local.date())
+            }
         }
     }
 }
@@ -582,6 +589,14 @@ impl Job {
     /// [`Job::new`] ("from 18:00 on, once that day").
     pub fn until_day_end(mut self) -> Self {
         self.window = Window::DayEnd;
+        self
+    }
+
+    /// The catch-up of [`Job::new`] ends with the slot's local day at the latest.
+    pub fn within_its_day(mut self) -> Self {
+        if let Window::For(catch_up) = self.window {
+            self.window = Window::ForThatDay(catch_up);
+        }
         self
     }
 
@@ -2853,6 +2868,28 @@ mod tests {
         work.round(&mut runner, &ledger, "2026-12-02T05:59:00Z")
             .await;
         assert_eq!(work.ran(), [utc("2026-12-01T15:00:00Z")]);
+    }
+
+    #[test]
+    fn a_catch_up_within_its_day_ends_at_midnight_or_after_its_hours() {
+        let window = Window::ForThatDay(6 * HOUR);
+        // Sunday 18:00 (CET, UTC+1): until 23:59, not on Monday at 00:00.
+        let evening = Rule::daily(hm(18, 0))
+            .latest(BERLIN, utc("2026-12-06T17:00:00Z"))
+            .unwrap();
+        assert!(!window.open(BERLIN, &evening, utc("2026-12-06T16:59:59Z")));
+        assert!(window.open(BERLIN, &evening, utc("2026-12-06T22:59:59Z")));
+        assert!(!window.open(BERLIN, &evening, utc("2026-12-06T23:00:00Z")));
+        assert!(Window::For(6 * HOUR).open(BERLIN, &evening, utc("2026-12-06T23:00:00Z")));
+        // 09:00: six hours, the end included.
+        let morning = Rule::daily(hm(9, 0))
+            .latest(BERLIN, utc("2026-12-01T08:00:00Z"))
+            .unwrap();
+        assert!(window.open(BERLIN, &morning, utc("2026-12-01T14:00:00Z")));
+        assert!(!window.open(BERLIN, &morning, utc("2026-12-01T14:00:01Z")));
+        let job =
+            Job::new("check-in", BERLIN, Delivery::AtMostOnce, 6 * HOUR, || None).within_its_day();
+        assert_eq!(job.window, window);
     }
 
     #[tokio::test]
