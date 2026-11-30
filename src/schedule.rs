@@ -18,6 +18,7 @@
 //! * [`Runner`]: one job's state between rounds, for a loop that is not [`run`]'s: a poll loop
 //!   offers the job a round with its data ([`Runner::poll`]), and [`drive`] runs several
 //!   runners in one task ([`Rounds`]).
+//! * [`Every`]: work in a fixed rhythm (every six hours), not at wall-clock times.
 //! * [`Once`] and [`Book`]: one-time slots a bot keeps in its own state (a game scheduled by
 //!   command): run at most once within their window, dropped when missed.
 //! * [`Pending`] and [`Deliveries`]: a post on its way into several rooms, with the rooms
@@ -26,8 +27,8 @@
 //!   deadline, so a retry after a crash or an outage returns the event already sent instead
 //!   of posting twice.
 //!
-//! No cron syntax: every schedule in the fleet is daily, weekly or monthly at `HH:MM`, or
-//! once at a time a bot names.
+//! No cron syntax: every schedule in the fleet is daily, weekly or monthly at `HH:MM`, once at
+//! a time a bot names, or a fixed rhythm.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,7 +47,10 @@ use matrix_sdk::{
     Room,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+    sync::{watch, Notify},
+    time::sleep,
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -242,6 +246,9 @@ pub enum Window {
     /// Until the end of the slot's local day: the next midnight of the wall clock (on a DST
     /// change the day has 23 or 25 hours).
     DayEnd,
+    /// Until the rule's next slot takes its place: a slot missed (the bot was down) still runs
+    /// however late, but only the most recent one.
+    UntilNext,
 }
 
 impl Window {
@@ -253,6 +260,8 @@ impl Window {
         match self {
             Window::For(catch_up) => (now - slot.at).to_std().unwrap_or_default() <= catch_up,
             Window::DayEnd => now < day_end(zone, slot.local.date()),
+            // the most recent slot ([`Rule::due_in`]) is open until the next one is
+            Window::UntilNext => true,
         }
     }
 }
@@ -573,6 +582,13 @@ impl Job {
     /// [`Job::new`] ("from 18:00 on, once that day").
     pub fn until_day_end(mut self) -> Self {
         self.window = Window::DayEnd;
+        self
+    }
+
+    /// A slot runs until the rule's next slot instead of within the catch-up of [`Job::new`]
+    /// ("collect once after each of the times, however late, but not twice in a row").
+    pub fn until_next(mut self) -> Self {
+        self.window = Window::UntilNext;
         self
     }
 
@@ -1010,10 +1026,41 @@ pub trait Rounds {
 /// at most, or until `changes` changes. A bot reports its slots through the runners
 /// (`report_to`); `alive` is shown as a scheduled task and ticked here.
 pub async fn drive<R: Rounds>(
+    rounds: R,
+    alive: Option<Alive>,
+    max_sleep: Duration,
+    changes: Option<watch::Receiver<u64>>,
+) {
+    let wake = changes.map_or(Wake::Never, Wake::Changes);
+    drive_with(rounds, alive, max_sleep, wake).await
+}
+
+/// [`drive`] woken by `wake` instead of a settings store: a handler that changed what the
+/// rounds look at calls [`Notify::notify_one`] and the next round starts at once (a wake while a
+/// round runs is kept for after it). For a task that is no wall-clock schedule (a clock that
+/// reads its deadlines from a database), give no `alive` and tick it in the round: the status
+/// file then shows the task as it was declared (ticking), not as scheduled.
+pub async fn drive_notified<R: Rounds>(
+    rounds: R,
+    alive: Option<Alive>,
+    max_sleep: Duration,
+    wake: Arc<Notify>,
+) {
+    drive_with(rounds, alive, max_sleep, Wake::Notify(wake)).await
+}
+
+/// What ends a pause of [`drive`] early.
+enum Wake {
+    Never,
+    Changes(watch::Receiver<u64>),
+    Notify(Arc<Notify>),
+}
+
+async fn drive_with<R: Rounds>(
     mut rounds: R,
     alive: Option<Alive>,
     max_sleep: Duration,
-    mut changes: Option<watch::Receiver<u64>>,
+    mut woken_by: Wake,
 ) {
     if let Some(alive) = &alive {
         alive.mark_scheduled();
@@ -1033,18 +1080,25 @@ pub async fn drive<R: Rounds>(
         if pause.is_zero() {
             continue;
         }
-        let closed = match &mut changes {
-            Some(changes) => tokio::select! {
+        let closed = match &mut woken_by {
+            Wake::Changes(changes) => tokio::select! {
                 () = sleep(pause) => false,
                 changed = changes.changed() => changed.is_err(),
             },
-            None => {
+            Wake::Notify(notify) => {
+                tokio::select! {
+                    () = sleep(pause) => {}
+                    () = notify.notified() => {}
+                }
+                false
+            }
+            Wake::Never => {
                 sleep(pause).await;
                 false
             }
         };
         if closed {
-            changes = None;
+            woken_by = Wake::Never;
         }
     }
 }
@@ -1052,6 +1106,52 @@ pub async fn drive<R: Rounds>(
 /// The earliest of several wakes (`None` for each that has nothing planned).
 pub fn earliest(wakes: impl IntoIterator<Item = Option<DateTime<Utc>>>) -> Option<DateTime<Utc>> {
     wakes.into_iter().flatten().min()
+}
+
+// ── Work in a fixed rhythm ──────────────────────────────────────────────────
+
+/// Work in a fixed rhythm rather than at wall-clock times (tidying up every six hours): at the
+/// first round, then `every` after each run that did its work; a run that asked to be tried
+/// again ([`Outcome::RetryIn`], [`Outcome::NothingYet`]) after that pause. Kept in memory
+/// only: a restart runs it at once, as a loop of the bot's own would.
+pub struct Every {
+    name: String,
+    every: Duration,
+    next: Option<DateTime<Utc>>,
+}
+
+impl Every {
+    /// `name` is logged.
+    pub fn new(name: impl Into<String>, every: Duration) -> Self {
+        Self {
+            name: name.into(),
+            every,
+            next: None,
+        }
+    }
+
+    /// One round at `now`: run `work` if it is due. Returns when it is due next.
+    pub async fn round<F, Fut>(&mut self, now: DateTime<Utc>, work: &mut F) -> DateTime<Utc>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Outcome>,
+    {
+        if let Some(next) = self.next.filter(|next| *next > now) {
+            return next;
+        }
+        let after = match work().await {
+            Outcome::Done | Outcome::Skipped => self.every,
+            Outcome::RetryIn(after) | Outcome::NothingYet(after) => {
+                info!(job = %self.name, "Not done; again in {after:?}");
+                after.max(Duration::from_secs(1))
+            }
+        };
+        let next = now
+            .checked_add_signed(TimeDelta::from_std(after).unwrap_or(TimeDelta::MAX))
+            .unwrap_or(now);
+        self.next = Some(next);
+        next
+    }
 }
 
 // ── One-time slots ────────────────────────────────────────────────────────────
@@ -1068,10 +1168,17 @@ pub trait Book {
     /// Take `entry` off the book at `now`, before it runs (it runs at most once) or when it is
     /// dropped. An error keeps it on the book, and it does not run this round.
     fn take(&self, entry: &Self::Entry, now: DateTime<Utc>) -> impl Future<Output = Result<()>>;
+    /// The instant from which `entry` no longer runs, however short its lateness (a follow-up
+    /// that makes no sense once the morning has come): from then on it is dropped like a missed
+    /// one. `None` (the default): only the window of [`Once::new`] says.
+    fn until(&self, _entry: &Self::Entry) -> Option<DateTime<Utc>> {
+        None
+    }
 }
 
-/// One-time slots: each [`Book`] entry runs once, within `window` after its time, taken off
-/// the book before it runs; one whose window is over (the bot was down) is dropped unrun.
+/// One-time slots: each [`Book`] entry runs once, within `window` after its time (and before
+/// its [`Book::until`]), taken off the book before it runs; one whose window is over (the bot
+/// was down) is dropped unrun.
 pub struct Once {
     name: String,
     window: Duration,
@@ -1135,7 +1242,8 @@ impl Once {
                 continue;
             }
             let late = (now - at).to_std().unwrap_or_default();
-            if late > self.window {
+            let over = book.until(&entry).is_some_and(|until| now >= until);
+            if late > self.window || over {
                 warn!(job = %self.name, %at, "A one-time slot was missed (the bot was down then): removed");
                 continue;
             }
@@ -2368,6 +2476,8 @@ mod tests {
     struct Games {
         entries: Mutex<Vec<(String, Option<DateTime<Utc>>)>>,
         refuse: std::sync::atomic::AtomicBool,
+        /// [`Book::until`] for every entry.
+        until: Mutex<Option<DateTime<Utc>>>,
     }
 
     impl Games {
@@ -2389,6 +2499,10 @@ mod tests {
 
         fn at(&self, entry: &Self::Entry) -> Option<DateTime<Utc>> {
             entry.1
+        }
+
+        fn until(&self, _entry: &Self::Entry) -> Option<DateTime<Utc>> {
+            *lock(&self.until)
         }
 
         async fn take(&self, entry: &Self::Entry, _now: DateTime<Utc>) -> Result<()> {
@@ -2447,6 +2561,25 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         once_round(&mut once, &games, "2026-11-30T18:01:00Z", &ran).await;
         assert_eq!(*ran.borrow(), ["morning", "evening"]);
+    }
+
+    #[tokio::test]
+    async fn a_one_time_slot_past_its_until_is_dropped_however_wide_its_window() {
+        let games = Games::default();
+        // A follow-up at 20:00, no use from 06:00 the next morning on; the window has no end.
+        *lock(&games.until) = Some(utc("2026-12-01T05:00:00Z"));
+        let ran = RefCell::new(Vec::new());
+        let mut once = Once::new("follow-up", Duration::MAX);
+        // Down overnight, up at 06:30: dropped unrun.
+        games.add("follow-up", Some("2026-11-30T19:00:00Z"));
+        once_round(&mut once, &games, "2026-12-01T05:30:00Z", &ran).await;
+        assert!(ran.borrow().is_empty());
+        assert!(games.left().is_empty());
+        // Up at 05:59: however late, it runs.
+        games.add("follow-up", Some("2026-11-30T19:00:00Z"));
+        once_round(&mut once, &games, "2026-12-01T04:59:00Z", &ran).await;
+        assert_eq!(*ran.borrow(), ["follow-up"]);
+        assert!(games.left().is_empty());
     }
 
     #[tokio::test]
@@ -2665,6 +2798,127 @@ mod tests {
             deliveries.round(&notes, utc("2026-11-30T23:01:00Z")).await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_slot_until_the_next_runs_once_however_late_and_only_the_latest() {
+        let collect = || {
+            Job::new(
+                "collection",
+                BERLIN,
+                Delivery::AtLeastOnce,
+                Duration::ZERO,
+                || {
+                    Some(Rule::Daily {
+                        at: vec![hm(7, 0), hm(16, 0)],
+                    })
+                },
+            )
+            .until_next()
+        };
+        // Down from before 07:00 until 15:00 (CET): the 07:00 slot runs once, eight hours late.
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let work = Work::new(&[]);
+        let mut runner = Runner::new(collect());
+        work.round(&mut runner, &ledger, "2026-11-30T14:00:00Z")
+            .await;
+        let wake = work
+            .round(&mut runner, &ledger, "2026-11-30T14:30:00Z")
+            .await;
+        assert_eq!(work.ran(), [utc("2026-11-30T06:00:00Z")]);
+        assert_eq!(wake, Some(utc("2026-11-30T15:00:00Z")));
+        // A restart before 16:00 does not run it again (the ledger has it).
+        let mut runner = Runner::new(collect());
+        work.round(&mut runner, &ledger, "2026-11-30T14:45:00Z")
+            .await;
+        assert_eq!(work.ran().len(), 1);
+        // 16:00 takes its place.
+        work.round(&mut runner, &ledger, "2026-11-30T15:00:00Z")
+            .await;
+        assert_eq!(work.ran()[1], utc("2026-11-30T15:00:00Z"));
+        // Down over both slots of a day: only the latest runs, once.
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let work = Work::new(&[]);
+        let mut runner = Runner::new(collect());
+        work.round(&mut runner, &ledger, "2026-12-01T20:00:00Z")
+            .await;
+        work.round(&mut runner, &ledger, "2026-12-01T21:00:00Z")
+            .await;
+        assert_eq!(work.ran(), [utc("2026-12-01T15:00:00Z")]);
+        // Down from 16:00 until the next morning's 06:59: yesterday's 16:00 still runs.
+        let (ledger, _dir) = open_ledger(false, None).await;
+        let work = Work::new(&[]);
+        let mut runner = Runner::new(collect());
+        work.round(&mut runner, &ledger, "2026-12-02T05:59:00Z")
+            .await;
+        assert_eq!(work.ran(), [utc("2026-12-01T15:00:00Z")]);
+    }
+
+    #[tokio::test]
+    async fn work_every_six_hours_runs_at_once_then_in_its_rhythm_and_again_after_a_failure() {
+        let mut every = Every::new("housekeeping", 6 * HOUR);
+        let runs = RefCell::new(0);
+        let outcomes = RefCell::new(vec![Outcome::Done, Outcome::RetryIn(60 * SECOND)]);
+        let mut work = || {
+            *runs.borrow_mut() += 1;
+            let outcome = outcomes.borrow_mut().pop().unwrap_or(Outcome::Done);
+            async move { outcome }
+        };
+        // The first round runs it (a start); it failed: again a minute later.
+        let next = every.round(utc("2026-11-30T10:00:00Z"), &mut work).await;
+        assert_eq!((*runs.borrow(), next), (1, utc("2026-11-30T10:01:00Z")));
+        let next = every.round(utc("2026-11-30T10:00:30Z"), &mut work).await;
+        assert_eq!((*runs.borrow(), next), (1, utc("2026-11-30T10:01:00Z")));
+        // Done: six hours on.
+        let next = every.round(utc("2026-11-30T10:01:00Z"), &mut work).await;
+        assert_eq!((*runs.borrow(), next), (2, utc("2026-11-30T16:01:00Z")));
+        let next = every.round(utc("2026-11-30T16:00:59Z"), &mut work).await;
+        assert_eq!((*runs.borrow(), next), (2, utc("2026-11-30T16:01:00Z")));
+        let next = every.round(utc("2026-11-30T16:05:00Z"), &mut work).await;
+        assert_eq!((*runs.borrow(), next), (3, utc("2026-11-30T22:05:00Z")));
+    }
+
+    #[tokio::test]
+    async fn drive_notified_runs_a_round_when_woken_not_only_after_its_pause() {
+        struct Count(std::sync::Arc<std::sync::atomic::AtomicU32>);
+        impl Rounds for Count {
+            async fn round(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(now + TimeDelta::minutes(1))
+            }
+        }
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let wake = Arc::new(Notify::new());
+        let alive = crate::supervise::report("drive notified under test");
+        let task = tokio::spawn(drive_notified(
+            Count(count.clone()),
+            None,
+            Duration::from_secs(60),
+            wake.clone(),
+        ));
+        let rounds = || count.load(std::sync::atomic::Ordering::SeqCst);
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+        settle().await;
+        assert_eq!(rounds(), 1, "the first round at the start");
+        wake.notify_one();
+        settle().await;
+        assert_eq!(rounds(), 2, "woken: a round at once");
+        // Woken twice at once: the first wake's round, then one for the wake kept meanwhile;
+        // no more (wakes are kept, not counted).
+        wake.notify_one();
+        wake.notify_one();
+        settle().await;
+        assert_eq!(rounds(), 4);
+        settle().await;
+        assert_eq!(rounds(), 4);
+        task.abort();
+        // Without an `alive`, a task keeps the kind it was declared with.
+        let kind = crate::supervise::snapshot()
+            .into_iter()
+            .find(|t| t.name == alive.name())
+            .unwrap()
+            .kind;
+        assert_eq!(kind, crate::supervise::Kind::Reported);
     }
 
     #[tokio::test]
