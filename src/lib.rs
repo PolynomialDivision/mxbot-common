@@ -7,6 +7,8 @@
 //!   other operations send it under a [`send::SendKey`] with one retry layer; [`send::Chat`]
 //!   is the same over room IDs, faked in tests by `testing::FakeChat`.
 //! * [`pins`]: a room's pinned messages, changed from the server's list.
+//! * [`live`]: live messages, edited in place as what they show changes (through an outbox,
+//!   rendered from the bot's state when they go out, with their reaction buttons).
 //! * [`media`]: files and images, encrypted in encrypted rooms, uploads retried.
 //! * [`admin`]: admin commands in direct chats with configured admins.
 //! * [`settings`] / [`persist`]: persisted runtime settings and JSON state.
@@ -22,7 +24,8 @@
 //! * [`status`]: the bot's status file for monitoring (tasks, queues, Matrix sync).
 //! * [`trust`]: whose devices count (`[security] trust`).
 //! * [`command`] / [`reply`] / [`reaction`]: a bot's command table (parse, help,
-//!   who may run what), the replies' status emoji, reactions as buttons.
+//!   who may run what), the replies' status emoji, reactions as buttons (seeded, kept in line,
+//!   a tap taken away, a message's reactions read back).
 //! * `calendar` (feature `calendar`): iCalendar and CalDAV, for calendar-bot and plenum-bot;
 //!   a Nextcloud account's own calendars (make, share, write events), for plenum-bot and
 //!   cleaning-bot.
@@ -55,6 +58,7 @@ pub mod health;
 pub mod heartbeat;
 #[cfg(feature = "directory")]
 pub mod link;
+pub mod live;
 pub mod logging;
 pub mod media;
 #[cfg(feature = "directory")]

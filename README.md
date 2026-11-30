@@ -208,8 +208,51 @@ let help = COMMANDS.help("🗑️ Garbage commands");    // "📋 !garbage: next
 `NOT_ADMIN` and `plain_and_html` (escaped, line breaks as `<br>`).
 
 `reaction::key` / `is_one_of` compare reaction keys without variation
-selectors (skin tones still count); `reaction::add_buttons` seeds button
-reactions under a message, best effort, with stable transaction IDs if given.
+selectors (skin tones still count). Buttons under a message:
+
+* `reaction::seed(&room, &event, &["✅", "❌"], &key)`: the n-th under `key.part(n)`, so
+  seeding again after a restart adds nothing; a button the server has already is looked up.
+  Returns the bot's `Buttons` (key and reaction event, in order; serialisable).
+* `reaction::align(&room, &event, had, &want, &key)`: the common start stays, the rest is
+  taken back and the missing ones added; `had: None` reads the bot's own from the server.
+* `reaction::consume(&room, &tap, &key)`: take a resident's tap away again, only with the
+  power to redact other people's events; the same key for the same tap redacts it once.
+* `reaction::collect(&room, &event)`: the reactions a message has on the server, every page,
+  decrypted, without the redacted ones, newest first; an error when it could not be read
+  whole. `latest_per_sender(|key| ..)` (each person's latest accepted choice, not the
+  bot's), `of(&user)`, `own()` (the bot's as `Buttons`), `undecryptable`.
+
+`reaction::add_buttons` (deprecated) seeds buttons with `txn`-based transaction IDs.
+
+## Live messages (`live`)
+
+A message of the bot's that is edited in place as what it shows changes. The bot keeps where
+each one is (in its own state and format) and renders what it shows, through `live::Source`;
+`Live` queues posts and edits in an outbox (rendered when they go out, so the newest state
+goes; in a room one after the other; once, also across a restart), does not send an edit
+whose text is what the message shows (a digest in memory), edits notify nobody unless the
+view says so, and seeds or aligns the view's buttons.
+
+```rust
+struct Cards(House);
+impl live::Source for Cards {
+    async fn shown(&self) -> Vec<live::Shown> { /* each card: Shown::new(id, room, event).taps() */ }
+    async fn render(&self, id: &str, room: &RoomId, purpose: live::Purpose) -> Option<live::View> {
+        Some(live::View::new(message).buttons(&["✋", "✅"]))   // .notify(Notify::..) for edits
+    }
+    async fn posted(&self, id: &str, room: &RoomId, event: &EventId) { /* keep it */ }
+}
+let live = Live::open("cards", bot.client.clone(), Cards(house), store.join("live-outbox.json")).await?;
+supervise("live messages", live.clone().run());   // what had to wait
+live.show("card:17", &room).await?;                 // post it, or edit it
+live.update("card:17", &room).await?;               // edit it, if it is there
+inbound.recover_reactions(move |room| { let live = live.clone(); async move { live.tracked(&room).await } });
+```
+
+`live.reconcile()` (at a start, if wanted): what each message shows on the server is compared
+with what it should show, edited where it differs, and the gone ones are returned. A bot with
+an outbox of its own delivers through its own `Sender`, which hands the rows `Live::owns` to
+`Live` (a `Sender` too).
 
 ## Scheduled posts (feature `schedule`)
 

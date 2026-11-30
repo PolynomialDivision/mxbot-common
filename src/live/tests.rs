@@ -1,0 +1,735 @@
+//! Live messages and the buttons under them, against the SDK's mock homeserver. A restart is
+//! the `Live` dropped and opened again from its outbox file, with the bot's own state kept.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use matrix_sdk::{
+    config::RequestConfig,
+    ruma::{owned_event_id, OwnedUserId},
+};
+use matrix_sdk_test::JoinedRoomBuilder;
+use serde_json::{json, Value};
+use wiremock::{matchers, Mock, Request, Respond, ResponseTemplate};
+
+use super::*;
+use crate::{
+    outbox::Policy,
+    reaction::{collect, consume},
+    send::SendKey,
+    testing::MatrixMockServer,
+};
+
+const A: &str = "!a:example.org";
+const B: &str = "!b:example.org";
+
+fn room(id: &str) -> &RoomId {
+    <&RoomId>::try_from(id).unwrap()
+}
+
+fn decode(part: &str) -> String {
+    let mut out = Vec::new();
+    let bytes = part.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&part[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// A reaction the fake server holds.
+#[derive(Clone, Debug)]
+struct Held {
+    room: String,
+    target: String,
+    key: String,
+    event: String,
+    sender: String,
+    ts: u64,
+}
+
+/// A send the fake homeserver received: room, event type, transaction ID, content.
+type Try = (String, String, String, Value);
+
+/// What the fake homeserver received, how it answers (the same event for the same
+/// transaction ID, as a homeserver does), and the reactions it holds.
+#[derive(Clone)]
+struct Fake {
+    bot: String,
+    down: Arc<AtomicBool>,
+    /// (room, event type, transaction ID, content), every try.
+    seen: Arc<Mutex<Vec<Try>>>,
+    reactions: Arc<Mutex<Vec<Held>>>,
+    clock: Arc<AtomicU64>,
+}
+
+impl Fake {
+    fn new(bot: &str) -> Self {
+        Self {
+            bot: bot.to_owned(),
+            down: Arc::default(),
+            seen: Arc::default(),
+            reactions: Arc::default(),
+            clock: Arc::new(AtomicU64::new(1_000)),
+        }
+    }
+
+    fn down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    /// Each send the server took (the first try of each transaction ID that it answered),
+    /// as (room, type, content), in order.
+    fn taken(&self) -> Vec<(String, String, Value)> {
+        let mut seen_txns = Vec::new();
+        let mut taken = Vec::new();
+        for (room, kind, txn, content) in self.seen.lock().unwrap().iter() {
+            if content.get("_refused").is_some() || seen_txns.contains(txn) {
+                continue;
+            }
+            seen_txns.push(txn.clone());
+            taken.push((room.clone(), kind.clone(), content.clone()));
+        }
+        taken
+    }
+
+    /// The messages the server took that are no edits: their bodies.
+    fn posts(&self) -> Vec<String> {
+        self.taken()
+            .into_iter()
+            .filter(|(_, kind, c)| {
+                kind == "m.room.message" && c["m.relates_to"]["rel_type"] != "m.replace"
+            })
+            .map(|(_, _, c)| c["body"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The edits the server took, as (target, new body, mentions).
+    fn edits(&self) -> Vec<(String, String, Value)> {
+        self.taken()
+            .into_iter()
+            .filter(|(_, _, c)| c["m.relates_to"]["rel_type"] == "m.replace")
+            .map(|(_, _, c)| {
+                (
+                    c["m.relates_to"]["event_id"].as_str().unwrap().to_owned(),
+                    c["m.new_content"]["body"].as_str().unwrap().to_owned(),
+                    c["m.new_content"]["m.mentions"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The bot's reactions the server took, as (target, key).
+    fn buttons(&self) -> Vec<(String, String)> {
+        self.taken()
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "m.reaction")
+            .map(|(_, _, c)| {
+                (
+                    c["m.relates_to"]["event_id"].as_str().unwrap().to_owned(),
+                    c["m.relates_to"]["key"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// What the bot redacted.
+    fn redacted(&self) -> Vec<String> {
+        self.taken()
+            .into_iter()
+            .filter(|(_, kind, _)| kind == "m.room.redaction")
+            .map(|(_, _, c)| c["redacts"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The bot put `key` under `target` before (an earlier image of it).
+    fn holds_button(&self, room: &str, target: &str, key: &str) {
+        let ts = self.clock.fetch_add(1, Ordering::SeqCst);
+        self.reactions.lock().unwrap().push(Held {
+            room: room.to_owned(),
+            target: target.to_owned(),
+            key: key.to_owned(),
+            event: format!("$old-{key}-{ts}"),
+            sender: self.bot.clone(),
+            ts,
+        });
+    }
+}
+
+impl Respond for Fake {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let parts: Vec<String> = request.url.path().split('/').map(decode).collect();
+        let at = parts.iter().position(|p| p == "rooms").unwrap();
+        let room = parts[at + 1].clone();
+        match (request.method.as_str(), parts[at + 2].as_str()) {
+            ("PUT", "send") | ("PUT", "redact") => {
+                let (kind, txn, mut content) = if parts[at + 2] == "send" {
+                    (
+                        parts[at + 3].clone(),
+                        parts[at + 4].clone(),
+                        serde_json::from_slice::<Value>(&request.body).unwrap_or_default(),
+                    )
+                } else {
+                    let mut content = serde_json::from_slice::<Value>(&request.body)
+                        .unwrap_or_else(|_| json!({}));
+                    content["redacts"] = Value::from(parts[at + 3].clone());
+                    (
+                        "m.room.redaction".to_owned(),
+                        parts[at + 4].clone(),
+                        content,
+                    )
+                };
+                if self.down.load(Ordering::SeqCst) {
+                    content["_refused"] = Value::Bool(true);
+                    self.seen.lock().unwrap().push((room, kind, txn, content));
+                    return ResponseTemplate::new(503)
+                        .set_body_json(json!({"errcode": "M_UNKNOWN", "error": "restarting"}));
+                }
+                let event = format!("$ev-{txn}");
+                let first = !self
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, _, t, c)| *t == txn && c.get("_refused").is_none());
+                if first {
+                    if kind == "m.reaction" {
+                        let ts = self.clock.fetch_add(1, Ordering::SeqCst);
+                        self.reactions.lock().unwrap().push(Held {
+                            room: room.clone(),
+                            target: content["m.relates_to"]["event_id"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                            key: content["m.relates_to"]["key"].as_str().unwrap().to_owned(),
+                            event: event.clone(),
+                            sender: self.bot.clone(),
+                            ts,
+                        });
+                    }
+                    if kind == "m.room.redaction" {
+                        let gone = content["redacts"].as_str().unwrap().to_owned();
+                        self.reactions.lock().unwrap().retain(|r| r.event != gone);
+                    }
+                }
+                self.seen.lock().unwrap().push((room, kind, txn, content));
+                ResponseTemplate::new(200).set_body_json(json!({ "event_id": event }))
+            }
+            ("GET", "relations") => {
+                let target = parts[at + 3].clone();
+                let mut chunk: Vec<Value> = self
+                    .reactions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.room == room && r.target == target)
+                    .map(|r| {
+                        json!({"type": "m.reaction", "event_id": r.event, "sender": r.sender,
+                               "origin_server_ts": r.ts, "room_id": r.room,
+                               "content": {"m.relates_to": {"rel_type": "m.annotation",
+                                           "event_id": r.target, "key": r.key}}})
+                    })
+                    .collect();
+                chunk.reverse();
+                ResponseTemplate::new(200).set_body_json(json!({ "chunk": chunk }))
+            }
+            _ => ResponseTemplate::new(404)
+                .set_body_json(json!({"errcode": "M_UNRECOGNIZED", "error": "not faked"})),
+        }
+    }
+}
+
+/// The test bot's live messages: one text for all, the events it keeps.
+#[derive(Clone, Default)]
+struct Board {
+    text: Arc<Mutex<String>>,
+    events: Arc<Mutex<HashMap<(String, OwnedRoomId), OwnedEventId>>>,
+    posted: Arc<AtomicU64>,
+}
+
+impl Board {
+    fn says(&self, text: &str) {
+        *self.text.lock().unwrap() = text.to_owned();
+    }
+
+    fn event(&self, id: &str, room_id: &str) -> Option<OwnedEventId> {
+        self.events
+            .lock()
+            .unwrap()
+            .get(&(id.to_owned(), room(room_id).to_owned()))
+            .cloned()
+    }
+
+    fn keeps(&self, id: &str, room_id: &str, event: &str) {
+        self.events.lock().unwrap().insert(
+            (id.to_owned(), room(room_id).to_owned()),
+            OwnedEventId::try_from(event).unwrap(),
+        );
+    }
+}
+
+impl Source for Board {
+    async fn shown(&self) -> Vec<Shown> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|((id, room), event)| Shown::new(id.clone(), room, event).taps())
+            .collect()
+    }
+
+    async fn render(&self, _id: &str, _room: &RoomId, purpose: Purpose) -> Option<View> {
+        let text = self.text.lock().unwrap().clone();
+        let text = match purpose {
+            Purpose::Post => format!("new: {text}"),
+            Purpose::Edit => text,
+        };
+        Some(View::new(Message::plain(text)).buttons(&["✅", "❌"]))
+    }
+
+    async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
+        self.posted.fetch_add(1, Ordering::SeqCst);
+        self.events
+            .lock()
+            .unwrap()
+            .insert((id.to_owned(), room.to_owned()), event.to_owned());
+    }
+}
+
+struct Setup {
+    server: MatrixMockServer,
+    client: Client,
+    fake: Fake,
+    board: Board,
+    dir: tempfile::TempDir,
+}
+
+/// One try per round, no pause between rounds.
+fn fast() -> Policy {
+    Policy {
+        retry: Retry::default().attempts(1),
+        backoff: Duration::ZERO,
+        ..Policy::default()
+    }
+}
+
+async fn setup() -> Setup {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|b| {
+            b.request_config(
+                RequestConfig::new()
+                    .disable_retry()
+                    .timeout(Duration::from_secs(5)),
+            )
+        })
+        .build()
+        .await;
+    server.mock_room_state_encryption().plain().mount().await;
+    for id in [A, B] {
+        server.sync_joined_room(&client, room(id)).await;
+    }
+    let fake = Fake::new(client.user_id().unwrap().as_str());
+    Mock::given(matchers::path_regex(
+        r"/rooms/[^/]+/(send|redact|relations)/",
+    ))
+    .respond_with(fake.clone())
+    .mount(server.server())
+    .await;
+    Setup {
+        server,
+        client,
+        fake,
+        board: Board::default(),
+        dir: tempfile::tempdir().unwrap(),
+    }
+}
+
+impl Setup {
+    /// The live messages as the bot opens them at a start.
+    async fn live(&self) -> Live<Board> {
+        let outbox = Outbox::new(
+            "live",
+            JsonStore::open(self.dir.path().join("live.json")).unwrap(),
+        )
+        .with_policy(fast());
+        outbox.reconcile().await.unwrap();
+        Live::new(self.client.clone(), self.board.clone(), outbox)
+    }
+}
+
+#[tokio::test]
+async fn a_live_message_is_posted_once_with_its_buttons_and_edited_only_when_its_text_changes() {
+    let s = setup().await;
+    let live = s.live().await;
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.posts(), ["new: one"]);
+    let event = s
+        .board
+        .event("card:1", A)
+        .expect("the bot keeps where it is");
+    let buttons = |fake: &Fake| fake.buttons();
+    assert_eq!(
+        buttons(&s.fake),
+        [
+            (event.to_string(), "✅".to_owned()),
+            (event.to_string(), "❌".to_owned())
+        ]
+    );
+
+    // shown again: the message is there, its first edit goes (posts and edits may differ)
+    live.show("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.posts().len(), 1, "posted once");
+    assert_eq!(s.fake.edits().len(), 1);
+    // the same text again: no edit
+    live.show("card:1", room(A)).await.unwrap();
+    live.update("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.edits().len(), 1);
+
+    // a new text: one edit, notifying nobody, the buttons left as they are
+    s.board.says("two");
+    live.update("card:1", room(A)).await.unwrap();
+    let edits = s.fake.edits();
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[1], (event.to_string(), "two".to_owned(), json!({})));
+    assert_eq!(buttons(&s.fake).len(), 2);
+    assert_eq!(s.board.posted.load(Ordering::SeqCst), 1);
+
+    // not in a room where it was not posted
+    live.update("card:1", room(B)).await.unwrap();
+    assert_eq!(s.fake.taken().iter().filter(|(r, _, _)| r == B).count(), 0);
+}
+
+#[tokio::test]
+async fn a_post_due_while_the_homeserver_restarts_arrives_once_after_it_also_after_a_restart() {
+    let s = setup().await;
+    s.fake.down(true);
+    let live = s.live().await;
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    assert!(s.board.event("card:1", A).is_none());
+    assert_eq!(s.fake.posts(), Vec::<String>::new());
+    // changed while it waits: still the one post, which shows the newest state
+    s.board.says("two");
+    live.show("card:1", room(A)).await.unwrap();
+    let rows = live.outbox().rows().await.unwrap();
+    assert_eq!(rows.iter().filter(|r| r.state.is_open()).count(), 1);
+    drop(live);
+
+    // the bot restarts, the homeserver is back
+    s.fake.down(false);
+    let live = s.live().await;
+    live.deliver().await.unwrap();
+    live.deliver().await.unwrap();
+    assert_eq!(s.fake.posts(), ["new: two"]);
+    assert_eq!(s.fake.buttons().len(), 2, "its buttons once");
+    assert_eq!(s.board.posted.load(Ordering::SeqCst), 1);
+    let event = s.board.event("card:1", A).unwrap();
+    // every try of the post had the one transaction ID
+    let txns: std::collections::HashSet<String> = s
+        .fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, kind, _, c)| kind == "m.room.message" && c["m.relates_to"].is_null())
+        .map(|(_, _, txn, _)| txn.clone())
+        .collect();
+    assert_eq!(txns.len(), 1);
+    assert_eq!(
+        event.as_str(),
+        format!("$ev-{}", txns.iter().next().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn an_edit_never_overtakes_the_one_before_it() {
+    let s = setup().await;
+    let live = s.live().await;
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    let event = s.board.event("card:1", A).unwrap();
+
+    s.fake.down(true);
+    s.board.says("two");
+    live.update("card:1", room(A)).await.unwrap();
+    s.board.says("three");
+    live.update("card:1", room(A)).await.unwrap();
+    // one edit waits, whatever was asked meanwhile
+    let open = live
+        .outbox()
+        .rows()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.state.is_open())
+        .count();
+    assert_eq!(open, 1);
+
+    s.fake.down(false);
+    live.deliver().await.unwrap();
+    assert_eq!(
+        s.fake.edits(),
+        [(event.to_string(), "three".to_owned(), json!({}))]
+    );
+}
+
+#[tokio::test]
+async fn after_a_restart_the_message_the_bot_kept_is_edited_and_its_buttons_are_not_added_again() {
+    let s = setup().await;
+    // posted by an image before this one, its buttons with it
+    s.board.keeps("card:1", A, "$before:example.org");
+    s.fake.holds_button(A, "$before:example.org", "✅");
+    s.fake.holds_button(A, "$before:example.org", "❌");
+    let live = s.live().await;
+    s.board.says("two");
+    live.update("card:1", room(A)).await.unwrap();
+    assert_eq!(
+        s.fake.edits(),
+        [(
+            "$before:example.org".to_owned(),
+            "two".to_owned(),
+            json!({})
+        )]
+    );
+    assert_eq!(s.fake.posts(), Vec::<String>::new());
+    assert_eq!(s.fake.buttons(), Vec::<(String, String)>::new());
+}
+
+/// A board whose buttons change with its text.
+#[derive(Clone, Default)]
+struct Steps(Board);
+
+impl Source for Steps {
+    async fn shown(&self) -> Vec<Shown> {
+        self.0.shown().await
+    }
+    async fn render(&self, _id: &str, _room: &RoomId, _purpose: Purpose) -> Option<View> {
+        let text = self.0.text.lock().unwrap().clone();
+        let buttons: Vec<&str> = match text.as_str() {
+            "first" => vec!["⬅️", "1️⃣", "2️⃣"],
+            _ => vec!["⬅️", "✅"],
+        };
+        Some(View::new(Message::plain(text)).buttons(&buttons))
+    }
+    async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
+        self.0.posted(id, room, event).await
+    }
+}
+
+#[tokio::test]
+async fn an_edit_to_other_buttons_keeps_the_common_start_and_replaces_the_rest() {
+    let s = setup().await;
+    let outbox = Outbox::new(
+        "live",
+        JsonStore::open(s.dir.path().join("live.json")).unwrap(),
+    )
+    .with_policy(fast());
+    let steps = Steps(s.board.clone());
+    let live = Live::new(s.client.clone(), steps, outbox);
+    s.board.says("first");
+    live.show("screen", room(A)).await.unwrap();
+    let event = s.board.event("screen", A).unwrap().to_string();
+    s.board.says("second");
+    live.update("screen", room(A)).await.unwrap();
+
+    let keys: Vec<String> = s.fake.buttons().into_iter().map(|(_, k)| k).collect();
+    assert_eq!(keys, ["⬅️", "1️⃣", "2️⃣", "✅"]);
+    assert_eq!(s.fake.redacted().len(), 2, "1️⃣ and 2️⃣ taken back");
+    let now = collect(
+        &s.client.get_room(room(A)).unwrap(),
+        &OwnedEventId::try_from(event).unwrap(),
+    )
+    .await
+    .unwrap()
+    .own();
+    assert_eq!(now.keys(), ["⬅️", "✅"]);
+}
+
+#[tokio::test]
+async fn tracked_names_the_messages_of_a_room_that_take_taps() {
+    let s = setup().await;
+    s.board.keeps("card:1", A, "$one:example.org");
+    s.board.keeps("card:2", B, "$two:example.org");
+    let live = s.live().await;
+    assert_eq!(
+        live.tracked(room(A)).await,
+        [owned_event_id!("$one:example.org")]
+    );
+    assert_eq!(
+        live.tracked(room(B)).await,
+        [owned_event_id!("$two:example.org")]
+    );
+}
+
+#[tokio::test]
+async fn reconcile_edits_what_shows_something_else_and_names_what_is_gone() {
+    let s = setup().await;
+    s.board.says("now");
+    for (id, event) in [
+        ("same", "$same:example.org"),
+        ("stale", "$stale:example.org"),
+        ("gone", "$gone:example.org"),
+    ] {
+        s.board.keeps(id, A, event);
+        s.fake.holds_button(A, event, "✅");
+        s.fake.holds_button(A, event, "❌");
+    }
+    let message = |id: &str, body: &str, edited: Option<&str>| {
+        let mut event = json!({"type": "m.room.message", "event_id": id, "sender": s.fake.bot,
+                               "origin_server_ts": 1, "room_id": A,
+                               "content": {"msgtype": "m.text", "body": body}});
+        if let Some(edited) = edited {
+            event["unsigned"] = json!({"m.relations": {"m.replace": {
+                "type": "m.room.message", "event_id": "$edit", "sender": s.fake.bot,
+                "origin_server_ts": 2, "room_id": A,
+                "content": {"msgtype": "m.text", "body": format!("* {edited}"),
+                            "m.new_content": {"msgtype": "m.text", "body": edited},
+                            "m.relates_to": {"rel_type": "m.replace", "event_id": id}}}}});
+        }
+        ResponseTemplate::new(200).set_body_json(event)
+    };
+    for (path, answer) in [
+        (
+            r"/event/\$same",
+            message("$same:example.org", "new: before", Some("now")),
+        ),
+        (
+            r"/event/\$stale",
+            message("$stale:example.org", "new: before", Some("before")),
+        ),
+        (
+            r"/event/\$gone",
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"errcode": "M_NOT_FOUND", "error": "gone"})),
+        ),
+    ] {
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path_regex(path.replace(r"\$", "(%24|\\$)")))
+            .respond_with(answer)
+            .mount(s.server.server())
+            .await;
+    }
+    let live = s.live().await;
+    let gone = live.reconcile().await.unwrap();
+    assert_eq!(
+        gone.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+        ["gone"]
+    );
+    assert_eq!(
+        s.fake.edits(),
+        [("$stale:example.org".to_owned(), "now".to_owned(), json!({}))]
+    );
+    assert_eq!(s.fake.buttons(), Vec::<(String, String)>::new());
+}
+
+// ── reaction: collect, consume ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn collect_reads_every_page_and_gives_each_persons_latest_choice() {
+    let s = setup().await;
+    let reaction = |id: &str, sender: &str, key: &str, ts: u64| {
+        json!({"type": "m.reaction", "event_id": id, "sender": sender, "origin_server_ts": ts,
+               "room_id": A, "content": {"m.relates_to": {"rel_type": "m.annotation",
+               "event_id": "$q:example.org", "key": key}}})
+    };
+    let redacted = json!({"type": "m.reaction", "event_id": "$bob", "sender": "@bob:example.org",
+        "origin_server_ts": 5, "room_id": A, "content": {},
+        "unsigned": {"redacted_because": {"type": "m.room.redaction", "event_id": "$r",
+            "sender": "@bob:example.org", "origin_server_ts": 6, "redacts": "$bob", "content": {}}}});
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .and(matchers::query_param("from", "page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": [
+            reaction("$a1", "@alice:example.org", "🇦", 1),
+            reaction("$own", &s.fake.bot, "🇦", 0),
+        ]})))
+        .with_priority(1)
+        .mount(s.server.server())
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": [
+            reaction("$a2", "@alice:example.org", "🇧", 4),
+            redacted,
+            reaction("$c", "@carol:example.org", "🍕", 3),
+        ], "next_batch": "page-2"})))
+        .with_priority(2)
+        .mount(s.server.server())
+        .await;
+    let collected = collect(
+        &s.client.get_room(room(A)).unwrap(),
+        &owned_event_id!("$q:example.org"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(collected.taps.len(), 4, "the redacted one left out");
+    let choices: Vec<(String, String)> = collected
+        .latest_per_sender(|key| reaction::is_one_of(key, &["🇦", "🇧"]))
+        .into_iter()
+        .map(|(who, tap)| (who.to_string(), tap.key.clone()))
+        .collect();
+    assert_eq!(choices, [("@alice:example.org".to_owned(), "🇧".to_owned())]);
+    assert_eq!(collected.own().keys(), ["🇦"]);
+    let alice = OwnedUserId::try_from("@alice:example.org").unwrap();
+    assert_eq!(
+        collected
+            .of(&alice)
+            .iter()
+            .map(|t| t.key.as_str())
+            .collect::<Vec<_>>(),
+        ["🇦", "🇧"]
+    );
+}
+
+#[tokio::test]
+async fn consume_takes_a_tap_away_only_with_the_power_to_redact_and_once() {
+    let s = setup().await;
+    let bot = s.fake.bot.clone();
+    let power = |bot_level: i64| {
+        let raw: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent> =
+            serde_json::from_value(json!({"type": "m.room.power_levels", "state_key": "",
+                "sender": "@admin:example.org", "event_id": format!("$power-{bot_level}"),
+                "origin_server_ts": 1,
+                "content": {"users": {"@admin:example.org": 100, bot.clone(): bot_level}, "redact": 50}}))
+            .unwrap();
+        let create: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent> =
+            serde_json::from_value(json!({"type": "m.room.create", "state_key": "",
+                "sender": "@admin:example.org", "event_id": "$create", "origin_server_ts": 0,
+                "content": {"creator": "@admin:example.org", "room_version": "10"}}))
+            .unwrap();
+        JoinedRoomBuilder::new(room(A)).add_state_bulk([create, raw])
+    };
+    let tap = owned_event_id!("$tap:example.org");
+    let key = SendKey::new("test:consume", &tap);
+
+    s.server.sync_room(&s.client, power(0)).await;
+    let a = s.client.get_room(room(A)).unwrap();
+    assert!(!consume(&a, &tap, &key).await);
+    assert_eq!(s.fake.redacted(), Vec::<String>::new());
+
+    s.server.sync_room(&s.client, power(50)).await;
+    assert!(consume(&a, &tap, &key).await);
+    assert!(consume(&a, &tap, &key).await, "handed over again");
+    assert_eq!(
+        s.fake.redacted(),
+        ["$tap:example.org"],
+        "one redaction, one transaction"
+    );
+}
