@@ -26,6 +26,8 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex as StdMutex},
 };
 
@@ -233,22 +235,33 @@ impl<S: Store> Ledger<S> {
         let mut edited = Vec::new();
         // one live message per part: a room may hold several of a source
         for (part, views) in parts {
-            edited.extend(live.edit_to(&live_id(source, &part), views).await?);
+            // boxed: a handler that edits stays a shallow future (the round's sends are deep
+            // enough to overflow the compiler's checks in the bot)
+            let id = live_id(source, &part);
+            let edit: EditFuture<'_> = Box::pin(live.edit_to(&id, views));
+            edited.extend(edit.await?);
         }
         Ok(edited)
     }
 
-    /// Take away what the bot made of `source` (each message once, also when asked again),
-    /// with `reason`, and forget it once all of it is gone. Whether it all went; a message in a
-    /// room the bot is not in, or one the server refused, keeps the entries for another try.
+    /// Take away what the bot made of `source` that `which` picks (each message once, also when
+    /// asked again), with `reason`; once nothing of it is left, the source is forgotten. Whether
+    /// all it picked went; a message in a room the bot is not in, or one the server refused,
+    /// stays for another try. A bot whose sources are in a room picks that room's only (a
+    /// redaction in another room names no message of its).
     pub async fn redact(
         &self,
         client: &Client,
         source: &str,
         reason: Option<&str>,
+        which: impl Fn(&Entry) -> bool,
     ) -> Result<bool> {
-        let mut all = true;
+        let (mut all, mut left) = (true, false);
         for entry in self.entries(source).await? {
+            if !which(&entry) {
+                left = true;
+                continue;
+            }
             let Some(room) = client.get_room(&entry.room) else {
                 all = false;
                 continue;
@@ -259,7 +272,7 @@ impl<S: Store> Ledger<S> {
                 all = false;
             }
         }
-        if all {
+        if all && !left {
             self.forget(source).await?;
         }
         Ok(all)
@@ -291,6 +304,9 @@ pub fn later(name: &str, source: &str, part: &str, room: &RoomId) -> Outgoing {
         .group(source)
         .send_key(&send_key(name, source, part))
 }
+
+/// What became of the edits of one part, per room (boxed in [`Ledger::edit`]).
+type EditFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<(OwnedRoomId, Edited)>>> + Send + 'a>>;
 
 /// The name of a source's part as a live message ([`Ledger::edit`]).
 fn live_id(source: &str, part: &str) -> String {

@@ -410,14 +410,21 @@ async fn an_edit_and_a_redaction_reach_every_message_made_of_a_source() {
     // a source with nothing made of it: nothing to edit
     assert!(ledger.edit(&live, "$none", text).await.unwrap().is_empty());
 
-    // all of it taken away, once, and forgotten
+    // what is picked goes; with something left, nothing is forgotten
+    let in_a = |entry: &Entry| entry.room == room(A);
     assert!(ledger
-        .redact(&bot.client, "$src", Some("gone"))
+        .redact(&bot.client, "$src", Some("gone"), in_a)
+        .await
+        .unwrap());
+    assert_eq!(ledger.entries("$src").await.unwrap().len(), 3);
+    // all of it (the ones in A again, under the same keys), then forgotten
+    assert!(ledger
+        .redact(&bot.client, "$src", Some("gone"), |_| true)
         .await
         .unwrap());
     assert!(ledger.entries("$src").await.unwrap().is_empty());
     assert!(ledger
-        .redact(&bot.client, "$src", Some("gone"))
+        .redact(&bot.client, "$src", Some("gone"), |_| true)
         .await
         .unwrap());
     let redacted: Vec<(String, String)> = server.sent().await[2..]
@@ -434,6 +441,8 @@ async fn an_edit_and_a_redaction_reach_every_message_made_of_a_source() {
         [
             ("m.room.redaction".to_owned(), "$a-text".to_owned()),
             ("m.room.redaction".to_owned(), "$a-media".to_owned()),
+            ("m.room.redaction".to_owned(), "$a-text".to_owned()),
+            ("m.room.redaction".to_owned(), "$a-media".to_owned()),
             ("m.room.redaction".to_owned(), "$b-text".to_owned()),
         ]
     );
@@ -443,7 +452,10 @@ async fn an_edit_and_a_redaction_reach_every_message_made_of_a_source() {
         .record("$far", room(C), "text", event("$c"))
         .await
         .unwrap();
-    assert!(!ledger.redact(&bot.client, "$far", None).await.unwrap());
+    assert!(!ledger
+        .redact(&bot.client, "$far", None, |_| true)
+        .await
+        .unwrap());
     assert_eq!(ledger.entries("$far").await.unwrap().len(), 1);
-    assert_eq!(server.sent().await.len(), 5);
+    assert_eq!(server.sent().await.len(), 7);
 }

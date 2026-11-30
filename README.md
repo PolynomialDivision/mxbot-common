@@ -324,11 +324,12 @@ if ledger.entries(&source).await?.is_empty() {
     let event = send::post(&room, &message, &ledger.send_key(&source, "")).await?;
     ledger.record(&source, room.room_id(), "", event).await?;
 }
-// the source was edited: each derived message edited through live (in order, not to the same text)
+// the source was edited: each derived message edited through live (in order, not to the same
+// text); a source in a room picks that room's only, as an edit elsewhere names none of its
 let edits = Live::given("translation edits", client.clone());
-ledger.edit(&edits, &source, |entry| Some(live::View::new(new_message.clone()))).await?;
+ledger.edit(&edits, &source, |entry| (entry.room == room_id).then(|| live::View::new(new_message.clone()))).await?;
 // the source is gone: what was made of it goes too, and is forgotten
-ledger.redact(&client, &source, None).await?;
+ledger.redact(&client, &source, None, |entry| entry.room == room_id).await?;
 ```
 
 `ledger::FromOutbox` reads the outbox's sent rows of a source (its group, or keys
