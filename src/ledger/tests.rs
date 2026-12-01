@@ -564,7 +564,8 @@ async fn a_sources_messages_in_the_outbox_are_edited_and_taken_away_by_rows_of_t
     );
     assert!(!ledger.edits_queued("tg:5", "100").await.unwrap());
 
-    let edited = |part: &str, _: &RoomId| (part == "text").then(|| Message::plain("five, edited"));
+    let edited =
+        |part: &str, _: &outbox::Row| (part == "text").then(|| Message::plain("five, edited"));
     assert_eq!(ledger.queue_edits("tg:5", "100", edited).await.unwrap(), 2);
     assert_eq!(
         ledger.queue_edits("tg:5", "100", edited).await.unwrap(),

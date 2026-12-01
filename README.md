@@ -383,8 +383,9 @@ edited and taken away by outbox rows of their own: kept on disk, sent once the m
 ```rust
 let ledger = Ledger::new("mirror", ledger::FromOutbox(outbox.clone()));
 // the source's revision 1733000000: each message edited to what the closure says for its part
-// and room (None: left alone), notifying nobody; the same revision again queues nothing
-ledger.queue_edits(&source, "1733000000", |part, _room| (part == "text").then(|| message.clone())).await?;
+// and row (room, file, when queued; None: left alone), notifying nobody; the same revision
+// again queues nothing
+ledger.queue_edits(&source, "1733000000", |part, _row| (part == "text").then(|| message.clone())).await?;
 ledger.edits_queued(&source, "1733000000").await?;    // true: nothing to download again
 // the source is gone: a message not tried yet is never sent, the others are redacted
 ledger.queue_removal(&source, None).await?;

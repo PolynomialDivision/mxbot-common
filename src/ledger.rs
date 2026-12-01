@@ -435,8 +435,9 @@ impl<O: outbox::Store> Ledger<FromOutbox<O>> {
         }))
     }
 
-    /// Edit each message of `source` to what `view` says for its part and room (`None`: it
-    /// stays as it is), as the source's revision `revision`: one outbox row per message
+    /// Edit each message of `source` to what `view` says for its part and row (its room, its
+    /// file, when it was queued; `None`: it stays as it is), as the source's revision
+    /// `revision`: one outbox row per message
     /// ([`Outgoing::edit_of`], keyed [`edit_key`], in the group `source`, a transaction ID from
     /// the ledger), behind the message in its room and aimed at its event, notifying nobody. A
     /// revision queued before is not queued again. How many were queued.
@@ -444,13 +445,13 @@ impl<O: outbox::Store> Ledger<FromOutbox<O>> {
         &self,
         source: &str,
         revision: &str,
-        view: impl Fn(&str, &RoomId) -> Option<Message>,
+        view: impl Fn(&str, &outbox::Row) -> Option<Message>,
     ) -> Result<usize> {
         let outbox = &self.inner.store.0;
         let mut queued = 0;
         for row in self.messages(source).await? {
             let part = part_of(&row.key, source, &row.room);
-            let Some(message) = view(&part, &row.room) else {
+            let Some(message) = view(&part, &row) else {
                 continue;
             };
             let key = edit_key(source, &part, revision, &row.room);
@@ -548,7 +549,7 @@ fn of_source(key: &str, group: Option<&str>, source: &str) -> bool {
 
 /// The part of `source`'s row keyed `key` in `room`: the key without the source and the room
 /// (`"{source}:{part}:{room}"`, and `"{source}:{room}:{part}"` as some bots keyed them before).
-fn part_of(key: &str, source: &str, room: &RoomId) -> String {
+pub fn part_of(key: &str, source: &str, room: &RoomId) -> String {
     let rest = key.strip_prefix(source).unwrap_or(key);
     rest.replacen(room.as_str(), "", 1)
         .split(':')

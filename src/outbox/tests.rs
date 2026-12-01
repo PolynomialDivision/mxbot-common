@@ -394,6 +394,10 @@ async fn a_file_waits_next_to_the_store_and_is_uploaded_when_its_row_goes() {
         0,
         "the bytes go once sent"
     );
+    // what they were is still known
+    let kept = s.outbox().rows().await.unwrap()[0].file.clone().unwrap();
+    assert!(kept.holds(b"%PDF-1.7"));
+    assert!(!kept.holds(b"%PDF-1.6"));
 }
 
 #[tokio::test]

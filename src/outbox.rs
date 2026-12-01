@@ -191,6 +191,13 @@ pub struct StoredFile {
     pub mime: String,
 }
 
+impl StoredFile {
+    /// Whether it was these bytes (also once sent, when the bytes are gone).
+    pub fn holds(&self, data: &[u8]) -> bool {
+        self.sha256 == hex(&Sha256::digest(data))
+    }
+}
+
 /// One logical send.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
