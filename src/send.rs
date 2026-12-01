@@ -283,9 +283,9 @@ enum Key {
     },
     Fresh(String),
     Stored(OwnedTransactionId),
-    /// A key made at run time by [`crate::schedule`] (job and slot): `txn_for("{key}:{room}")`.
-    #[cfg(feature = "schedule")]
-    Slot(String),
+    /// A key made at run time (by [`crate::schedule`]: job and slot; by a bot:
+    /// [`SendKey::made`]): `txn_for("{key}:{room}")`.
+    Made(String),
 }
 
 impl SendKey {
@@ -316,7 +316,14 @@ impl SendKey {
     /// [`crate::schedule::post`]): `txn_for("{key}:{room}")`.
     #[cfg(feature = "schedule")]
     pub(crate) fn slot(key: &str) -> Self {
-        Self(Key::Slot(key.to_owned()))
+        Self::made(key)
+    }
+
+    /// A key the bot makes at run time, its own name for the send with what makes it one
+    /// (`"members-hold:{room}:{episode}"`): in a room it is `txn_for("{key}:{room}")`, the scheme
+    /// of a bot that named its sends so before.
+    pub fn made(key: impl Into<String>) -> Self {
+        Self(Key::Made(key.into()))
     }
 
     /// A send that belongs to this one (a button under the message, its edit): its own key,
@@ -330,8 +337,7 @@ impl SendKey {
             },
             Key::Fresh(base) => Key::Fresh(format!("{base}/{part}")),
             Key::Stored(txn) => Key::Stored(format!("{txn}-{part}").into()),
-            #[cfg(feature = "schedule")]
-            Key::Slot(key) => Key::Slot(format!("{key}/{part}")),
+            Key::Made(key) => Key::Made(format!("{key}/{part}")),
         })
     }
 
@@ -341,8 +347,7 @@ impl SendKey {
             Key::Named { job, occurrence } => txn_for(&format!("{job}:{occurrence}:{room}")),
             Key::Fresh(base) => txn_for(&format!("fresh:{base}:{room}")),
             Key::Stored(txn) => txn.clone(),
-            #[cfg(feature = "schedule")]
-            Key::Slot(key) => txn_for(&format!("{key}:{room}")),
+            Key::Made(key) => txn_for(&format!("{key}:{room}")),
         }
     }
 }

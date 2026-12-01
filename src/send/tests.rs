@@ -126,6 +126,13 @@ fn a_send_key_names_job_occurrence_and_room() {
     let stored = SendKey::stored("deals-outbox-17");
     assert_eq!(stored.txn_in(one).as_str(), "deals-outbox-17");
     assert_eq!(stored.part(2).txn_in(two).as_str(), "deals-outbox-17-2");
+    // a key the bot made at run time: its name and the room, as `txn_for` gave it before
+    let made = SendKey::made("members-hold:!r:1");
+    assert_eq!(
+        made.txn_in(one),
+        txn_for("members-hold:!r:1:!one:house.org")
+    );
+    assert_ne!(made.txn_in(one), made.txn_in(two));
 }
 
 /// The SDK's waits between `attempts` attempts (`http_client/native.rs`: doubling from
