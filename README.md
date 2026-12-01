@@ -516,7 +516,7 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   sends any).
 * `private`: encrypted 1:1 chats the bot creates (`create_private_dm`,
   `PREFERRED_ROOM_VERSIONS`; bots open them through the register below), fresh checks asked
-  of the server (`is_private_dm`, `is_joined_now`, `is_private_chat_of_member`: the
+  of the server (`is_private_dm`, `is_joined_now`: the
   register's and the verdict's own, no bot calls them), and `membership_now(room, user)`
   (`Joined`, `NotJoined`, `Unknown`): the way to ask "is X in that room now" when something
   follows from the answer (`Unknown` is no "no").

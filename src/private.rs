@@ -590,22 +590,6 @@ pub async fn is_private_dm(client: &Client, room_id: &RoomId, user: &UserId) -> 
     private_dm_state(client, room_id, user).await == Privacy::Private
 }
 
-/// Whether `chat_room` may be used as `user`'s private chat with the bot
-/// right now: `user` is joined to `trusted_room` (the bot's main room)
-/// and `chat_room` is still exactly the bot and `user`, joined and
-/// encrypted ([`is_private_dm`]). Both asked of the server; any error
-/// means no.
-pub async fn is_private_chat_of_member(
-    client: &Client,
-    chat_room: &RoomId,
-    trusted_room: &RoomId,
-    user: &UserId,
-) -> bool {
-    chat_room != trusted_room
-        && matches!(is_joined_now(client, trusted_room, user).await, Ok(true))
-        && is_private_dm(client, chat_room, user).await
-}
-
 /// What the server says about someone's membership in a room right now ([`membership_now`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Membership {
