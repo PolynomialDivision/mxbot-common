@@ -759,9 +759,10 @@ pub fn security(toml: &str) -> SecurityConfig {
 
 /// For a test whose homeserver fails on purpose, on the test's thread (a `#[tokio::test]` on
 /// its current-thread runtime): a send tries twice by default, not nine times with the SDK's
-/// waits of about 92 s in all between them ([`Retry::default`]), and a page of `/relations` is
-/// read again after a millisecond, not after 1, 2 and 4 s ([`crate::reaction::collect`]). What
-/// is tried, and what follows when it fails, stays the same.
+/// waits of about 92 s in all between them ([`crate::send::Retry::default`]), and a page of
+/// `/relations` is read again after a millisecond, not after 1, 2 and 4 s
+/// ([`crate::reaction::collect`]). What is tried, and what follows when it fails, stays the
+/// same.
 pub fn quick_retries() {
     crate::send::QUICK_RETRIES.with(|quick| quick.set(true));
 }
