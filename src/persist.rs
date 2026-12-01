@@ -239,15 +239,6 @@ pub async fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) ->
     load(path, IfDamaged::Fail).await
 }
 
-/// Load `path` as [`load_json_or_default`] does, but a file that does not parse is moved
-/// aside and `T::default()` returned ([`IfDamaged::Quarantine`]), so a damaged file costs its
-/// contents instead of stopping the bot at every start. For state that can be rebuilt or lost
-/// (markers, caches); keep [`load_json_or_default`] where losing it is worse than not
-/// starting.
-pub async fn load_json_or_quarantine<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    load(path, IfDamaged::Quarantine).await
-}
-
 async fn load<T: DeserializeOwned + Default>(path: &Path, if_damaged: IfDamaged) -> Result<T> {
     let raw = match tokio::fs::read(path).await {
         Ok(raw) => raw,
@@ -526,7 +517,7 @@ mod tests {
         assert!(load_json_or_default::<HashMap<String, u32>>(&path)
             .await
             .is_err());
-        let empty: HashMap<String, u32> = load_json_or_quarantine(&path).await.unwrap();
+        let empty: HashMap<String, u32> = load(&path, IfDamaged::Quarantine).await.unwrap();
         assert!(empty.is_empty());
         assert!(!path.exists());
         let aside: Vec<_> = std::fs::read_dir(dir.path())
