@@ -1241,6 +1241,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "house-calendar"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calcard",
+ "chrono",
+ "chrono-tz",
+ "reqwest",
+ "rrule",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
+name = "house-directory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "http",
+ "reqwest",
+ "ruma",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "toml",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "hpke"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2290,24 +2326,21 @@ name = "mxbot-common"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "calcard",
  "chrono",
  "chrono-tz",
  "futures-util",
- "http",
+ "house-calendar",
+ "house-directory",
  "matrix-sdk",
  "matrix-sdk-crypto",
  "matrix-sdk-test",
  "mime",
  "pulldown-cmark",
- "reqwest",
- "rrule",
  "rusqlite",
  "serde",
  "serde_ignored",
  "serde_json",
  "sha2 0.10.9",
- "subtle",
  "tempfile",
  "tokio",
  "toml",

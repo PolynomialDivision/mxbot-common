@@ -43,29 +43,33 @@
 //! * `testing` (feature `testing`): a mock homeserver a bot starts against, for tests.
 //! * `web` (feature `web`): who asks a bot's website through the house's forward auth
 //!   (proxy secret, login, groups, Matrix accounts) and the language of its pages.
+//!
+//! `calendar` is the crate house-calendar; `directory`, `link`, `membership`, `web` and
+//! `config::AllowList` are from the crate house-directory: both in this repository's
+//! workspace, without the Matrix runtime, re-exported here under the paths they always had.
 
 pub mod admin;
 mod bot;
 #[cfg(feature = "calendar")]
-pub mod calendar;
+pub use house_calendar as calendar;
 #[cfg(feature = "schedule")]
 pub mod clock;
 pub mod command;
 pub mod config;
 #[cfg(feature = "directory")]
-pub mod directory;
+pub use house_directory::directory;
 pub mod dispatch;
 pub mod format;
 pub mod health;
 pub mod heartbeat;
 pub mod ledger;
 #[cfg(feature = "directory")]
-pub mod link;
+pub use house_directory::link;
 pub mod live;
 pub mod logging;
 pub mod media;
 #[cfg(feature = "directory")]
-pub mod membership;
+pub use house_directory::membership;
 pub mod outbox;
 pub mod persist;
 pub mod pins;
@@ -89,7 +93,7 @@ pub mod testing;
 pub mod trust;
 pub mod verify;
 #[cfg(feature = "web")]
-pub mod web;
+pub use house_directory::web;
 
 pub use bot::{Bot, BotBuilder};
 pub use matrix_sdk;

@@ -48,7 +48,7 @@
 //! ([`gate`], [`Remembered::confirm`]). Removing is a kick: the bot never bans, deactivates
 //! accounts or changes power levels.
 //!
-//! Notices go out with transaction IDs from a key ([`crate::send::txn_for`]); the homeserver
+//! Notices go out with transaction IDs from a key (mxbot-common's `send::txn_for`); the homeserver
 //! remembers those for good, so every key names its episode ([`Hold::episode`], when a
 //! handover began, the day a condition was found), never only who it is about. A person with
 //! outgoing accounts hears once per handover which account stays and until when
@@ -57,7 +57,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
-use matrix_sdk::ruma::{OwnedUserId, UserId};
+use ruma::{OwnedUserId, UserId};
 use serde::{Deserialize, Serialize};
 
 use crate::directory::{Contact, People, Person, Snapshot};

@@ -10,6 +10,29 @@ Bots depend on it via git:
 mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common" }
 ```
 
+## Crates
+
+The repository is a cargo workspace with one `Cargo.lock`:
+
+| Crate | Directory | What | Matrix |
+|---|---|---|---|
+| `mxbot-common` | `.` | the Matrix runtime and everything below | matrix-sdk |
+| `house-calendar` | `house-calendar/` | `ics`, `caldav`, `nextcloud` | none |
+| `house-directory` | `house-directory/` | `allow` (allow-lists), `directory`, `link`, `membership` (feature `directory`), `web` (feature `web`) | ruma's ID types only, the SDK's ruma version |
+
+mxbot-common re-exports them under the paths they always had, behind the same features:
+`mxbot_common::calendar` (feature `calendar`), `mxbot_common::{directory, link, membership}`
+(feature `directory`), `mxbot_common::web` (feature `web`), `mxbot_common::config::AllowList`.
+Cargo finds each crate by name in the one git repository, so a bot may also depend on one of
+them directly:
+
+```toml
+house-calendar = { git = "https://github.com/PolynomialDivision/mxbot-common" }
+```
+
+`cargo test -p house-calendar` and `cargo test -p house-directory --all-features` build no
+Matrix SDK.
+
 ## Matrix SDK
 
 This crate is the single place the fleet's Matrix SDK is declared: matrix-sdk 0.20.0

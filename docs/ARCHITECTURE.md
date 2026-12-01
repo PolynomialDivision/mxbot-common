@@ -253,6 +253,18 @@ cleaning room.
 | People | `admin`, `trust`, `verify`, `directory`, `web` (forward-auth identity) | per bot |
 | Surface | `command` (spec table, parse, help), `reply`, `reaction`, `i18n` | per bot |
 
+## Crates (2026-12)
+
+One repository, a cargo workspace, one `Cargo.lock`: `mxbot-common` at the root (the Matrix
+runtime; the only crate that names the SDK), `house-calendar` (`calendar/*`: no Matrix at all)
+and `house-directory` (allow-lists, `directory`, `link`, `membership`, `web`: ruma's ID types
+only, in the SDK's ruma version). The dependency points one way: mxbot-common uses both (the
+allow-lists of `[security]` are house-directory's `AllowList`), neither uses mxbot-common.
+mxbot-common re-exports them under their old paths and features, so a bot sees no difference;
+their tests run without building the SDK. Tests that need the runtime and a moved module
+together (the admin console's and `rooms`' directory tests, the `[security]` allow-list tests)
+stay in mxbot-common.
+
 ## Work packages
 
 | # | Package | Fixes | Pilot, then | Status |

@@ -25,11 +25,11 @@ use std::fmt;
 
 use anyhow::{bail, Context, Result};
 use http::{HeaderMap, HeaderName};
-use matrix_sdk::ruma::{OwnedUserId, UserId};
+use ruma::{OwnedUserId, UserId};
 use subtle::ConstantTimeEq;
 use tracing::warn;
 
-use crate::config::AllowList;
+use crate::allow::AllowList;
 
 pub mod lang;
 

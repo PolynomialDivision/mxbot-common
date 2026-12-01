@@ -4,16 +4,24 @@ version = "0.2.0"
 edition = "2021"
 description = "Shared Matrix infrastructure for the mxbot fleet"
 
+# One repository, three crates: this one (the Matrix runtime) at the root, so a git dependency
+# on mxbot-common and a path to this directory keep working, and two without the Matrix runtime
+# that it re-exports under its old module paths. Cargo finds each by name in the repository.
+[workspace]
+members = ["house-calendar", "house-directory"]
+
 [features]
 default = []
 # A mock homeserver for tests (src/testing.rs): matrix-sdk's test helpers and the harness
 # that starts a bot against them.
 testing = ["matrix-sdk/testing", "dep:matrix-sdk-test", "dep:wiremock"]
-# iCalendar and CalDAV (src/calendar): calendar-bot, plenum-bot, cleaning-bot, kummerkasten-bot.
-calendar = ["dep:calcard", "dep:chrono", "dep:chrono-tz", "dep:reqwest", "dep:rrule"]
-# The house's directory (src/directory.rs), link codes (src/link.rs) and rooms that follow it
-# (src/membership.rs): plenum-bot, cleaning-bot.
-directory = ["dep:chrono", "dep:reqwest"]
+# iCalendar and CalDAV (`calendar`, the crate house-calendar): calendar-bot, plenum-bot,
+# cleaning-bot, kummerkasten-bot.
+calendar = ["dep:house-calendar"]
+# The house's directory (`directory`), link codes (`link`) and rooms that follow it
+# (`membership`), from the crate house-directory: plenum-bot, cleaning-bot. chrono: the
+# directory's link requests in rooms.rs's tests.
+directory = ["house-directory/directory", "dep:chrono"]
 # Markdown messages (format::markdown): plenum-bot, health-bot.
 markdown = ["dep:pulldown-cmark"]
 # Time zone and DST rule (src/clock.rs), scheduled jobs (src/schedule.rs): calendar-bot, radar-bot,
@@ -22,24 +30,21 @@ schedule = ["dep:chrono", "dep:chrono-tz"]
 # The outbox's SQLite store (outbox::sqlite). The `sqlite` module itself is always built: the
 # inbound pipeline keeps its ledger in it (src/dispatch/ledger.rs).
 sqlite = []
-# Forward-auth identity and the page language of the bots' websites (src/web.rs):
-# cleaning-bot, schnaeppchenjaeger-bot.
-web = ["dep:http", "dep:subtle"]
+# Forward-auth identity and the page language of the bots' websites (`web`, from the crate
+# house-directory): cleaning-bot, schnaeppchenjaeger-bot.
+web = ["house-directory/web"]
 
 [dependencies]
 anyhow             = "1"
-# iCalendar reading (time zones, VTIMEZONE, Windows names) and recurrence rules (src/calendar/ics.rs).
-calcard            = { version = "0.3", default-features = false, optional = true }
-# serde: the membership state keeps its times as RFC 3339, as plenum-bot's state.json did.
 chrono             = { version = "0.4", features = ["serde"], optional = true }
 chrono-tz          = { version = "0.10", optional = true }
-rrule              = { version = "0.14", optional = true }
-reqwest            = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 futures-util       = "0.3"
+# The workspace's crates without the Matrix runtime (re-exported: calendar; allow-lists,
+# directory, link, membership, web).
+house-calendar     = { path = "house-calendar", optional = true }
+house-directory    = { path = "house-directory" }
 # The type of a file sent with `media` (the SDK takes it); already in the tree through matrix-sdk.
 mime               = "0.3"
-# Request headers of the websites (web); axum's HeaderMap is this one.
-http               = { version = "1", optional = true }
 pulldown-cmark     = { version = "0.13", default-features = false, features = ["html"], optional = true }
 # The one place the fleet's Matrix SDK is defined: matrix-sdk 0.20.0 with one downstream,
 # non-standard commit on the fork: a send can put fields into the cleartext of its encrypted
@@ -67,8 +72,6 @@ serde              = { version = "1", features = ["derive"] }
 # Stable transaction IDs (send::txn_for); the SDK has it already.
 sha2               = "0.10"
 serde_json         = "1"
-# The proxy secret compared in constant time (web); already in the tree through vodozemac.
-subtle             = { version = "2.6", optional = true }
 # Names unknown config keys (config::load_toml), so a typo does not silently keep a default.
 serde_ignored      = "0.1"
 tokio              = { version = "1", features = ["fs", "io-util", "macros", "rt", "signal", "sync", "time"] }
@@ -77,10 +80,6 @@ tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # The mock homeserver's own answers (testing); matrix-sdk's test helpers use it already.
 wiremock           = { version = "0.6", optional = true }
-
-[[example]]
-name = "ics_listing"
-required-features = ["calendar"]
 
 [dev-dependencies]
 # The mock homeserver in the unit tests, whatever the features (src/testing.rs).

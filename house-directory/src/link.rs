@@ -14,7 +14,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use matrix_sdk::ruma::UserId;
+use ruma::UserId;
 use sha2::{Digest, Sha256};
 
 /// Seconds a slot lasts.

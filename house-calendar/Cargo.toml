@@ -1,0 +1,21 @@
+[package]
+name = "house-calendar"
+version = "0.1.0"
+edition = "2021"
+description = "iCalendar, CalDAV and a Nextcloud account's own calendars, for the mxbot fleet (no Matrix)"
+
+[dependencies]
+anyhow    = "1"
+# iCalendar reading (time zones, VTIMEZONE, Windows names) and recurrence rules (src/ics.rs).
+calcard   = { version = "0.3", default-features = false }
+chrono    = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+reqwest   = { version = "0.13", default-features = false, features = ["rustls"] }
+rrule     = "0.14"
+serde     = { version = "1", features = ["derive"] }
+tracing   = "0.1"
+
+[dev-dependencies]
+tokio    = { version = "1", features = ["macros", "rt"] }
+toml     = "1"
+wiremock = "0.6"

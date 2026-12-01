@@ -1,12 +1,13 @@
-//! Every occurrence of an .ics file as mxbot-common expands it, one "local start|title" line
-//! each, sorted: the counterpart of tools/ics-oracle/oracle.py for comparing.
+//! Every occurrence of an .ics file as house-calendar (mxbot-common's `calendar`) expands it,
+//! one "local start|title" line each, sorted: the counterpart of tools/ics-oracle/oracle.py for
+//! comparing.
 //!
-//! cargo run --features calendar --example ics_listing -- <file.ics> <from YYYY-MM-DD> <days> [zone]
+//! cargo run -p house-calendar --example ics_listing -- <file.ics> <from YYYY-MM-DD> <days> [zone]
 
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use mxbot_common::calendar::ics::{expand, parse_ics_in, EntryTime};
+use house_calendar::ics::{expand, parse_ics_in, EntryTime};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

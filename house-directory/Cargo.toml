@@ -1,0 +1,38 @@
+[package]
+name = "house-directory"
+version = "0.1.0"
+edition = "2021"
+description = "The house's directory, link codes, rooms that follow it and the websites' forward-auth identity, for the mxbot fleet (Matrix IDs only, no Matrix runtime)"
+
+[features]
+default = []
+# The house's directory (src/directory.rs), link codes (src/link.rs) and rooms that follow it
+# (src/membership.rs): plenum-bot, cleaning-bot.
+directory = ["dep:chrono", "dep:reqwest", "dep:serde_json", "dep:sha2"]
+# Forward-auth identity and the page language of the bots' websites (src/web.rs):
+# cleaning-bot, schnaeppchenjaeger-bot.
+web = ["dep:http", "dep:subtle"]
+
+[dependencies]
+anyhow     = "1"
+# serde: the membership state keeps its times as RFC 3339, as plenum-bot's state.json did.
+chrono     = { version = "0.4", features = ["serde"], optional = true }
+# Request headers of the websites (web); axum's HeaderMap is this one.
+http       = { version = "1", optional = true }
+reqwest    = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+# Matrix IDs only: the ruma of the fleet's matrix-sdk (mxbot-common), the same version, so the
+# types are the SDK's. A second ruma in `cargo tree -d` means this one has to follow the SDK.
+ruma       = { version = "0.18", default-features = false }
+serde      = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+# Link codes (HMAC-SHA256) and the digest of a held plan.
+sha2       = { version = "0.10", optional = true }
+# The proxy secret compared in constant time (web); already in the tree through vodozemac.
+subtle     = { version = "2.6", optional = true }
+tracing    = "0.1"
+
+[dev-dependencies]
+serde_json = "1"
+tokio      = { version = "1", features = ["macros", "rt"] }
+toml       = "1"
+wiremock   = "0.6"

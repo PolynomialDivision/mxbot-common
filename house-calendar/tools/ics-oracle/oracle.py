@@ -1,5 +1,5 @@
 """Every occurrence of an .ics file as recurring-ical-events expands it: an independent
-implementation (Python, icalendar) to compare mxbot-common's with (compare.sh).
+implementation (Python, icalendar) to compare house-calendar's with (compare.sh).
 
 usage: oracle.py <file.ics> <from YYYY-MM-DD> <days> [zone, default Europe/Berlin]
 prints one "<local start>|<summary>" line per occurrence, sorted, like
