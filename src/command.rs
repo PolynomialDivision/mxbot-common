@@ -252,7 +252,8 @@ impl Commands {
 
     /// A message that starts with a command may hold more: each further line that starts with
     /// the family word (or a head of a flat table) begins the next one, and the lines between
-    /// continue the command before them, joined with a space ([`Self::split`]).
+    /// continue the command before them, joined with a space ([`Self::split`]). A message whose
+    /// first line begins none is no command.
     pub const fn continued_lines(self) -> Self {
         Self {
             lines: Lines::Continued,
@@ -329,7 +330,9 @@ impl Commands {
 
     /// The commands a message holds, each as written: what [`Self::parse_as`] reads one by
     /// one. One text unless the table says [`Self::each_line`] or [`Self::continued_lines`]:
-    /// the body (without a reply's quoted fallback unless [`Self::raw_body`]), trimmed.
+    /// the body (without a reply's quoted fallback unless [`Self::raw_body`]), trimmed. With
+    /// [`Self::continued_lines`] the first line opens a text whether it begins a command or
+    /// not (a message whose first text is no command is none).
     pub fn split<'a>(&self, body: &'a str) -> Vec<Cow<'a, str>> {
         let body = self.unquoted(body).trim();
         let lines = || body.lines().map(str::trim).filter(|line| !line.is_empty());
@@ -340,9 +343,6 @@ impl Commands {
                 .map(Cow::Borrowed)
                 .collect(),
             Lines::Continued => {
-                if !lines().next().is_some_and(|line| self.begins(line)) {
-                    return vec![Cow::Borrowed(body)];
-                }
                 let mut commands: Vec<Cow<'a, str>> = Vec::new();
                 for line in lines() {
                     match commands.last_mut() {
@@ -357,6 +357,12 @@ impl Commands {
                 commands
             }
         }
+    }
+
+    /// Whether a message is commands only when its first text ([`Self::split`]) is one
+    /// ([`Self::continued_lines`]); otherwise any of them makes it one.
+    pub(crate) fn first_decides(&self) -> bool {
+        self.lines == Lines::Continued
     }
 
     /// Whether `line` begins a command ([`Self::continued_lines`]): its first word is `!` and
@@ -645,9 +651,13 @@ mod tests {
             ]
         );
         assert_eq!(KK.split("  !kk round  "), ["!kk round"]);
-        // a message that does not start with a command stays one text
-        assert_eq!(KK.split("hello\n!kk round"), ["hello\n!kk round"]);
+        // the first line opens a text, a command or not; such a message is no command
+        assert_eq!(
+            KK.split("hello\nthere\n!kk round"),
+            ["hello there", "!kk round"]
+        );
         assert_eq!(KK.parse("hello\n!kk round"), Parsed::NotOurs);
+        assert!(KK.first_decides() && !Commands::family("kk", &[]).first_decides());
     }
 
     #[test]

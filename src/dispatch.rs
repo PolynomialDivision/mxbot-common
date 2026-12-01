@@ -1369,7 +1369,8 @@ impl Core {
                                 .as_ref()
                                 .is_some_and(|admin| admin.is_admin(&event.sender))
                     };
-                    let mut parts = table.split(said.raw_body()).into_iter().filter_map(|text| {
+                    let mut parts = Vec::new();
+                    for (n, text) in table.split(said.raw_body()).into_iter().enumerate() {
                         let call = match table.read_as(&text, is_admin) {
                             Parsed::Run(invocation) => Call::Run {
                                 spec: invocation.spec,
@@ -1378,13 +1379,15 @@ impl Core {
                             },
                             Parsed::Refused(spec) => Call::Refused(spec),
                             Parsed::Unknown(word) => Call::Unknown(word.to_owned()),
-                            Parsed::NotOurs => return None,
+                            Parsed::NotOurs if n == 0 && table.first_decides() => break,
+                            Parsed::NotOurs => continue,
                         };
-                        Some(Part {
+                        parts.push(Part {
                             call,
                             text: text.into_owned(),
-                        })
-                    });
+                        });
+                    }
+                    let mut parts = parts.into_iter();
                     if let Some(Part { call, text }) = parts.next() {
                         let more = parts.collect();
                         return (

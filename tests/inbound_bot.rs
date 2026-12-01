@@ -504,4 +504,9 @@ async fn a_message_of_several_commands_comes_as_one_with_each_of_them() {
             "unknown \"what\" from \"!BOT what\""
         ]
     );
+    // a message that does not start with a command is none
+    assert_eq!(
+        commands_of(continued, "hello\n!bot status").await,
+        ["message \"hello\\n!bot status\""]
+    );
 }
