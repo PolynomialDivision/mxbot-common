@@ -117,7 +117,7 @@ impl Homeserver {
             )
             .await;
         homeserver
-            .default_answer("POST", r"/keys/query$", keys_query(None))
+            .default_answer("POST", r"/keys/query$", KeysQuery(None))
             .await;
         homeserver
             .default_answer(
@@ -180,7 +180,7 @@ impl Homeserver {
     pub async fn holds_device_key(&self, ed25519: &str) {
         Mock::given(method("POST"))
             .and(path_regex(r"/keys/query$"))
-            .respond_with(keys_query(Some(ed25519)))
+            .respond_with(KeysQuery(Some(ed25519.to_owned())))
             .mount(self.server.server())
             .await;
     }
@@ -197,7 +197,12 @@ impl Homeserver {
             .collect()
     }
 
-    async fn default_answer(&self, verb: &str, path: &str, response: ResponseTemplate) {
+    async fn default_answer(
+        &self,
+        verb: &str,
+        path: &str,
+        response: impl wiremock::Respond + 'static,
+    ) {
         Mock::given(method(verb))
             .and(path_regex(path))
             .respond_with(response)
@@ -776,7 +781,25 @@ fn whoami(user: &str, device: Option<&str>) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(body)
 }
 
-fn keys_query(ed25519: Option<&str>) -> ResponseTemplate {
+/// The answer to `/keys/query`, as a homeserver gives it: every other user asked about, with
+/// the devices it knows of them (none here). A user missing from the answer stays "pending"
+/// for the SDK, and each encrypted send waits five seconds for them. The bot's own user only
+/// with `ed25519` ([`Homeserver::holds_device_key`]): its device with that key.
+struct KeysQuery(Option<String>);
+
+impl wiremock::Respond for KeysQuery {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let asked: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let mut answer = keys_query(self.0.as_deref());
+        let others = asked["device_keys"].as_object().into_iter().flatten();
+        for (user, _) in others.filter(|(user, _)| user.as_str() != BOT_USER) {
+            answer["device_keys"][user] = json!({});
+        }
+        ResponseTemplate::new(200).set_body_json(answer)
+    }
+}
+
+fn keys_query(ed25519: Option<&str>) -> Value {
     let device_keys = match ed25519 {
         None => json!({}),
         Some(key) => json!({
@@ -796,10 +819,10 @@ fn keys_query(ed25519: Option<&str>) -> ResponseTemplate {
             },
         }),
     };
-    ResponseTemplate::new(200).set_body_json(json!({
+    json!({
         "device_keys": device_keys,
         "failures": {},
-    }))
+    })
 }
 
 // ── FakeChat ────────────────────────────────────────────────────────────────
