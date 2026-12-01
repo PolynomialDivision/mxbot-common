@@ -103,6 +103,19 @@ impl From<()> for Outcome {
 pub struct Command {
     pub call: Call,
     pub said: Said,
+    /// The command as written: the text the table read ([`Commands::split`]), trimmed.
+    pub text: String,
+    /// The message's further commands, in order, where the table reads more than one
+    /// ([`Commands::each_line`], [`Commands::continued_lines`]).
+    pub more: Vec<Part>,
+}
+
+/// One more command of a message ([`Command::more`]).
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub call: Call,
+    /// As written.
+    pub text: String,
 }
 
 /// What the table made of a command.
@@ -133,6 +146,15 @@ impl Command {
             Call::Run { rest, .. } => rest,
             _ => "",
         }
+    }
+
+    /// Every command of the message, in order: this one, then [`Self::more`].
+    pub fn all(&self) -> impl Iterator<Item = (&Call, &str)> {
+        std::iter::once((&self.call, self.text.as_str())).chain(
+            self.more
+                .iter()
+                .map(|part| (&part.call, part.text.as_str())),
+        )
     }
 }
 
@@ -1347,18 +1369,33 @@ impl Core {
                                 .as_ref()
                                 .is_some_and(|admin| admin.is_admin(&event.sender))
                     };
-                    let call = match table.parse_as(said.raw_body(), is_admin) {
-                        Parsed::Run(invocation) => Some(Call::Run {
-                            spec: invocation.spec,
-                            word: invocation.word.to_owned(),
-                            rest: invocation.rest.to_owned(),
-                        }),
-                        Parsed::Refused(spec) => Some(Call::Refused(spec)),
-                        Parsed::Unknown(word) => Some(Call::Unknown(word.to_owned())),
-                        Parsed::NotOurs => None,
-                    };
-                    if let Some(call) = call {
-                        return (Kind::Command, Classified::Command(Command { call, said }));
+                    let mut parts = table.split(said.raw_body()).into_iter().filter_map(|text| {
+                        let call = match table.read_as(&text, is_admin) {
+                            Parsed::Run(invocation) => Call::Run {
+                                spec: invocation.spec,
+                                word: invocation.word.to_owned(),
+                                rest: invocation.rest.to_owned(),
+                            },
+                            Parsed::Refused(spec) => Call::Refused(spec),
+                            Parsed::Unknown(word) => Call::Unknown(word.to_owned()),
+                            Parsed::NotOurs => return None,
+                        };
+                        Some(Part {
+                            call,
+                            text: text.into_owned(),
+                        })
+                    });
+                    if let Some(Part { call, text }) = parts.next() {
+                        let more = parts.collect();
+                        return (
+                            Kind::Command,
+                            Classified::Command(Command {
+                                call,
+                                said,
+                                text,
+                                more,
+                            }),
+                        );
                     }
                 }
                 (Kind::Message, Classified::What(What::Said(said)))

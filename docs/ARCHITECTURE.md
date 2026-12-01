@@ -125,6 +125,15 @@ target in both room-version shapes), `on_member` (`joined()`, `gone()`), `on_own
 own events, which no other handler sees), `on_undecryptable` (a notice; the event itself comes
 to its handler once readable). `Event` carries room, ID, sender, time, encryption, `origin`
 (`Live`, `LateDecrypted`, `Recovered`, `Resumed`, `Retry`, `Requested`) and `console`.
+**Commands** (`command::Commands`, the table of `.commands(..)`): one per message, from its
+first word, unless the table reads `.each_line()` (every line that starts with `!`) or
+`.continued_lines()` (each line that starts with the family word begins the next command, the
+lines between continue it). `Command` carries the first (`call`, and `text` as written) and the
+others in `more` (`all()` gives each). A table may have `.family_aliases(..)`, compare
+`.unicode_case()` (an alias with an umlaut in any case) and, flat, take `.unknown_heads()` (a
+`!` word it does not know comes as `Unknown`). Commands without `!` (a bot's private chat) are
+the bot's to read, with the same table: `parse_unprefixed_as` (a family's verb alone; a
+`Spec::prefixed` only with `!`).
 `dispatch::read_message(content)` reads a message a bot fetched itself (`Room::event`,
 `Room::relations`) the same way: reply fallback removed, reply target, thread root, an edit's
 new content.

@@ -422,3 +422,86 @@ async fn an_edit_counts_only_by_the_sender_of_the_message_it_replaces() {
         ]
     );
 }
+
+/// What `on_command` gets of a message for `table`: each command's call and text.
+async fn commands_of(table: Commands, body: &str) -> Vec<String> {
+    let server = Homeserver::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let bot = server
+        .start_bot(store.path(), &security("allowed_rooms = \"all\""))
+        .await
+        .unwrap();
+    let room = room_id!("!house:example.org");
+    server.join(&bot, room).await;
+    let seen = Seen::default();
+    let (c, m) = (seen.clone(), seen.clone());
+    let inbound = bot
+        .inbound()
+        .commands(table)
+        .on_command(move |_: Event, command: Command| {
+            let seen = c.clone();
+            async move {
+                for (call, text) in command.all() {
+                    let call = match call {
+                        Call::Run { spec, rest, .. } => format!("run {} {rest:?}", spec.name),
+                        Call::Refused(spec) => format!("refused {}", spec.name),
+                        Call::Unknown(word) => format!("unknown {word:?}"),
+                    };
+                    seen.push(format!("{call} from {text:?}"));
+                }
+            }
+        })
+        .on_message(move |_: Event, said: Said| {
+            let seen = m.clone();
+            async move { seen.push(format!("message {:?}", said.body)) }
+        })
+        .start()
+        .await
+        .unwrap();
+    deliver(
+        server.server(),
+        &bot.client,
+        &inbound,
+        room,
+        [events(room, user_id!("@alice:example.org"))
+            .text_msg(body)
+            .event_id(event_id!("$said"))
+            .into_raw_sync()],
+    )
+    .await;
+    seen.lines()
+}
+
+#[tokio::test]
+async fn a_message_of_several_commands_comes_as_one_with_each_of_them() {
+    // one per message: the first, as written
+    assert_eq!(
+        commands_of(TABLE, "  !bot status  now\n!bot status").await,
+        ["run status \"now\\n!bot status\" from \"!bot status  now\\n!bot status\""]
+    );
+    // each `!` line
+    const LINES: Commands = Commands::flat(&[Spec::new("status", "", "")])
+        .unknown_heads()
+        .each_line();
+    let lines = LINES;
+    assert_eq!(
+        commands_of(lines, "Hi\n !status a\n!nope\nbye").await,
+        [
+            "run status \"a\" from \"!status a\"",
+            "unknown \"nope\" from \"!nope\""
+        ]
+    );
+    assert_eq!(
+        commands_of(lines, "no command here").await,
+        ["message \"no command here\""]
+    );
+    // continued lines
+    let continued = TABLE.continued_lines();
+    assert_eq!(
+        commands_of(continued, "!bot status a\nb\n!BOT what").await,
+        [
+            "run status \"a b\" from \"!bot status a b\"",
+            "unknown \"what\" from \"!BOT what\""
+        ]
+    );
+}

@@ -14,8 +14,15 @@
 //!     to the next, so only a bot's own family answers what it does not know.
 //!
 //! Head and verb are compared ASCII case-insensitively unless the table says
-//! [`Commands::case_sensitive`]. What follows the verb is left to the bot
-//! ([`Invocation::rest`]).
+//! [`Commands::case_sensitive`] or [`Commands::unicode_case`]. What follows the
+//! verb is left to the bot ([`Invocation::rest`]).
+//!
+//! A message holds one command, from its first word, unless the table says
+//! [`Commands::each_line`] or [`Commands::continued_lines`] ([`Commands::split`]).
+//! Where a bot takes commands without `!` (its private chats), it reads them
+//! with [`Commands::parse_unprefixed_as`].
+
+use std::borrow::Cow;
 
 use crate::format;
 
@@ -37,6 +44,8 @@ pub enum Case {
     Insensitive,
     /// Only the spelling in the table counts.
     Sensitive,
+    /// `!deals LÖSCHEN` is `!deals löschen`: compared in Unicode lower case.
+    Unicode,
 }
 
 impl Case {
@@ -44,8 +53,17 @@ impl Case {
         match self {
             Case::Insensitive => written.eq_ignore_ascii_case(name),
             Case::Sensitive => written == name,
+            Case::Unicode => written == name || written.to_lowercase() == name.to_lowercase(),
         }
     }
+}
+
+/// How many commands one message holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lines {
+    One,
+    Each,
+    Continued,
 }
 
 /// One command: its name, the words that mean the same, and its help line.
@@ -62,6 +80,9 @@ pub struct Spec {
     pub access: Access,
     /// Runs, but is not listed in the help.
     pub hidden: bool,
+    /// Only with `!`, also where the table reads commands without one
+    /// ([`Commands::parse_unprefixed_as`]).
+    pub prefixed: bool,
 }
 
 impl Spec {
@@ -74,6 +95,7 @@ impl Spec {
             help,
             access: Access::Everyone,
             hidden: false,
+            prefixed: false,
         }
     }
 
@@ -102,6 +124,15 @@ impl Spec {
     pub const fn hidden(self) -> Self {
         Self {
             hidden: true,
+            ..self
+        }
+    }
+
+    /// Counts only with `!`: where the table reads commands without one
+    /// ([`Commands::parse_unprefixed_as`]), the bare word is no command.
+    pub const fn prefixed(self) -> Self {
+        Self {
+            prefixed: true,
             ..self
         }
     }
@@ -151,10 +182,13 @@ impl<'a> Invocation<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Commands {
     family: Option<&'static str>,
+    family_aliases: &'static [&'static str],
     specs: &'static [Spec],
     case: Case,
     strip_reply_fallback: bool,
     separator: &'static str,
+    lines: Lines,
+    unknown_heads: bool,
 }
 
 impl Commands {
@@ -171,10 +205,58 @@ impl Commands {
     const fn new(family: Option<&'static str>, specs: &'static [Spec]) -> Self {
         Self {
             family,
+            family_aliases: &[],
             specs,
             case: Case::Insensitive,
             strip_reply_fallback: true,
             separator: ": ",
+            lines: Lines::One,
+            unknown_heads: false,
+        }
+    }
+
+    /// More words for the family: `!deal` as well as `!deals`.
+    pub const fn family_aliases(self, family_aliases: &'static [&'static str]) -> Self {
+        Self {
+            family_aliases,
+            ..self
+        }
+    }
+
+    /// Heads and verbs compared in Unicode lower case: an alias with an umlaut counts in any
+    /// case.
+    pub const fn unicode_case(self) -> Self {
+        Self {
+            case: Case::Unicode,
+            ..self
+        }
+    }
+
+    /// A flat table: a `!` word it does not know is [`Parsed::Unknown`] too (the `!` alone as
+    /// `""`), not [`Parsed::NotOurs`]. For a bot that has its rooms' `!` words to itself.
+    pub const fn unknown_heads(self) -> Self {
+        Self {
+            unknown_heads: true,
+            ..self
+        }
+    }
+
+    /// Every line of a message that starts with `!` is a command of its own; the other lines
+    /// are not read ([`Self::split`]).
+    pub const fn each_line(self) -> Self {
+        Self {
+            lines: Lines::Each,
+            ..self
+        }
+    }
+
+    /// A message that starts with a command may hold more: each further line that starts with
+    /// the family word (or a head of a flat table) begins the next one, and the lines between
+    /// continue the command before them, joined with a space ([`Self::split`]).
+    pub const fn continued_lines(self) -> Self {
+        Self {
+            lines: Lines::Continued,
+            ..self
         }
     }
 
@@ -218,29 +300,123 @@ impl Commands {
     }
 
     /// What `body` invokes for a sender; `is_admin` is asked only for a
-    /// command that is not for everyone.
+    /// command that is not for everyone. The first command of the body, whatever
+    /// [`Self::each_line`] or [`Self::continued_lines`] say: [`Self::split`] gives each.
     pub fn parse_as<'a>(&self, body: &'a str, is_admin: impl FnOnce() -> bool) -> Parsed<'a> {
-        let body = if self.strip_reply_fallback {
+        self.read_as(self.unquoted(body).trim(), is_admin)
+    }
+
+    /// [`Self::parse_as`] where commands need no `!` (a bot's private chat): a body without
+    /// one reads as if it had it, and for a family as if the family word came first
+    /// (`list` is `!deals list`); a spec marked [`Spec::prefixed`] counts only with `!`. A
+    /// body with `!` reads as in [`Self::parse_as`].
+    pub fn parse_unprefixed_as<'a>(
+        &self,
+        body: &'a str,
+        is_admin: impl FnOnce() -> bool,
+    ) -> Parsed<'a> {
+        let body = self.unquoted(body).trim();
+        if body.starts_with('!') {
+            return self.read_as(body, is_admin);
+        }
+        let (word, rest) = split_word(body);
+        match self.find(word).filter(|spec| !spec.prefixed) {
+            Some(spec) => self.invoke(spec, word, rest, is_admin),
+            None if self.family.is_some() || self.unknown_heads => Parsed::Unknown(word),
+            None => Parsed::NotOurs,
+        }
+    }
+
+    /// The commands a message holds, each as written: what [`Self::parse_as`] reads one by
+    /// one. One text unless the table says [`Self::each_line`] or [`Self::continued_lines`]:
+    /// the body (without a reply's quoted fallback unless [`Self::raw_body`]), trimmed.
+    pub fn split<'a>(&self, body: &'a str) -> Vec<Cow<'a, str>> {
+        let body = self.unquoted(body).trim();
+        let lines = || body.lines().map(str::trim).filter(|line| !line.is_empty());
+        match self.lines {
+            Lines::One => vec![Cow::Borrowed(body)],
+            Lines::Each => lines()
+                .filter(|line| line.starts_with('!'))
+                .map(Cow::Borrowed)
+                .collect(),
+            Lines::Continued => {
+                if !lines().next().is_some_and(|line| self.begins(line)) {
+                    return vec![Cow::Borrowed(body)];
+                }
+                let mut commands: Vec<Cow<'a, str>> = Vec::new();
+                for line in lines() {
+                    match commands.last_mut() {
+                        Some(last) if !self.begins(line) => {
+                            let last = last.to_mut();
+                            last.push(' ');
+                            last.push_str(line);
+                        }
+                        _ => commands.push(Cow::Borrowed(line)),
+                    }
+                }
+                commands
+            }
+        }
+    }
+
+    /// Whether `line` begins a command ([`Self::continued_lines`]): its first word is `!` and
+    /// the family word, or a head of a flat table.
+    fn begins(&self, line: &str) -> bool {
+        let first = line.split_whitespace().next().unwrap_or("");
+        let Some(word) = first.strip_prefix('!') else {
+            return false;
+        };
+        match self.family {
+            Some(_) => self.is_family(word),
+            None => self.find(word).is_some(),
+        }
+    }
+
+    fn is_family(&self, word: &str) -> bool {
+        self.family
+            .into_iter()
+            .chain(self.family_aliases.iter().copied())
+            .any(|family| self.case.eq(word, family))
+    }
+
+    /// `body` without a reply's quoted fallback, unless the table reads it raw.
+    fn unquoted<'a>(&self, body: &'a str) -> &'a str {
+        if self.strip_reply_fallback {
             format::strip_reply_fallback(body)
         } else {
             body
-        };
-        let (head, rest) = split_word(body.trim());
+        }
+    }
+
+    /// One command's text (trimmed, its fallback gone).
+    pub(crate) fn read_as<'a>(&self, text: &'a str, is_admin: impl FnOnce() -> bool) -> Parsed<'a> {
+        let (head, rest) = split_word(text);
         let Some(head) = head.strip_prefix('!') else {
             return Parsed::NotOurs;
         };
         let (word, rest) = match self.family {
-            Some(family) if self.case.eq(head, family) => split_word(rest),
+            Some(_) if self.is_family(head) => split_word(rest),
             Some(_) => return Parsed::NotOurs,
-            None if head.is_empty() => return Parsed::NotOurs,
+            None if head.is_empty() && !self.unknown_heads => return Parsed::NotOurs,
             None => (head, rest),
         };
         let Some(spec) = self.find(word) else {
             return match self.family {
                 Some(_) => Parsed::Unknown(word),
+                None if self.unknown_heads => Parsed::Unknown(word),
                 None => Parsed::NotOurs,
             };
         };
+        self.invoke(spec, word, rest, is_admin)
+    }
+
+    fn invoke<'a>(
+        &self,
+        spec: &'static Spec,
+        word: &'a str,
+        rest: &'a str,
+        is_admin: impl FnOnce() -> bool,
+    ) -> Parsed<'a> {
         if spec.access == Access::Everyone || is_admin() {
             Parsed::Run(Invocation { spec, word, rest })
         } else if spec.access == Access::AdminSilent {
@@ -395,6 +571,115 @@ mod tests {
         let reply = "> <@a:x> what bins?\n> more\n\n!garbage next";
         assert_eq!(run(&FAMILY, reply), Some(("next", "")));
         assert_eq!(FAMILY.raw_body().parse(reply), Parsed::NotOurs);
+    }
+
+    const DEALS: Commands = Commands::family(
+        "deals",
+        &[
+            Spec::new("help", "", "").aliases(&["", "hilfe"]),
+            Spec::new("list", "", ""),
+            Spec::new("remove", "", "").aliases(&["löschen", "rm"]),
+        ],
+    )
+    .family_aliases(&["deal"])
+    .unicode_case();
+
+    #[test]
+    fn umlaut_aliases_count_in_any_case_where_the_table_says_unicode() {
+        assert_eq!(run(&DEALS, "!deals LÖSCHEN 3"), Some(("remove", "3")));
+        assert_eq!(run(&DEALS, "!Deals Löschen 3"), Some(("remove", "3")));
+        assert_eq!(run(&DEALS, "!DEALS RM 3"), Some(("remove", "3")));
+        // ASCII only: the umlaut's capital is another word
+        const ASCII: Commands = Commands::family("deals", &[Spec::new("löschen", "", "")]);
+        assert_eq!(ASCII.parse("!deals LÖSCHEN"), Parsed::Unknown("LÖSCHEN"));
+        assert_eq!(run(&ASCII, "!DEALS löschen"), Some(("löschen", "")));
+    }
+
+    #[test]
+    fn a_family_may_have_more_words() {
+        assert_eq!(run(&DEALS, "!deal list"), Some(("list", "")));
+        assert_eq!(run(&DEALS, "!DEAL"), Some(("help", "")));
+        assert_eq!(DEALS.parse("!dealz list"), Parsed::NotOurs);
+        assert_eq!(DEALS.command(&DEALS.specs()[1]), "!deals list");
+    }
+
+    #[test]
+    fn unknown_heads_of_a_flat_table_where_it_says_so() {
+        const OWN: Commands = Commands::flat(&[Spec::new("plan", "", "")])
+            .case_sensitive()
+            .unknown_heads();
+        assert_eq!(OWN.parse("!garbage next"), Parsed::Unknown("garbage"));
+        assert_eq!(OWN.parse("!Plan"), Parsed::Unknown("Plan"));
+        assert_eq!(OWN.parse("!"), Parsed::Unknown(""));
+        assert_eq!(OWN.parse("plan"), Parsed::NotOurs);
+        assert_eq!(run(&OWN, "!plan 3"), Some(("plan", "3")));
+        assert_eq!(FLAT.parse("!garbage"), Parsed::NotOurs);
+    }
+
+    #[test]
+    fn each_line_that_starts_with_a_bang_is_a_command() {
+        const LINES: Commands = Commands::flat(&[Spec::new("help", "", "")]).each_line();
+        assert_eq!(
+            LINES.split("Hello!\n!help\n  !groups x \n\nbye !help"),
+            ["!help", "!groups x"]
+        );
+        assert_eq!(LINES.split("no command"), Vec::<&str>::new());
+        // a reply's quoted fallback is no line of its own
+        assert_eq!(LINES.split("> <@a:x> !help\n\n!help"), ["!help"]);
+        assert_eq!(
+            LINES.raw_body().split("> <@a:x> !x\n> !y\n\n!help"),
+            ["!help"]
+        );
+        // without it: the body, one text
+        assert_eq!(FLAT.split("  !today\n!today "), ["!today\n!today"]);
+    }
+
+    #[test]
+    fn continued_lines_join_until_the_next_command() {
+        const KK: Commands = Commands::family("kk", &[]).continued_lines();
+        assert_eq!(
+            KK.split("!kk topic add a\n  wraps here \n\n!KK round\n!kkk not one\n!other"),
+            [
+                "!kk topic add a wraps here",
+                "!KK round !kkk not one !other"
+            ]
+        );
+        assert_eq!(KK.split("  !kk round  "), ["!kk round"]);
+        // a message that does not start with a command stays one text
+        assert_eq!(KK.split("hello\n!kk round"), ["hello\n!kk round"]);
+        assert_eq!(KK.parse("hello\n!kk round"), Parsed::NotOurs);
+    }
+
+    #[test]
+    fn without_a_bang_where_the_bot_reads_bare_commands() {
+        let bare = |table: &Commands, body| match table.parse_unprefixed_as(body, || true) {
+            Parsed::Run(inv) => format!("run {} {:?}", inv.spec.name, inv.rest),
+            other => format!("{other:?}"),
+        };
+        // a family: as if the family word came first; any word is the family's
+        assert_eq!(bare(&DEALS, "list"), "run list \"\"");
+        assert_eq!(bare(&DEALS, " LÖSCHEN  #3 "), "run remove \"#3\"");
+        assert_eq!(bare(&DEALS, "hello there"), "Unknown(\"hello\")");
+        assert_eq!(bare(&DEALS, "deals list"), "Unknown(\"deals\")");
+        // with a bang as always
+        assert_eq!(bare(&DEALS, "!deal list"), "run list \"\"");
+        assert_eq!(bare(&DEALS, "!other list"), "NotOurs");
+        // a flat table: its heads; one marked prefixed only with a bang
+        const CHAT: Commands = Commands::flat(&[
+            Spec::new("menu", "", ""),
+            Spec::new("start", "", "").prefixed(),
+        ]);
+        assert_eq!(bare(&CHAT, "Menu"), "run menu \"\"");
+        assert_eq!(bare(&CHAT, "menu please"), "run menu \"please\"");
+        assert_eq!(bare(&CHAT, "start"), "NotOurs");
+        assert_eq!(bare(&CHAT, "!start"), "run start \"\"");
+        assert_eq!(bare(&CHAT, "hello"), "NotOurs");
+        // access as with a bang
+        const ADMIN: Commands = Commands::family("x", &[Spec::new("go", "", "").admin()]);
+        assert!(matches!(
+            ADMIN.parse_unprefixed_as("go", || false),
+            Parsed::Refused(_)
+        ));
     }
 
     #[test]
