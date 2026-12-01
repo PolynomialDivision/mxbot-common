@@ -294,6 +294,8 @@ struct Board {
     edited: Arc<Mutex<Vec<(String, String)>>>,
     /// What it heard: (event, with all its buttons).
     showing: Arc<Mutex<Vec<(String, bool)>>>,
+    /// Its views ask for their buttons to be read back ([`View::reading_buttons_back`]).
+    read_back: Arc<AtomicBool>,
 }
 
 impl Board {
@@ -339,7 +341,11 @@ impl Source for Board {
             .unwrap()
             .clone()
             .unwrap_or_else(|| vec!["✅".to_owned(), "❌".to_owned()]);
-        Some(View::new(Message::plain(text)).buttons(&keys))
+        let view = View::new(Message::plain(text)).buttons(&keys);
+        Some(match self.read_back.load(Ordering::SeqCst) {
+            true => view.reading_buttons_back(),
+            false => view,
+        })
     }
 
     async fn edited(&self, _id: &str, _room: &RoomId, event: &EventId, edit: &EventId) {
@@ -1150,6 +1156,46 @@ async fn an_edit_tells_its_event_and_reads_the_buttons_back_from_the_server_afte
     live.show("card:1", room(A)).await.unwrap();
     assert_eq!(s.fake.seen.lock().unwrap().len(), sent);
     assert_eq!(s.board.heard_showing(), [(event.to_string(), true)]);
+}
+
+/// One view may ask for its buttons to be read back: after a restart, without it, the buttons
+/// stay as they are; with it, a button the view no longer has is taken away.
+#[tokio::test]
+async fn a_view_reading_its_buttons_back_brings_them_in_line_after_a_restart() {
+    let s = setup().await;
+    let live = s.live().await;
+    s.board.says("one");
+    live.show("card:1", room(A)).await.unwrap();
+    let event = s.board.event("card:1", A).unwrap();
+    let buttons = || -> Vec<String> {
+        s.fake
+            .reactions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.target == event.as_str())
+            .map(|r| r.key.clone())
+            .collect()
+    };
+    assert_eq!(buttons(), ["✅", "❌"]);
+    // after a restart, ❌ is no longer wanted: left as it is, the buttons are not known
+    let live = s.live().await;
+    s.board.says("two");
+    s.board.shows_buttons(&["✅"]);
+    live.show("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.edits().len(), 1);
+    assert_eq!(buttons(), ["✅", "❌"]);
+    // after another restart, the view reads them back: ❌ goes, ✅ stays
+    let live = s.live().await;
+    s.board.read_back.store(true, Ordering::SeqCst);
+    s.board.says("three");
+    live.show("card:1", room(A)).await.unwrap();
+    assert_eq!(s.fake.edits().len(), 2);
+    assert_eq!(buttons(), ["✅"]);
+    assert_eq!(
+        s.board.heard_showing().last(),
+        Some(&(event.to_string(), true))
+    );
 }
 
 #[tokio::test]

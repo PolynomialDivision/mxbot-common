@@ -329,7 +329,8 @@ where it differs, and the gone ones are returned; `live.reconcile_where(|shown| 
 for the ones picked (one request each). What `Live` knows of the buttons under a
 message is in memory: after a restart it leaves them as they are until the bot tells it
 (`live.know_buttons(..)`, from what `Source::buttons_placed` handed it) or posts anew;
-`.reading_buttons_back()` reads them from the server before they are brought in line. Likewise
+`.reading_buttons_back()` reads them from the server before they are brought in line (on a
+`View`, for that view's edits only: a message whose buttons go once it is over). Likewise
 the text: `live.know_shown(room, event, &message)` from a bot that keeps what a message shows,
 so the same text is no edit after a restart either.
 

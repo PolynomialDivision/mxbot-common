@@ -25,7 +25,8 @@
 //!   buttons is in memory: after a restart it leaves them as they are until it is told
 //!   ([`Live::know_buttons`], from a bot that keeps them) or posts the message anew. With
 //!   [`Live::reading_buttons_back`] the buttons are read from the server before they are
-//!   brought in line (what it knows is the fallback).
+//!   brought in line (what it knows is the fallback); [`View::reading_buttons_back`] does it
+//!   for the edits of one view only.
 //! * The bot hears what was sent ([`Source::posted`], [`Source::edited`],
 //!   [`Source::buttons_placed`], to keep the events, e.g. to take them away later) and when a
 //!   message shows what it rendered, and whether with all its buttons ([`Source::showing`]).
@@ -161,6 +162,7 @@ pub struct View {
     buttons: Vec<String>,
     notify: Notify,
     edit_key: Option<SendKey>,
+    read_back: bool,
 }
 
 impl View {
@@ -171,7 +173,17 @@ impl View {
             buttons: Vec::new(),
             notify: Notify::Nobody,
             edit_key: None,
+            read_back: false,
         }
+    }
+
+    /// An edit to this view reads the buttons under the message from the server first, as
+    /// [`Live::reading_buttons_back`] does for every edit: for a view whose buttons differ
+    /// from the message's and must come in line also after a restart (a message whose buttons
+    /// go once what they are for is over).
+    pub fn reading_buttons_back(mut self) -> Self {
+        self.read_back = true;
+        self
     }
 
     /// Reaction buttons under it, in this order.
@@ -939,7 +951,7 @@ impl<R: Source, S: Store> Live<R, S> {
             Ok(None) => return Sent::NotNeeded,
             Err(reason) => return Sent::Later(reason),
         };
-        let read_back = self.inner.read_back.load(Ordering::SeqCst);
+        let read_back = self.inner.read_back.load(Ordering::SeqCst) || view.read_back;
         let seen = self.seen(room.room_id(), &event);
         let new = digest(&view.message);
         let same_text = seen.digest == Some(new);
