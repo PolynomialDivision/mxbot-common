@@ -435,22 +435,6 @@ fn new_slot(name: String, kind: Kind, within: Option<Duration>) -> Arc<Slot> {
     })
 }
 
-/// The ticking tasks without a tick within their time, with the seconds since their last one.
-pub fn stalled() -> Vec<(String, u64)> {
-    stalled_at(Instant::now())
-}
-
-fn stalled_at(now: Instant) -> Vec<(String, u64)> {
-    lock(slots())
-        .iter()
-        .filter_map(|slot| {
-            let within = slot.within?;
-            let quiet = now.saturating_duration_since(lock(&slot.state).last);
-            (quiet > within).then(|| (slot.name.clone(), quiet.as_secs()))
-        })
-        .collect()
-}
-
 /// The ticking tasks that count as unhealthy: no tick within their time, or failing for
 /// longer than it.
 pub fn unhealthy() -> Vec<Unhealthy> {
@@ -782,9 +766,6 @@ mod tests {
         assert!(unhealthy_at(later)
             .iter()
             .all(|u| u.name != "reported under test" && u.name != "plain under test"));
-        assert!(stalled_at(later)
-            .iter()
-            .all(|(n, _)| n != "reported under test" && n != "plain under test"));
         // The same name reports into the same record.
         report("reported under test").ok();
         assert_eq!(status_of("reported under test").ok_total, 1);
@@ -847,28 +828,5 @@ mod tests {
             .find(|u| u.name == "hung under test")
             .expect("hung");
         assert_eq!(u.why, "3 min without a round");
-    }
-
-    #[test]
-    fn a_task_without_a_tick_in_time_is_stalled_until_it_ticks() {
-        let alive = register(
-            "ticker under test".into(),
-            Kind::Ticking,
-            Some(Duration::from_secs(60)),
-        );
-        let mine = |at| {
-            stalled_at(at)
-                .into_iter()
-                .find(|(name, _)| name == "ticker under test")
-        };
-        let now = Instant::now();
-        assert_eq!(mine(now), None);
-        assert_eq!(mine(now + Duration::from_secs(59)), None);
-        assert_eq!(
-            mine(now + Duration::from_secs(61)).map(|(_, secs)| secs >= 61),
-            Some(true)
-        );
-        alive.tick();
-        assert_eq!(mine(Instant::now() + Duration::from_secs(30)), None);
     }
 }
