@@ -492,7 +492,7 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
       Privacy::Unknown => return Outcome::RetryIn(private::ASK_AGAIN),
   }
   ```
-* `persist`: atomic JSON load/save for bot state files.
+* `persist`: a bot's JSON state (`JsonFile`: change and save under one lock) and the one atomic write (temporary file, fsync, rename) every file goes through.
 * `clock` / `schedule` (feature `schedule`): see above.
 * `retry`: `Backoff` with optional jitter.
 * `session`: build a client for secondary accounts.

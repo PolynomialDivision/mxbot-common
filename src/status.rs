@@ -120,44 +120,8 @@ pub fn start(bot: impl Into<String>) {
 /// cut short by a power loss costs nothing (the exporter reports it unreadable until the next
 /// write), while an fsync every 30 s per bot would wear the cache drive for no gain.
 pub async fn write(path: &Path, bot: &str) -> anyhow::Result<()> {
-    use anyhow::Context;
-    use std::sync::atomic::AtomicU64;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp = PathBuf::from(tmp);
     let data = serde_json::to_vec_pretty(&document(bot, SystemTime::now()))?;
-    let written = async {
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        options.mode(0o644);
-        let mut file = options.open(&tmp).await?;
-        tokio::io::AsyncWriteExt::write_all(&mut file, &data).await?;
-        // tokio writes in the background: only flush reports a failed write (a full disk).
-        tokio::io::AsyncWriteExt::flush(&mut file).await?;
-        drop(file);
-        // The umask may have taken bits away at creation.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).await?;
-        }
-        tokio::fs::rename(&tmp, path).await
-    }
-    .await;
-    if let Err(error) = written {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(error).with_context(|| format!("Writing {}", path.display()));
-    }
-    Ok(())
+    crate::persist::write(path, data, crate::persist::Durable::No, Some(0o644)).await
 }
 
 // ── Matrix ────────────────────────────────────────────────────────────────────

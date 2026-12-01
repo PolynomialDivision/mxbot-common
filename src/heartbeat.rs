@@ -67,7 +67,7 @@ pub(crate) async fn record(verdict: &crate::health::Verdict) {
     if !verdict.ok {
         let text = verdict.reason.as_deref().unwrap_or("unhealthy");
         if let Err(error) = write(&reason, text).await {
-            warn_once(path, &error);
+            warn_once(path, &format!("{error:#}"));
         }
         return;
     }
@@ -77,11 +77,11 @@ pub(crate) async fn record(verdict: &crate::health::Verdict) {
         Err(error) => warn_once(path, &error),
     }
     if let Err(error) = write(path, &unix_now_secs().to_string()).await {
-        warn_once(path, &error);
+        warn_once(path, &format!("{error:#}"));
     }
 }
 
-fn warn_once(path: &Path, error: &std::io::Error) {
+fn warn_once(path: &Path, error: &dyn std::fmt::Display) {
     if !WARNED.swap(true, Ordering::Relaxed) {
         warn!(path = %path.display(), %error, "Failed to write heartbeat file (further errors suppressed)");
     }
@@ -116,11 +116,10 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Write `text` to `path` atomically (temporary file plus rename), so a
-/// health check never reads a half-written value.
-async fn write(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = sibling(path, "tmp");
-    tokio::fs::write(&tmp, text).await?;
-    tokio::fs::rename(&tmp, path).await
+/// health check never reads a half-written value. Not synced to disk, like the status file:
+/// rewritten every [`crate::status::WRITE_EVERY`] and only about the running process.
+async fn write(path: &Path, text: &str) -> anyhow::Result<()> {
+    crate::persist::write(path, text.into(), crate::persist::Durable::No, None).await
 }
 
 fn unix_now_secs() -> u64 {

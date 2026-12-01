@@ -36,9 +36,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+
+#[cfg(test)]
+use std::sync::Mutex;
 
 use anyhow::Result;
 use chrono::{
@@ -58,7 +61,7 @@ use tracing::{info, warn};
 use crate::{
     clock::{naive_time, Zone},
     config::TimeOfDay,
-    persist,
+    persist::{IfDamaged, JsonFile},
     send::{classify_error, send_until, txn_for},
     supervise::Alive,
 };
@@ -444,23 +447,20 @@ pub trait Ledger: Send + Sync {
     fn mark_done(&self, entry: &str, slot: &Slot) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// A JSON file `{entry: slot key}` in the store. Updates are serialised and each is saved
-/// before the next starts, so two jobs marking at the same minute both stay recorded.
+/// A JSON file `{entry: slot key}` in the store ([`JsonFile`]). Updates are
+/// serialised and each is saved before the next starts, so two jobs marking at the same
+/// minute both stay recorded.
 #[derive(Clone)]
-pub struct JsonLedger(Arc<LedgerFile>);
-
-struct LedgerFile {
-    path: PathBuf,
-    dated: bool,
+pub struct JsonLedger {
     /// `null` entries are kept as they are (calendar-bot's `posted.json` has them).
-    entries: Mutex<BTreeMap<String, Option<String>>>,
-    writer: tokio::sync::Mutex<()>,
+    file: JsonFile<BTreeMap<String, Option<String>>>,
+    dated: bool,
 }
 
 impl JsonLedger {
     /// Open `path`; a missing file is an empty ledger, one that does not parse is moved
-    /// aside ([`persist::load_json_or_quarantine`]): at worst a slot within its catch-up
-    /// window runs once more.
+    /// aside ([`IfDamaged::Quarantine`]): at worst a slot within its catch-up window runs
+    /// once more.
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
         Self::load(path.into(), false).await
     }
@@ -481,30 +481,28 @@ impl JsonLedger {
     }
 
     async fn load(path: PathBuf, dated: bool) -> Result<Self> {
-        let entries = persist::load_json_or_quarantine(&path).await?;
-        Ok(Self(Arc::new(LedgerFile {
-            path,
+        Ok(Self {
+            file: JsonFile::open(path, IfDamaged::Quarantine).await?,
             dated,
-            entries: Mutex::new(entries),
-            writer: tokio::sync::Mutex::new(()),
-        })))
+        })
     }
 
     /// What is recorded for `entry`, as written.
     pub fn recorded(&self, entry: &str) -> Option<String> {
-        lock(&self.0.entries).get(entry).cloned().flatten()
+        self.file
+            .read(|entries| entries.get(entry).cloned().flatten())
     }
 
     /// Record `value` for `entry` and save the file. It counts in memory even when the save
     /// fails (returned as the error): this process does not run the slot again.
     pub async fn record(&self, entry: &str, value: impl Into<String>) -> Result<()> {
-        let _writing = self.0.writer.lock().await;
-        let snapshot = {
-            let mut entries = lock(&self.0.entries);
-            entries.insert(entry.to_owned(), Some(value.into()));
-            entries.clone()
-        };
-        persist::save_json_atomic(&self.0.path, &snapshot).await
+        let value = value.into();
+        self.file
+            .change(|entries| {
+                entries.insert(entry.to_owned(), Some(value));
+            })
+            .await?;
+        Ok(())
     }
 }
 
@@ -513,7 +511,7 @@ impl Ledger for JsonLedger {
         let Some(recorded) = self.recorded(entry) else {
             return Ok(false);
         };
-        Ok(if self.0.dated {
+        Ok(if self.dated {
             recorded
                 .trim()
                 .parse::<NaiveDate>()
@@ -524,7 +522,7 @@ impl Ledger for JsonLedger {
     }
 
     async fn mark_done(&self, entry: &str, slot: &Slot) -> Result<()> {
-        let value = if self.0.dated {
+        let value = if self.dated {
             slot.local.date().format("%Y-%m-%d").to_string()
         } else {
             slot.key()
@@ -533,6 +531,7 @@ impl Ledger for JsonLedger {
     }
 }
 
+#[cfg(test)]
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
