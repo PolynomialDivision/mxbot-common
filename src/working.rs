@@ -91,6 +91,11 @@ impl Working {
         }
     }
 
+    /// Whether it is switched on (with a file).
+    pub fn is_on(&self) -> bool {
+        self.inner.on && self.inner.file.is_some()
+    }
+
     /// Run `job` for `event`, someone's message in `room`: 👀 on it if the job still runs after
     /// the grace, gone when it is over (whatever it returned). What the job returns.
     pub async fn on<T>(&self, room: &Room, event: &EventId, job: impl Future<Output = T>) -> T {

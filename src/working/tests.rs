@@ -211,6 +211,8 @@ async fn without_a_file_nothing_shows() {
     let job = tokio::time::sleep(GRACE * 3);
     Working::off().on(&bench.room, hers(), job).await;
     Working::off().tidy(&bench.room.client()).await;
+    assert!(!Working::off().is_on() && !bench.working(false).await.is_on());
+    assert!(bench.working(true).await.is_on());
     assert!(bench.sent().await.is_empty());
 }
 
