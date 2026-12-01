@@ -50,12 +50,6 @@ pub(crate) fn configured() -> bool {
     configured_path().is_some()
 }
 
-/// Deprecated (kept for one phase): the status writer records the heartbeat
-/// ([`record`]); this records the verdict of now.
-pub async fn beat() {
-    record(&crate::health::now()).await;
-}
-
 /// Write the heartbeat for `verdict`: the time while healthy (and `<file>.reason` removed),
 /// otherwise only `<file>.reason`, naming why.
 pub(crate) async fn record(verdict: &crate::health::Verdict) {
