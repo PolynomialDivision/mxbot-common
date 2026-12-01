@@ -1614,7 +1614,7 @@ fn outcome_of(sent: usize, transient: usize, permanent: usize, retry: Duration) 
 }
 
 /// Send `content` into each of `rooms`, with the transaction ID [`txn_for`]`("{key}:{room}")`
-/// and transient failures retried until `deadline` ([`send_until`]). `key` names the
+/// and transient failures retried until `deadline` ([`Retry::until`]). `key` names the
 /// occurrence (bot, job, slot key, and the part of a slot's post), never only the content:
 /// the homeserver answers a known transaction ID with the event it already has.
 pub async fn post<C>(
