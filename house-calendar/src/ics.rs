@@ -34,7 +34,7 @@ use calcard::{
     Entry, Parser,
 };
 use chrono::{
-    DateTime, Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
     TimeZone, Utc, Weekday,
 };
 use rrule::{Frequency, NWeekday, RRule, Unvalidated};
@@ -235,9 +235,11 @@ impl Span {
     }
 }
 
-/// The events of `ics`, their times in the machine's local zone (`TZ`).
-pub fn parse_ics(ics: &str) -> Vec<IcsEvent> {
-    parse_ics_in(ics, &Local)
+/// The events of `ics`, their times in the machine's local zone (`TZ`): for the tests here,
+/// which read floating and dated times alike.
+#[cfg(test)]
+pub(crate) fn parse_ics(ics: &str) -> Vec<IcsEvent> {
+    parse_ics_in(ics, &chrono::Local)
 }
 
 /// The events of `ics`, their times in `zone`: a bot whose config names its zone reads
@@ -998,6 +1000,8 @@ pub fn expand(events: &[IcsEvent], from: NaiveDate, days: i64) -> Vec<(NaiveDate
 
 #[cfg(test)]
 mod tests {
+    use chrono::Local;
+
     use super::*;
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {

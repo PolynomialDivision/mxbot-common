@@ -340,13 +340,18 @@ pub async fn discover_calendars(http: &reqwest::Client, src: &Source) -> Result<
     Ok(urls)
 }
 
-/// Fetch raw ICS events from a single source for a date range (no day filtering).
-pub async fn fetch_source_ics_events(
+/// Fetch raw ICS events from a single source for a date range (no day filtering), their times
+/// in `zone` ([`super::ics::parse_ics_in`]).
+pub async fn fetch_source_ics_events<Z>(
     http: &reqwest::Client,
     src: &Source,
     start: NaiveDate,
     end: NaiveDate,
-) -> Result<Vec<super::ics::IcsEvent>> {
+    zone: &Z,
+) -> Result<Vec<super::ics::IcsEvent>>
+where
+    Z: chrono::TimeZone + Send + Sync + 'static,
+{
     if src.caldav_account_url.is_some() {
         let calendar_urls = discover_calendars(http, src).await?;
         info!(
@@ -364,7 +369,7 @@ pub async fn fetch_source_ics_events(
             match fetch_ics_caldav(http, &cal_src, start, end).await {
                 Ok(blocks) => blocks
                     .iter()
-                    .for_each(|b| all.extend(super::ics::parse_ics(b))),
+                    .for_each(|b| all.extend(super::ics::parse_ics_in(b, zone))),
                 Err(e) => warn!("Failed to fetch calendar {url}: {e}"),
             }
         }
@@ -373,11 +378,11 @@ pub async fn fetch_source_ics_events(
         let blocks = fetch_ics_caldav(http, src, start, end).await?;
         Ok(blocks
             .iter()
-            .flat_map(|b| super::ics::parse_ics(b))
+            .flat_map(|b| super::ics::parse_ics_in(b, zone))
             .collect())
     } else {
         let ics = fetch_ics_direct(http, src).await?;
-        Ok(super::ics::parse_ics(&ics))
+        Ok(super::ics::parse_ics_in(&ics, zone))
     }
 }
 
@@ -447,9 +452,15 @@ mod tests {
             ..Default::default()
         };
         let day = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
-        let events = fetch_source_ics_events(&reqwest::Client::new(), &src, day(20), day(22))
-            .await
-            .unwrap();
+        let events = fetch_source_ics_events(
+            &reqwest::Client::new(),
+            &src,
+            day(20),
+            day(22),
+            &chrono_tz::Europe::Berlin,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             events[0].start,
             crate::ics::IcsTime::DateTime(day(21).and_hms_opt(0, 30, 0).unwrap())
