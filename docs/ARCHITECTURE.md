@@ -27,7 +27,7 @@ New modules (features in brackets; everything else is always built):
 | `schedule` [schedule] | rules, per-period slots, a ledger (reads the old files), a runner (at-most-once / at-least-once explicit), `post` with stable IDs | seven scheduler designs |
 | `web` [web] | forward-auth identity (secret ≥ 32 bytes, constant-time, fail-closed groups, one login rule), website language pick and text tables | three drifted copies |
 | `sqlite` [sqlite] | numbered migrations, newer schema refused, pragmas, async bridge | two identical `db.rs` |
-| `command`, `reply`, `reaction` | spec table → parse + help, status emoji, one emoji key, reaction buttons | 11 parsers, 8 normalisers, 7 button helpers (where migrated) |
+| `command`, `reply`, `reaction` | spec table → parse + help, status emoji (removed 2026-12, no user; `NOT_ADMIN` and `plain_and_html` stay), one emoji key, reaction buttons | 11 parsers, 8 normalisers, 7 button helpers (where migrated) |
 
 ### Bots migrated
 
@@ -209,7 +209,7 @@ on disk changed form when the bots moved.
 | `ledger` | Messages made from a source (a translation, a mirrored post, an email): source → the bot's events per room, a transaction ID from the source's key, one handling of a source at a time, edits and deletions of the source taken to what was made of it, `send_anew` once a derived message was taken away. Stores: a table the bot has (`ledger::sqlite::Table`) or the sent rows of its outbox (`FromOutbox`). | What is made of a source and when; email-bot's thread structure (`thread_map`) and its route back (`message_routes`). |
 | `private` | The one verdict "is this a private chat of the bot and X" (`judge_state`; `bot.privacy()`, held at most ten minutes, read from the store at each call; the admin console asks it too) and the one register of private chats (`Chats` over the bot's `Book`, or `NoBook`): find, open, invite again, adopt, greet on joining. "Could not ask" (`Privacy::Unknown`, `Found/Opened/Joined::Unsure`) never leaves, rejects or drops: it is `Outcome::RetryIn(ASK_AGAIN)`. `membership_now` for "is X in that room now" when an action follows; `rooms::handle_invite` leaves an invitation open while the server cannot say. | Who may write to the bot and what it says; where it keeps whose chat is which (`residents`, `private_chats`, `state.json`). |
 | `schedule` | Wall-clock jobs: `Runner` (daily, weekly, monthly rules, a ledger, catch-up within a window, `Window::UntilNext`/`ForThatDay`, `wait_while`, `look_again_every`), `Runner::poll` (a job fed by the bot's poll loop), `Once` (one-time slots), `Pending`/`Deliveries` (one post to several rooms with progress and expiry), `Every` (a fixed beat), `drive`/`drive_notified` (several jobs in one task). Every planner reports `scheduled` to the status file; `next_due` is the next slot unless a slot failed and is tried again. | What a slot does, its ledger in the bot's format, polls against other services (IMAP, Telegram, calendars, directory, radar's sources, health's alarms), outbox delivery loops, waits inside a game round; heating-bot's expiry branch in its event loop. |
-| `clock::Zone` | One zone rule for the fleet: `Zone::or_env` (config `timezone`, else `TZ`, else Berlin) and one DST rule (`Zone::at`). | Nothing; no default of its own. Not yet everywhere: radar-bot still shows the times in its warnings, its weather post and its article dates in `chrono::Local` (the container's zone; the same as `TZ` in its image, which has the zone data). |
+| `clock::Zone` | One zone rule for the fleet: `Zone::or_env` (config `timezone`, else `TZ`, else Berlin) and one DST rule (`Zone::at`). | Nothing; no default of its own. Since 2026-12 radar-bot shows the times in its warnings, its weather post and its article dates in its zone too (before: `chrono::Local`, the container's zone). |
 | `sqlite` | A bot's database: one connection, pragmas, numbered migrations in order, each in a transaction (with `schema_migrations` in the first one's), a newer database refused. Migration 1 (email: 0) of each moved bot is the schema the image before left, so moving changed no database. | Its schema and queries. |
 | `persist` | `JsonFile<T>`: load, change and save under one lock, a damaged file `Fail` or `Quarantine`; one atomic write (`write_blocking`) for every file the library and the bots write. | Its state types. cleaning-bot and plenum-bot write their own state with `save_json_atomic` (their state is not rewritten). |
 | `dispatch::edits`, `edit.original` | Reading another's message as it reads now: the edits by the original's sender, every page, decrypted (`edits`); whether an edit counts at all (`Original::ask`: by the original's sender, `NotBySender`, `Unsure`). | What the edit means to the bot. |
@@ -250,7 +250,7 @@ cleaning room.
 | Private chats | `private` (the verdict, the register, `membership_now`) and the admin console on the same verdict | bots that talk to people one to one |
 | Time | `clock` (zone, DST rule), `schedule` (rules, slots, ledger, runner, `Once`, `Pending`, `Every`, `drive`) | posting bots |
 | State | `persist` (`JsonFile`, the one atomic write), `sqlite` (migrations) | bots with stores |
-| People | `admin`, `trust`, `verify`, `directory`, `web` (forward-auth identity) | per bot |
+| People | `admin`, `trust`, `verify` (inside the crate since 2026-12), `directory`, `web` (forward-auth identity) | per bot |
 | Surface | `command` (spec table, parse, help), `reply`, `reaction`, `i18n` | per bot |
 
 ## Crates (2026-12)
@@ -270,14 +270,14 @@ stay in mxbot-common.
 | # | Package | Fixes | Pilot, then | Status |
 |---|---|---|---|---|
 | 0 | Release gate: `check-bots.sh` (fmt, clippy -D warnings, `cargo test --locked`, `cargo audit` with a reviewed ignore list), `--locked` in Dockerfiles, `update-crates.sh` and update-bots gated | MTX-3, locks committed untested | all bots | done (uncommitted): `check-bots.sh`, `deny.toml` (cargo-deny, reviewed ignore list), `build-bots.sh`/`update-crates.sh`/`update-sdk-fork.sh`/update-bots gated, `--locked` in the 14 Dockerfiles. See notes below |
-| 1 | Core fixes (no bot change needed): `persist` race and fsync, stale-event filter in the admin console, trust commands only in the console, `send` with stable transaction IDs and deadlines, `Backoff::delay_for`, warnings for unknown config keys | persist race, replayed admin commands, MTX-5 groundwork | every bot by `cargo update` | done: `config::load_toml` names unknown keys (warning; refused with `MXBOT_STRICT_CONFIG`; not inside sections with `#[serde(flatten)]`), `persist` (unique temp file, fsync, `load_json_or_quarantine`), `events::is_replayed` (first sync of an empty store) used by the admin console, `!reset-trust`/`!verify-device` only in the console, `send::txn_for` + `send_until`, `Backoff::delay_for` |
+| 1 | Core fixes (no bot change needed): `persist` race and fsync, stale-event filter in the admin console, trust commands only in the console, `send` with stable transaction IDs and deadlines, `Backoff::delay_for` (removed 2026-12), warnings for unknown config keys | persist race, replayed admin commands, MTX-5 groundwork | every bot by `cargo update` | done: `config::load_toml` names unknown keys (warning; refused with `MXBOT_STRICT_CONFIG`; not inside sections with `#[serde(flatten)]`), `persist` (unique temp file, fsync, `load_json_or_quarantine`), `events::is_replayed` (first sync of an empty store) used by the admin console, `!reset-trust`/`!verify-device` only in the console, `send::txn_for` + `send_until`, `Backoff::delay_for` (`events`, `load_json_or_quarantine`, `send_until` and `delay_for` removed since: see the table above) |
 | 2 | `clock` + `schedule`: one DST rule, per-period slots, a ledger that reads the old files, a runner that re-plans from UTC and ticks `supervise` | DST in calendar and radar, posts recorded as done after failing (MTX-5) | calendar-bot, then radar-bot | done in the working trees (2026-10-30), not committed; see note 2 |
 | 3 | `web`: forward-auth identity (secret required, constant-time compare, fail-closed groups, one login → Matrix ID rule) and the website language pick | three drifted copies, empty groups = everyone | cleaning-bot, then schnaeppchenjaeger-bot | done (uncommitted): `web` (feature `web`) with tests; cleaning-bot and schnaeppchenjaeger-bot migrated, their tests unchanged and green. See notes below |
 | 4 | `command` + `reply` + `reaction`: a spec table per bot, parse, help generated, one refusal text, one emoji normaliser and button helper | 11 parsers, 8 emoji normalisers, 7 button helpers | garbage-bot, then small bots | done (uncommitted): modules with tests; garbage-bot and health-bot migrated with pinned replies; heating-bot left (one exact admin-room command, nothing to gain). See notes below |
 | 5 | `sqlite`: numbered migrations, refuses a newer schema | identical db.rs in kummerkasten and deals | kummerkasten-bot, schnaeppchenjaeger-bot | done (uncommitted): `sqlite` (feature `sqlite`) with tests; kummerkasten-bot and schnaeppchenjaeger-bot migrated (schema, `schema_migrations` and pragmas unchanged, tested against databases built by the old code); reaction keys in cleaning, kummerkasten and deals' text answers through `reaction`. See notes below |
 | 6 | Bot fixes found on the way: email marks mail seen before posting it, a token in geoguessr's logs, unescaped HTML in translate, radar alert transaction IDs, the guide's wrong help commands (house-infra) | lost mail, secret in logs, injection | per bot | done (uncommitted) except radar's transaction IDs (radar-bot is migrated in package 2): email, geoguessr, translate fixed with tests; the guide says `!plenum help` and `!kummerkasten`. See notes below |
 | 7 | Health reasons: `Alive::ok`/`failed` (a loop failing every round turns unhealthy after its time, not only a hung one), `supervise::unhealthy()`, `<heartbeat>.reason` printed by the house-infra healthcheck (State.Health.Log) | a loop that fails every round looked healthy (email IMAP with a wrong password) | email-bot | mxbot-common and the healthcheck done; bots adopt `ok`/`failed` per loop |
-| 8 | `media`: files and images encrypted in encrypted rooms (`Attachment`, `upload`, `send`/`send_txn`), uploads retried; email-bot adopts `Alive::ok`/`failed` (package 7) | plaintext media in E2EE rooms (messaging #7/#10), uploads not retried | email-bot, geoguessr-bot, quiz-bot | done (uncommitted): module with tests, the three bots migrated with content tests, their tests unchanged and green. See notes below |
+| 8 | `media`: files and images encrypted in encrypted rooms (`Attachment`, `upload`, `send`/`send_txn`; since 2026-12 `send::post` with `Message::file`), uploads retried; email-bot adopts `Alive::ok`/`failed` (package 7) | plaintext media in E2EE rooms (messaging #7/#10), uploads not retried | email-bot, geoguessr-bot, quiz-bot | done (uncommitted): module with tests, the three bots migrated with content tests, their tests unchanged and green. See notes below |
 
 ### Notes on package 0
 
@@ -365,8 +365,9 @@ stay in mxbot-common.
   the verb like a space (it used to make the message no command). Pinned in its tests.
 - `reply::NOT_ADMIN` is garbage's and quiz's wording. Bots with another wording keep theirs.
 - `reaction::key` strips U+FE00..FE0F (garbage's rule, the widest of the copies); skin tones stay
-  part of the key (only cleaning's 🙋 accepts them, bespoke). `add_buttons` takes an optional
-  transaction-ID base; garbage keeps its `<reminder txn>-seed` ID.
+  part of the key (only cleaning's 🙋 accepts them, bespoke). `add_buttons` took an optional
+  transaction-ID base (removed 2026-12: `reaction::seed` with a `SendKey`); garbage keeps its
+  `<reminder txn>-seed` ID.
 - Not done: the quote-aware tokenizer, `Renamed` hints and "did you mean" (`closest`) from the
   analysis. No migrated bot uses them; they belong with the cleaning and deals migrations.
 - `admin.rs` is unchanged: `.admin_help(COMMANDS.admin_help())` works with the existing builder.
@@ -409,7 +410,8 @@ stay in mxbot-common.
 - Not `Room::send_attachment`: it re-uploads on every retry, sends `audio/*`/`video/*` as
   `m.audio`/`m.video` (email sends them as `m.file`), keeps the source to itself and fetches the
   replied-to event for a relation (quiz's thread without fallback). The SDK's
-  `AttachmentConfig::txn_id` exists; here the transaction ID goes to `send_with_retry_txn`.
+  `AttachmentConfig::txn_id` exists; here the transaction ID comes from the `SendKey` of
+  `send::post` (`send_with_retry_txn` until 2026-12).
 - Unencrypted rooms get the same events as before: the bots keep their own builders (email: image
   with `mimetype`/`size`, everything else a bare `m.file`; geoguessr: label as body, sanitized
   `filename`, `w`/`h`/`size`; quiz: answer as body, the server's content type, thread without

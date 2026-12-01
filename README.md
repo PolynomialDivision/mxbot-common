@@ -238,9 +238,7 @@ let help = COMMANDS.help("🗑️ Garbage commands");    // "📋 !garbage: next
   `.separator(" · ")` in the help (default `": "`). `admin_help()` lists the
   admin specs for `BotBuilder::admin_help`.
 
-`reply` names the status emoji replies start with (`DONE`, `FAILED`,
-`FORBIDDEN`, `WARNING`, `NOT_UNDERSTOOD`, `NOTHING`, `HINT`, `HELP`), offers
-`NOT_ADMIN` and `plain_and_html` (escaped, line breaks as `<br>`).
+`reply` offers `NOT_ADMIN` and `plain_and_html` (escaped, line breaks as `<br>`).
 
 `reaction::key` / `is_one_of` compare reaction keys without variation
 selectors (skin tones still count). Buttons under a message:
