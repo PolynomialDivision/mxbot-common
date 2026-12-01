@@ -303,6 +303,8 @@ struct Options {
     /// Kinds whose events a recovery read back are not held to their age.
     recovered_at_any_age: HashSet<Kind>,
     console: bool,
+    /// Only an admin's `!` text passes the console ([`InboundBuilder::console_commands_only`]).
+    console_commands_only: bool,
     recover_messages: Option<Duration>,
     /// Messages and edits that first reach the bot later than this after they were sent are
     /// left alone ([`InboundBuilder::catch_up`]).
@@ -357,6 +359,7 @@ impl InboundBuilder {
                 max_age_of: HashMap::new(),
                 recovered_at_any_age: HashSet::new(),
                 console: true,
+                console_commands_only: false,
                 recover_messages: None,
                 catch_up: None,
                 recover_reactions: None,
@@ -438,6 +441,15 @@ impl InboundBuilder {
     /// way.
     pub fn console(mut self, on: bool) -> Self {
         self.options.console = on;
+        self
+    }
+
+    /// The console passes only an admin's `!` text from their direct chat (a command of the
+    /// table, or one it does not know) past [`Rooms`]: their other messages, edits and
+    /// reactions there count only where [`Rooms`] lets them, as anyone's. For a bot that takes
+    /// nothing but commands from that chat.
+    pub fn console_commands_only(mut self) -> Self {
+        self.options.console_commands_only = true;
         self
     }
 
@@ -1213,6 +1225,7 @@ impl Core {
             };
         }
         if let Some(admin) = &self.admin {
+            let everything = !self.options.console_commands_only;
             match &what {
                 What::Said(said) if said.is_text() && said.raw_body().trim().starts_with('!') => {
                     match admin
@@ -1230,7 +1243,7 @@ impl Core {
                         Dispatch::Later => return Outcome::RetryIn(crate::private::ASK_AGAIN),
                     }
                 }
-                What::Said(_) | What::Edit(_) if admin.is_admin_dm(&event.room) => {
+                What::Said(_) | What::Edit(_) if everything && admin.is_admin_dm(&event.room) => {
                     match admin
                         .console(&event.room, &event.sender, event.encryption.as_deref())
                         .await
@@ -1239,7 +1252,7 @@ impl Core {
                         None => return Outcome::RetryIn(crate::private::ASK_AGAIN),
                     }
                 }
-                What::Reaction(_) if admin.is_admin_dm(&event.room) => {
+                What::Reaction(_) if everything && admin.is_admin_dm(&event.room) => {
                     match admin
                         .console_reaction(&event.room, &event.sender, event.encryption.as_deref())
                         .await

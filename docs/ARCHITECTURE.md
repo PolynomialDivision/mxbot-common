@@ -132,7 +132,9 @@ new content.
 **Guards, once, in this order:** the room is joined; the bot's own events only to `on_own`;
 the admin console answers its commands, and an admin's unknown `!` command in their chat (and
 what `is_console` / `is_console_reaction` let through there) comes with `console = true` past
-the room check (`.console(false)` turns that off); age: `max_age(kind, d)`, `max_age_of(name,
+the room check (`.console(false)` turns that off; `.console_commands_only()` lets only the
+admin's `!` text past it, for a bot that takes nothing else from that chat: their other
+messages, edits and reactions there count only where the rooms let them, as anyone's); age: `max_age(kind, d)`, `max_age_of(name,
 d)` for one command of the table, not for `Requested`, nor for `Recovered` of a kind named in
 `recovered_at_any_age`; encryption: `require_encryption()` drops a message, command or edit in
 the clear where the store knows the room as encrypted, `require_encryption_in(rooms)` drops it

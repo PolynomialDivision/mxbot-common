@@ -229,6 +229,110 @@ async fn the_console_answers_its_commands_and_passes_the_bots_from_its_admin() {
     assert!(sent[0]["body"].as_str().unwrap().starts_with("🤖 test-bot"));
 }
 
+/// What the admin's console chat hands the handlers of a bot that serves another room, with
+/// and without `console_commands_only`.
+async fn from_the_console_chat(commands_only: bool) -> Vec<String> {
+    use mxbot_common::matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation;
+    let server = Homeserver::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let admin = user_id!("@admin:example.org");
+    let bot = server
+        .start_bot(
+            store.path(),
+            &security(
+                "admin_users = [\"@admin:example.org\"]\n[admin_dm]\nrequire_encryption = false",
+            ),
+        )
+        .await
+        .unwrap();
+    let dm = room_id!("!dm:example.org");
+    server.admin_dm(&bot, dm, admin).await;
+    server.accept_sends().await;
+    let seen = Seen::default();
+    let e = seen.clone();
+    let mut inbound = recording(&bot, &seen)
+        .rooms(Rooms::only([room_id!("!elsewhere:example.org").to_owned()]))
+        .on_edit(move |ev: Event, _: mxbot_common::dispatch::Edit| {
+            let seen = e.clone();
+            async move { seen.push(format!("edit {}", ev.event_id)) }
+        });
+    if commands_only {
+        inbound = inbound.console_commands_only();
+    }
+    let inbound = inbound.start().await.unwrap();
+    let in_dm = events(dm, admin);
+    deliver(
+        server.server(),
+        &bot.client,
+        &inbound,
+        dm,
+        [
+            in_dm
+                .text_msg("!admin status")
+                .event_id(event_id!("$console"))
+                .into_raw_sync(),
+            in_dm
+                .text_msg("!bot status")
+                .event_id(event_id!("$bots"))
+                .into_raw_sync(),
+            in_dm
+                .text_msg("!other thing")
+                .event_id(event_id!("$unknown"))
+                .into_raw_sync(),
+            in_dm
+                .text_msg("plain words")
+                .event_id(event_id!("$words"))
+                .into_raw_sync(),
+            in_dm
+                .notice("!bot status")
+                .event_id(event_id!("$notice"))
+                .into_raw_sync(),
+            in_dm
+                .text_msg("* better words")
+                .edit(
+                    event_id!("$words"),
+                    RoomMessageEventContentWithoutRelation::text_plain("better words"),
+                )
+                .event_id(event_id!("$edit"))
+                .into_raw_sync(),
+            in_dm
+                .reaction(event_id!("$bots"), "✅")
+                .event_id(event_id!("$tap"))
+                .into_raw_sync(),
+        ],
+    )
+    .await;
+    let sent = sends(&server).await;
+    assert_eq!(sent.len(), 1, "the console's answer: {sent:?}");
+    assert!(sent[0]["body"].as_str().unwrap().starts_with("🤖 test-bot"));
+    seen.lines()
+}
+
+#[tokio::test]
+async fn the_console_passes_only_the_admins_commands_where_the_bot_says_so() {
+    // by default everything the admin sends in their chat passes the room check
+    assert_eq!(
+        from_the_console_chat(false).await,
+        [
+            "command $bots console=true ran=true",
+            "message $unknown !other thing",
+            "message $words plain words",
+            "message $notice !bot status",
+            "edit $edit",
+            "reaction $tap ✅",
+        ]
+    );
+    // commands only: their `!` text (a command of the table or one it does not know); the
+    // rest counts only where the bot's rooms let it, as anyone's
+    assert_eq!(
+        from_the_console_chat(true).await,
+        [
+            "command $bots console=true ran=true",
+            "message $unknown !other thing",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn an_edit_counts_only_by_the_sender_of_the_message_it_replaces() {
     use mxbot_common::{
