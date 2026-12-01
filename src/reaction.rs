@@ -384,6 +384,9 @@ pub(crate) async fn relations_page(
                 Err(_) => crate::send::deadline_passed(),
             };
         match (classify_error(&error).0, pauses.next()) {
+            (true, Some(_)) if crate::send::quick_retries() => {
+                tokio::time::sleep(Duration::from_millis(1)).await
+            }
             (true, Some(pause)) => tokio::time::sleep(*pause).await,
             _ => return Err(error),
         }

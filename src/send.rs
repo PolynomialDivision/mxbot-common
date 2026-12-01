@@ -76,10 +76,25 @@ enum Deadline {
 impl Default for Retry {
     fn default() -> Self {
         Self {
-            attempts: ATTEMPTS,
+            attempts: if quick_retries() { 2 } else { ATTEMPTS },
             deadline: Deadline::After(DEADLINE),
         }
     }
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    /// Set on a test's thread by [`crate::testing::quick_retries`].
+    pub(crate) static QUICK_RETRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test on this thread asked for fewer tries and shorter pauses
+/// ([`crate::testing::quick_retries`]); never outside tests.
+pub(crate) fn quick_retries() -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    return QUICK_RETRIES.with(std::cell::Cell::get);
+    #[cfg(not(any(test, feature = "testing")))]
+    false
 }
 
 impl Retry {

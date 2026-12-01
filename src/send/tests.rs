@@ -1160,3 +1160,20 @@ async fn the_bot_takes_the_setting_from_its_matrix_table() {
     assert!(!setting.applies_in(room_id!("!quiet:example.org")));
     set_cleartext_mentions(CleartextMentions::default());
 }
+
+#[test]
+fn quick_retries_are_for_the_test_thread_that_asks() {
+    let default = Retry::default();
+    assert_eq!(default, Retry::default().attempts(ATTEMPTS));
+    std::thread::spawn(|| {
+        crate::testing::quick_retries();
+        assert_eq!(Retry::default(), Retry::default().attempts(2));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        Retry::default(),
+        default,
+        "another thread's ask is not this one's"
+    );
+}
