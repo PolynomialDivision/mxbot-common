@@ -243,6 +243,31 @@ pub async fn mark(
     key: &SendKey,
     retry: Retry,
 ) -> Marked {
+    mark_scoped(room, target, mark, None, key, retry).await
+}
+
+/// [`mark`] among `among` only: the bot's reactions on `target` with one of those keys are
+/// taken back (but the one asked for), its other reactions stay. For a mark that comes and goes
+/// beside others the bot keeps there (👀 while it works, [`crate::working`]).
+pub async fn mark_among(
+    room: &Room,
+    target: &EventId,
+    mark: Option<&str>,
+    among: &[&str],
+    key: &SendKey,
+    retry: Retry,
+) -> Marked {
+    mark_scoped(room, target, mark, Some(among), key, retry).await
+}
+
+async fn mark_scoped(
+    room: &Room,
+    target: &EventId,
+    mark: Option<&str>,
+    among: Option<&[&str]>,
+    key: &SendKey,
+    retry: Retry,
+) -> Marked {
     match crate::send::target(room, target).await {
         Target::There { .. } => {}
         Target::Gone => return Marked::Gone,
@@ -259,6 +284,9 @@ pub async fn mark(
     for tap in collected.of(&own) {
         if mark.is_some_and(|mark| is_one_of(&tap.key, &[mark])) && !shown {
             shown = true;
+            continue;
+        }
+        if among.is_some_and(|among| !is_one_of(&tap.key, among)) {
             continue;
         }
         let off = key.part(Occurrence::id(format!("off:{}", tap.event)));
@@ -570,6 +598,23 @@ mod tests {
 
     fn change(n: u32) -> SendKey {
         SendKey::stored(format!("row-{n}"))
+    }
+
+    #[tokio::test]
+    async fn a_mark_among_some_leaves_the_bots_other_reactions_alone() {
+        let (_server, room, _dir) = bench().await;
+        let hers = event_id!("$hers:example.org");
+        let retry = Retry::default();
+        assert_eq!(
+            mark(&room, hers, Some("📤"), &change(1), retry).await,
+            Marked::Shown
+        );
+        let eyes = mark_among(&room, hers, Some("👀"), &["👀"], &change(2), retry).await;
+        assert_eq!(eyes, Marked::Shown);
+        assert_eq!(marks(&room).await, ["📤", "👀"]);
+        let off = mark_among(&room, hers, None, &["👀"], &change(3), retry).await;
+        assert_eq!(off, Marked::Shown);
+        assert_eq!(marks(&room).await, ["📤"]);
     }
 
     #[tokio::test]

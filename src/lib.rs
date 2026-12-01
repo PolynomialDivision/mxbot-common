@@ -92,6 +92,7 @@ pub mod sync;
 pub mod testing;
 pub mod trust;
 pub(crate) mod verify;
+pub mod working;
 #[cfg(feature = "web")]
 pub use house_directory::web;
 

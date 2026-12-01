@@ -43,6 +43,10 @@ pub struct MatrixConfig {
     /// Rooms (IDs) where that copy is off even with `cleartext_mentions` on.
     #[serde(default)]
     pub cleartext_mentions_except: Vec<OwnedRoomId>,
+    /// 👀 on the message of whoever asked while a long job for it runs ([`crate::working`]),
+    /// in a bot that has such jobs. Default on.
+    #[serde(default = "default_true")]
+    pub working_reaction: bool,
 }
 
 impl MatrixConfig {
@@ -424,6 +428,7 @@ mod tests {
             recovery_key: None,
             cleartext_mentions: true,
             cleartext_mentions_except: Vec::new(),
+            working_reaction: true,
         };
         assert_eq!(matrix.recovery_passphrase(), None);
         matrix.recovery_key = Some("  ".into());
@@ -489,6 +494,22 @@ mod tests {
             "{table}cleartext_mentions_except = [\"#shared:example.org\"]\n"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn the_working_reaction_is_on_unless_switched_off() {
+        #[derive(serde::Deserialize)]
+        struct Conf {
+            matrix: super::MatrixConfig,
+        }
+        let table = "[matrix]\nhomeserver = \"http://localhost\"\nuser_id = \"@bot:localhost\"\n\
+                     device_id = \"DEVICE\"\n";
+        let (conf, _) = super::parse_toml::<Conf>(table).unwrap();
+        assert!(conf.matrix.working_reaction);
+        let (conf, unknown) =
+            super::parse_toml::<Conf>(&format!("{table}working_reaction = false\n")).unwrap();
+        assert!(unknown.is_empty(), "known key: {unknown:?}");
+        assert!(!conf.matrix.working_reaction);
     }
 
     #[test]

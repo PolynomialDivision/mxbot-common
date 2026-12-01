@@ -79,6 +79,7 @@ impl Homeserver {
             recovery_key: Some(passphrase.to_owned()),
             cleartext_mentions: true,
             cleartext_mentions_except: Vec::new(),
+            working_reaction: true,
         };
         let (client, _) = session::build_and_restore(&config, store, CollectStrategy::AllDevices)
             .await

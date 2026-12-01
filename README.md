@@ -266,6 +266,21 @@ A state of what the bot does with someone's message, as its one reaction on it:
   away or is unknown: nothing set), `Unsure` (try again later with the same key: the server
   was away), `Refused` (for good). `key` names the change (an outbox row's `send_key()`).
 
+* `reaction::mark_among(&room, &event, Some("👀"), &["👀"], &key, retry)`: the same, but only
+  the bot's reactions with one of those keys are taken back; its other reactions there stay.
+
+"The bot is working on it" (`working`):
+
+* `Working::open(store.join("working.json"), matrix.working_reaction)` once, `working.tidy(&client)`
+  after the start, then `working.on(&room, &event, job).await` around a long job for someone's
+  message (a command, a photo): 👀 on that message if the job still runs after 2 s (a quick
+  answer does not flicker), gone once the job is over, also when it failed; the bot's other
+  reactions there stay, a message taken away gets none. The file names the messages with a 👀,
+  so one left by a restart in the middle of a job (or a homeserver that was away) is taken off
+  by `tidy`, at the start and before the next job's mark. `[matrix] working_reaction = false`:
+  only the job runs. A reaction, not the typing notice: that expires after seconds, needs
+  renewing while the job runs, and does not say whose request it is.
+
 ## Live messages (`live`)
 
 A message of the bot's that is edited in place as what it shows changes. The bot keeps where

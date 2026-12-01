@@ -92,6 +92,7 @@ async fn start_bot(store: &Path) -> Bot {
         recovery_key: None,
         cleartext_mentions: true,
         cleartext_mentions_except: Vec::new(),
+        working_reaction: true,
     };
     // the account's identity is the recovery test's and did not sign this device:
     // `identity_based` would refuse to send from it (see tests/start_homeserver.rs)
