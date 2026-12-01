@@ -1,7 +1,11 @@
 //! The inbound pipeline against a real homeserver with real encryption: a resident's command in
 //! an encrypted room is answered through the pipeline, and a ✅ the resident gives while the bot
 //! is stopped is counted once after its start (`recover_reactions`, `/relations` as the server
-//! answers it).
+//! answers it). Then three things the library takes for granted of the server, checked nowhere
+//! else: a send repeated with its transaction ID after a restart is answered with the event of
+//! the first; `/relations` pages with `limit` and `from`; a private chat the bot opens
+//! (`private::create_private_dm`) has the join rule `invite` and is private once the resident
+//! is in.
 //!
 //! Ignored by default. A runner starts a disposable homeserver on this machine and sets:
 //!
@@ -27,25 +31,33 @@ use mxbot_common::{
     matrix_sdk::{
         authentication::matrix::MatrixSession,
         config::SyncSettings,
+        room::{IncludeRelations, RelationsOptions},
         ruma::{
             api::client::room::create_room::v3::Request as CreateRoomRequest,
             events::{
                 reaction::ReactionEventContent,
-                relation::Annotation,
-                room::{encryption::RoomEncryptionEventContent, message::RoomMessageEventContent},
+                relation::{Annotation, RelationType},
+                room::{
+                    encryption::RoomEncryptionEventContent, join_rules::JoinRule,
+                    message::RoomMessageEventContent,
+                },
                 AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent,
                 SyncMessageLikeEvent,
             },
-            OwnedEventId, OwnedRoomId, OwnedUserId,
+            OwnedEventId, OwnedRoomId, OwnedUserId, UInt,
         },
         Client, RoomState, SessionMeta, SessionTokens,
     },
+    private::{self, Privacy},
+    reaction,
     send::{self, SendKey},
     testing::security,
     Bot,
 };
 
 const COMMANDS: Commands = Commands::flat(&[Spec::new("ping", "🏓", "an answer")]);
+/// The transaction ID the bot sends under twice, once before and once after a restart.
+const REPEATED: &str = "inbound-it-repeated-send";
 
 fn var(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name}"))
@@ -246,6 +258,14 @@ async fn a_command_in_an_encrypted_room_is_answered_and_a_tick_given_meanwhile_i
         panic!("the answer is a message");
     };
     assert_eq!(message.content.body(), "pong");
+    let bot_room = bot.client.get_room(&room_id).unwrap();
+    let first = send::post(
+        &bot_room,
+        &Message::plain("once"),
+        &SendKey::stored(REPEATED.to_owned()),
+    )
+    .await
+    .expect("the first send under the repeated transaction ID");
     let bot_event = bot
         .client
         .get_room(&room_id)
@@ -287,4 +307,98 @@ async fn a_command_in_an_encrypted_room_is_answered_and_a_tick_given_meanwhile_i
         ["✅ Recovered"],
         "counted once, read back at the start"
     );
+
+    // (3a) the same transaction ID after the restart: the event of the first send, not a second
+    let bot_room = bot.client.get_room(&room_id).unwrap();
+    let again = send::post(
+        &bot_room,
+        &Message::plain("once more"),
+        &SendKey::stored(REPEATED.to_owned()),
+    )
+    .await
+    .expect("the repeated send is answered");
+    println!("sent under {REPEATED}: {first}, after the restart again: {again}");
+    assert_eq!(
+        again, first,
+        "the server answers a repeated transaction ID with its event"
+    );
+
+    // (3b) `/relations` pages with `limit` and `from`, and `reaction::collect` reads them all
+    for key in ["1️⃣", "2️⃣", "3️⃣"] {
+        room.send(ReactionEventContent::new(Annotation::new(
+            answer.clone(),
+            key.to_owned(),
+        )))
+        .await
+        .unwrap();
+    }
+    bot.client.sync_once(quick()).await.unwrap();
+    let (mut keys, mut pages, mut from) = (Vec::new(), 0, None);
+    loop {
+        let page = bot_room
+            .relations(
+                answer.clone(),
+                RelationsOptions {
+                    from: from.clone(),
+                    include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
+                    limit: Some(UInt::from(2u32)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a page of /relations");
+        pages += 1;
+        assert!(page.chunk.len() <= 2, "a page keeps to its limit");
+        for event in &page.chunk {
+            if let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Reaction(
+                SyncMessageLikeEvent::Original(tap),
+            ))) = event.raw().deserialize()
+            {
+                keys.push(tap.content.relates_to.key);
+            }
+        }
+        match page.next_batch_token {
+            Some(next) => from = Some(next),
+            None => break,
+        }
+        assert!(pages < 10, "the pages end");
+    }
+    keys.sort();
+    println!("read in {pages} pages of at most 2: {keys:?}");
+    assert_eq!(keys, ["1️⃣", "2️⃣", "3️⃣", "✅"]);
+    assert!(pages >= 2, "more than one page");
+    let collected = reaction::collect(&bot_room, &answer)
+        .await
+        .expect("collect reads the reactions");
+    let mut collected: Vec<String> = collected.taps.into_iter().map(|tap| tap.key).collect();
+    collected.sort();
+    assert_eq!(collected, ["1️⃣", "2️⃣", "3️⃣", "✅"]);
+
+    // (3c) a private chat the bot opens: join rule `invite`, private once the resident is in
+    let resident_id: OwnedUserId = var("MXBOT_IT_RESIDENT").parse().unwrap();
+    let dm = private::create_private_dm(&bot.client, &resident_id, &[])
+        .await
+        .expect("the bot opens a private chat");
+    let dm_id = dm.room_id().to_owned();
+    sync_until(&alice, "the resident is invited", || {
+        alice
+            .get_room(&dm_id)
+            .is_some_and(|room| room.state() == RoomState::Invited)
+    })
+    .await;
+    alice.join_room_by_id(&dm_id).await.unwrap();
+    sync_until(&bot.client, "the bot sees her in", || {
+        bot.client
+            .get_room(&dm_id)
+            .is_some_and(|room| room.joined_members_count() == 2)
+    })
+    .await;
+    let dm = bot.client.get_room(&dm_id).unwrap();
+    println!(
+        "private chat {dm_id}: join rule {:?}, version {:?}",
+        dm.join_rule(),
+        dm.version()
+    );
+    assert_eq!(dm.join_rule(), Some(JoinRule::Invite));
+    assert_eq!(bot.privacy().of(&dm, &resident_id).await, Privacy::Private);
 }
