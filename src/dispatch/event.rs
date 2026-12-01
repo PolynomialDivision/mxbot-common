@@ -12,6 +12,7 @@ use matrix_sdk::{
     ruma::{
         events::{
             reaction::OriginalSyncReactionEvent,
+            relation::RelationType,
             room::{
                 member::{MembershipState, OriginalSyncRoomMemberEvent},
                 message::{
@@ -172,6 +173,64 @@ impl Original {
             }
         }
     }
+}
+
+/// An edit the server has of a message ([`edits`]).
+#[derive(Clone, Debug)]
+pub struct Edited {
+    pub edit: Edit,
+    /// The edit's event.
+    pub event: OwnedEventId,
+    /// When the server received it.
+    pub at: MilliSecondsSinceUnixEpoch,
+}
+
+/// The edits of `target` that count, as the server has them now: by `sender` (the original's;
+/// another's `m.replace` does not count), every page, decrypted where the bot can (one it cannot
+/// decrypt is left out), the newest first. For a bot that reads another's message as it reads
+/// now. A page that fails in a way the server may get over is tried again, as in
+/// [`crate::reaction::collect`]; an error means the edits could not be read whole, and nothing
+/// of them is returned.
+pub async fn edits(
+    room: &Room,
+    target: &EventId,
+    sender: &UserId,
+) -> Result<Vec<Edited>, matrix_sdk::Error> {
+    let mut edits = Vec::new();
+    let mut from: Option<String> = None;
+    for _ in 0..crate::reaction::MAX_PAGES {
+        let page =
+            crate::reaction::relations_page(room, target, RelationType::Replacement, from).await?;
+        for event in &page.chunk {
+            let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                SyncMessageLikeEvent::Original(message),
+            ))) = event.raw().deserialize()
+            else {
+                continue;
+            };
+            if message.sender != sender {
+                continue;
+            }
+            match read_message(message.content) {
+                Some(Read::Edit(edit)) if edit.target == target => edits.push(Edited {
+                    edit,
+                    event: message.event_id,
+                    at: message.origin_server_ts,
+                }),
+                _ => {}
+            }
+        }
+        match page.next_batch_token {
+            Some(next) => from = Some(next),
+            None => {
+                edits.sort_by_key(|edited| std::cmp::Reverse(edited.at));
+                return Ok(edits);
+            }
+        }
+    }
+    Err(matrix_sdk::Error::UnknownError(
+        "more edits than are read back".into(),
+    ))
 }
 
 /// A reaction (`m.annotation`).

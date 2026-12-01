@@ -71,11 +71,11 @@ use matrix_sdk::{
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tracing::{debug, error, info, warn};
 
-use event::{normalise, Normalised, What};
 pub use event::{
-    read_message, Edit, Event, Kind, Member, Origin, Original, Reaction, Read, Redaction, Said,
-    Undecryptable,
+    edits, read_message, Edit, Edited, Event, Kind, Member, Origin, Original, Reaction, Read,
+    Redaction, Said, Undecryptable,
 };
+use event::{normalise, Normalised, What};
 use ledger::{Claim, Ledger};
 
 use crate::{

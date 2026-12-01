@@ -79,7 +79,10 @@ An edit counts only by the sender of the message it replaces (the spec ignores a
 server refuses none). The pipeline does not know that sender without asking the server, so a
 bot that acts on edits of others' messages checks it: against the sender it kept, or with
 `edit.original(&event)` (`Room::event`: `Original::BySender(original)`, `NotBySender`, or
-`Unsure`, which is `RetryIn(private::ASK_AGAIN)`).
+`Unsure`, which is `RetryIn(private::ASK_AGAIN)`). A bot that reads another's message as it
+reads now takes `dispatch::edits(&room, &original, &sender)`: the edits by the original's
+sender, every page of `/relations`, decrypted, the newest first (tried again like
+`reaction::collect`; an error means they could not be read whole).
 
 The pipeline does once what every handler did at its top: the room is joined; the bot's own
 events go only to `on_own`; the admin console answers its commands and marks what an admin

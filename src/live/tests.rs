@@ -919,6 +919,70 @@ async fn collect_reads_every_page_and_gives_each_persons_latest_choice() {
 }
 
 #[tokio::test]
+async fn edits_reads_every_page_and_counts_only_the_senders_newest_first() {
+    let s = setup().await;
+    let edit = |id: &str, sender: &str, target: &str, body: &str, ts: u64| {
+        json!({"type": "m.room.message", "event_id": id, "sender": sender, "origin_server_ts": ts,
+               "room_id": A, "content": {"msgtype": "m.text", "body": format!("* {body}"),
+               "m.new_content": {"msgtype": "m.text", "body": body},
+               "m.relates_to": {"rel_type": "m.replace", "event_id": target}}})
+    };
+    let (alice, bob) = ("@alice:example.org", "@bob:example.org");
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(
+            r"/relations/(%24|\$)notes(%3A|:)example.org/m\.replace",
+        ))
+        .and(matchers::query_param("from", "page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": [
+            edit("$a1", alice, "$notes:example.org", "first", 1),
+        ]})))
+        .with_priority(1)
+        .mount(s.server.server())
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(
+            r"/relations/(%24|\$)notes(%3A|:)example.org/m\.replace",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": [
+            edit("$b", bob, "$notes:example.org", "bob's", 9),
+            edit("$a3", alice, "$notes:example.org", "third", 3),
+            edit("$elsewhere", alice, "$other:example.org", "another message's", 8),
+            edit("$a2", alice, "$notes:example.org", "second", 2),
+        ], "next_batch": "page-2"})))
+        .with_priority(2)
+        .mount(s.server.server())
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/(%24|\$)hidden"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"errcode": "M_FORBIDDEN", "error": "not for you"})),
+        )
+        .with_priority(1)
+        .mount(s.server.server())
+        .await;
+    let a = s.client.get_room(room(A)).unwrap();
+    let alice = OwnedUserId::try_from(alice).unwrap();
+    let read = crate::dispatch::edits(&a, &owned_event_id!("$notes:example.org"), &alice)
+        .await
+        .unwrap();
+    let read: Vec<(&str, &str)> = read
+        .iter()
+        .map(|e| (e.event.as_str(), e.edit.body.as_str()))
+        .collect();
+    assert_eq!(
+        read,
+        [("$a3", "third"), ("$a2", "second"), ("$a1", "first")],
+        "the sender's, of this message, from both pages, the newest first"
+    );
+    assert!(
+        crate::dispatch::edits(&a, &owned_event_id!("$hidden:example.org"), &alice)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn consume_takes_a_tap_away_only_with_the_power_to_redact_and_once() {
     let s = setup().await;
     let bot = s.fake.bot.clone();

@@ -300,10 +300,10 @@ impl Collected {
     }
 }
 
-/// Reactions per page of `/relations`.
+/// Events per page of `/relations`.
 const PAGE: u32 = 100;
-/// Pages read at most: a message with more reactions is not read whole (an error).
-const MAX_PAGES: usize = 50;
+/// Pages read at most: a message with more reactions (or edits) is not read whole (an error).
+pub(crate) const MAX_PAGES: usize = 50;
 /// How long one page may take.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pauses before the second, third and fourth try of a page that failed in a way the server
@@ -326,7 +326,7 @@ pub async fn collect(room: &Room, target: &EventId) -> Result<Collected, matrix_
     };
     let mut from: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        let page = page(room, target, from.clone()).await?;
+        let page = relations_page(room, target, RelationType::Annotation, from.clone()).await?;
         for event in &page.chunk {
             if event.kind.is_utd() {
                 collected.undecryptable += 1;
@@ -359,16 +359,19 @@ pub async fn collect(room: &Room, target: &EventId) -> Result<Collected, matrix_
     ))
 }
 
-async fn page(
+/// One page of the events relating to `target` by `relation`, tried again (four tries) when it
+/// fails in a way the server may get over.
+pub(crate) async fn relations_page(
     room: &Room,
     target: &EventId,
+    relation: RelationType,
     from: Option<String>,
 ) -> Result<matrix_sdk::room::Relations, matrix_sdk::Error> {
     let mut pauses = PAGE_PAUSES.iter();
     loop {
         let options = RelationsOptions {
             from: from.clone(),
-            include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
+            include_relations: IncludeRelations::RelationsOfType(relation.clone()),
             limit: Some(UInt::from(PAGE)),
             ..Default::default()
         };
