@@ -68,7 +68,7 @@ use matrix_sdk::{
     sync::RoomUpdates,
     Client, Room, RoomState,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tracing::{debug, error, info, warn};
 
 pub use event::{
@@ -671,8 +671,11 @@ impl InboundBuilder {
             flush: flush_tx,
             retry_wake: Notify::new(),
             tasks: Mutex::new(Vec::new()),
+            synced: watch::Sender::new(false),
+            caught_up: watch::Sender::new(false),
         });
         core.spawn(Arc::clone(&core).read(updates, flush_rx));
+        core.spawn(Arc::clone(&core).catch_up_at_start());
         let started = unix(core.now());
         core.take_up_unfinished(started).await;
         Arc::clone(&core).watch_keys().await;
@@ -710,6 +713,20 @@ impl Inbound {
     pub async fn settled(&self) {
         self.core.flush().await;
         self.core.work.idle().await;
+    }
+
+    /// Whether the pipeline has caught up since its start: a sync response was read after it,
+    /// and everything that response and the start's reading back ([`InboundBuilder::recover_reactions`])
+    /// brought has been handled. Before that, what people did while the bot was away may not
+    /// have reached it yet: a scheduled message that depends on it ("nobody has confirmed
+    /// yet") waits until this is true.
+    pub fn caught_up(&self) -> bool {
+        *self.core.caught_up.borrow()
+    }
+
+    /// Resolves once [`Self::caught_up`] is true.
+    pub async fn wait_caught_up(&self) {
+        let _ = self.core.caught_up.subscribe().wait_for(|done| *done).await;
     }
 
     /// [`Self::settled`], waiting at most `grace`: whether it got there. Events left are
@@ -862,6 +879,10 @@ struct Core {
     retry_wake: Notify,
     /// The pipeline's tasks, to end them together ([`Inbound::abort`]).
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// A sync response was read since the start.
+    synced: watch::Sender<bool>,
+    /// [`Inbound::caught_up`].
+    caught_up: watch::Sender<bool>,
 }
 
 fn unix(time: SystemTime) -> u64 {
@@ -899,16 +920,19 @@ impl Core {
         loop {
             tokio::select! {
                 biased;
-                update = updates.recv() => match update {
-                    Ok(update) => self.accept_updates(update).await,
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        error!(missed, "The inbound pipeline fell behind the sync: filling in every room");
-                        for room in self.client.joined_rooms() {
-                            self.fill_gap(&room, None).await;
+                update = updates.recv() => {
+                    match update {
+                        Ok(update) => self.accept_updates(update).await,
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            error!(missed, "The inbound pipeline fell behind the sync: filling in every room");
+                            for room in self.client.joined_rooms() {
+                                self.fill_gap(&room, None).await;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Closed) => return,
                     }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                },
+                    self.synced.send_if_modified(|synced| !std::mem::replace(synced, true));
+                }
                 Some(done) = flush.recv() => {
                     // what the sync handed over before the flush was asked for
                     while let Ok(update) = updates.try_recv() {
@@ -918,6 +942,16 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Once a sync response is read and everything before it is handled (with what the start
+    /// read back): [`Inbound::caught_up`].
+    async fn catch_up_at_start(self: Arc<Self>) {
+        let _ = self.synced.subscribe().wait_for(|synced| *synced).await;
+        self.flush().await;
+        self.work.idle().await;
+        self.caught_up.send_replace(true);
+        debug!("The inbound pipeline caught up with what happened while the bot was away");
     }
 
     async fn flush(&self) {

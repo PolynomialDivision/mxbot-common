@@ -114,7 +114,9 @@ How every bot receives. No bot calls `add_event_handler`; the library keeps thre
 `Client::subscribe_to_all_room_updates`, whoever drives the sync. The sync loop only hands
 over; it waits for no handler. A store's first sync runs inside `Bot::start`, before any
 handler exists, so no handler of any kind sees an empty store's history.
-`Bot::started_inbound()` gives handlers the running pipeline.
+`Bot::started_inbound()` gives handlers the running pipeline. `Inbound::caught_up()` (and
+`wait_caught_up`) is true once a sync response after the start and what it and the start's
+reading back brought are handled: a scheduled "nobody has done it yet" waits for it.
 
 **Handlers**, one per kind, returning `()` or `Outcome`: `on_message(Event, Said)`,
 `on_command(Event, Command)` (text the table of `.commands(..)` knows: `Call::Run`, `Refused`,

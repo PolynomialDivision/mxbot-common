@@ -2463,3 +2463,98 @@ async fn every_five_minutes_the_sweep_tries_waiting_events_again_and_gives_up_th
     );
     assert_eq!(seen.lines().len(), 1);
 }
+
+/// A scheduled "nobody has done it yet" must not come before what people did while the bot was
+/// away: the pipeline has caught up only once a sync response after the start and the taps
+/// read back at the start (slow here) are handled.
+#[tokio::test]
+async fn the_pipeline_has_caught_up_once_a_sync_and_the_taps_read_back_at_the_start_are_handled() {
+    use crate::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let setup = setup().await;
+    let room = room_id!("!room:example.org");
+    let question: OwnedEventId = owned_event_id!("$question");
+    let sent = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let tap = from(room, "@alice:example.org")
+        .server_ts(sent)
+        .reaction(&question, "✅")
+        .event_id(event_id!("$tap"))
+        .into_raw_timeline();
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"chunk": [tap]}))
+                .set_delay(Duration::from_millis(500)),
+        )
+        .mount(setup.server.server())
+        .await;
+    let seen = Seen::default();
+    let inbound = recording(
+        setup
+            .builder()
+            .ledger_started(SystemTime::now() - Duration::from_secs(3600))
+            .recover_reactions(move |r| {
+                let tracked = question.clone();
+                async move {
+                    if r == room_id!("!room:example.org") {
+                        vec![tracked]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }),
+        &seen,
+    )
+    .start()
+    .await
+    .unwrap();
+    assert!(!inbound.caught_up());
+    // the first sync is read while the server still answers the reading back
+    setup
+        .server
+        .mock_sync()
+        .ok_and_run(&setup.client, |_| {})
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(seen.lines().is_empty());
+    assert!(!inbound.caught_up());
+    tokio::time::timeout(Duration::from_secs(5), inbound.wait_caught_up())
+        .await
+        .expect("caught up");
+    assert!(inbound.caught_up());
+    assert_eq!(seen.lines(), ["reaction $tap on $question ✅"]);
+}
+
+/// Settled is not caught up: without a sync response after the start, the bot has not heard
+/// what happened while it was away.
+#[tokio::test]
+async fn without_a_sync_after_the_start_the_pipeline_has_not_caught_up_however_settled() {
+    let setup = setup().await;
+    let seen = Seen::default();
+    let inbound = recording(setup.builder(), &seen).start().await.unwrap();
+    inbound.settled().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!inbound.caught_up());
+    setup
+        .deliver(
+            &inbound,
+            room_id!("!room:example.org"),
+            vec![from(room_id!("!room:example.org"), "@bob:example.org")
+                .text_msg("while away")
+                .event_id(event_id!("$away"))
+                .into_raw_sync()],
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), inbound.wait_caught_up())
+        .await
+        .expect("caught up");
+    assert_eq!(seen.lines(), ["message $away while away"]);
+}
+
+/// The sync does not wait a second between two answers (the SDK's default): a tap that comes
+/// while the bot handles the last batch is fetched at once.
+#[test]
+fn caught_up_sooner_the_sync_loop_is_not_throttled() {
+    let settings = format!("{:?}", crate::sync::sync_settings());
+    assert!(settings.contains("throttle_sync_loop: false"), "{settings}");
+}
