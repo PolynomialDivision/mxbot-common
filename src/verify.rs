@@ -62,6 +62,9 @@ pub struct SasChallenge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Approve,
+    /// What an approval handler answers to refuse (kept with the grants machinery, D-8; the
+    /// handler in use approves).
+    #[allow(dead_code)]
     Reject,
 }
 

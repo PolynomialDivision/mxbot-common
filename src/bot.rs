@@ -212,7 +212,9 @@ pub struct Bot {
     pub store_path: PathBuf,
     /// The inbound pipeline once started ([`Bot::inbound`]): drained at the stop.
     inbound: Arc<std::sync::OnceLock<crate::dispatch::Inbound>>,
-    pub verification: VerificationService,
+    /// Kept with the bot as before; the console holds its own handle.
+    #[allow(dead_code)]
+    pub(crate) verification: VerificationService,
     pub admin: AdminConsole,
     recovery_key: Option<String>,
     /// `encryption_strategy = "identity_based"`: only a signed device may send encrypted.

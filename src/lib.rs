@@ -91,7 +91,7 @@ pub mod sync;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod trust;
-pub mod verify;
+pub(crate) mod verify;
 #[cfg(feature = "web")]
 pub use house_directory::web;
 
