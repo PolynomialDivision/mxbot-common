@@ -18,7 +18,7 @@ The repository is a cargo workspace with one `Cargo.lock`:
 |---|---|---|---|
 | `mxbot-common` | `.` | the Matrix runtime and everything below | matrix-sdk |
 | `house-calendar` | `house-calendar/` | `ics`, `caldav`, `nextcloud` | none |
-| `house-directory` | `house-directory/` | `allow` (allow-lists), `directory`, `link`, `membership` (feature `directory`), `web` (feature `web`) | ruma's ID types only, the SDK's ruma version |
+| `house-directory` | `house-directory/` | `allow` (allow-lists), `directory`, `link`, `membership` (the mass-removal guard; feature `directory`), `web` (feature `web`) | ruma's ID types only, the SDK's ruma version |
 
 mxbot-common re-exports them under the paths they always had, behind the same features:
 `mxbot_common::calendar` (feature `calendar`), `mxbot_common::{directory, link, membership}`

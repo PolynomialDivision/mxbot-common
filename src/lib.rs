@@ -33,8 +33,9 @@
 //!   cleaning-bot.
 //! * `directory` (feature `directory`): the house's directory (people, accounts, groups).
 //! * `link` (feature `directory`): link codes that prove a person's other Matrix account.
-//! * `membership` (feature `directory`): rooms whose members follow the directory (the plan of
-//!   a round, its guards, what is remembered); plenum-bot does the Matrix side.
+//! * `membership` (feature `directory`): the guard against removing many people at once (the
+//!   limit of one round, the digest an admin confirms), shared by plenum-bot (whose own
+//!   `membership` plans its rooms) and cleaning-bot.
 //! * `clock` / `schedule` (feature `schedule`): the bot's time zone and one DST rule; daily,
 //!   weekly and monthly jobs with per-period slots, a ledger, catch-up after a restart and
 //!   posts with stable transaction IDs.

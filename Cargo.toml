@@ -18,8 +18,8 @@ testing = ["matrix-sdk/testing", "dep:matrix-sdk-test", "dep:wiremock"]
 # iCalendar and CalDAV (`calendar`, the crate house-calendar): calendar-bot, plenum-bot,
 # cleaning-bot, kummerkasten-bot.
 calendar = ["dep:house-calendar"]
-# The house's directory (`directory`), link codes (`link`) and rooms that follow it
-# (`membership`), from the crate house-directory: plenum-bot, cleaning-bot. chrono: the
+# The house's directory (`directory`), link codes (`link`) and the guard against removing many
+# at once (`membership`), from the crate house-directory: plenum-bot, cleaning-bot. chrono: the
 # directory's link requests in rooms.rs's tests.
 directory = ["house-directory/directory", "dep:chrono"]
 # Markdown messages (format::markdown): plenum-bot, health-bot.

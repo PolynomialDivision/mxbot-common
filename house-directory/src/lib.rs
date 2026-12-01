@@ -4,8 +4,9 @@
 //! * [`allow`]: allow-lists as the bots' configs write them (`"all"` or a list).
 //! * `directory` (feature `directory`): the house's directory (people, accounts, groups).
 //! * `link` (feature `directory`): link codes that prove a person's other Matrix account.
-//! * `membership` (feature `directory`): rooms whose members follow the directory (the plan of
-//!   a round, its guards, what is remembered); plenum-bot does the Matrix side.
+//! * `membership` (feature `directory`): the guard against removing many people at once (the
+//!   limit of one round, the digest an admin confirms), shared by plenum-bot (whose own
+//!   `membership` plans its rooms) and cleaning-bot.
 //! * `web` (feature `web`): who asks a bot's website through the house's forward auth (proxy
 //!   secret, login, groups, Matrix accounts) and the language of its pages.
 //!

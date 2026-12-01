@@ -6,8 +6,8 @@ description = "The house's directory, link codes, rooms that follow it and the w
 
 [features]
 default = []
-# The house's directory (src/directory.rs), link codes (src/link.rs) and rooms that follow it
-# (src/membership.rs): plenum-bot, cleaning-bot.
+# The house's directory (src/directory.rs), link codes (src/link.rs) and the guard against
+# removing many at once (src/membership.rs): plenum-bot, cleaning-bot.
 directory = ["dep:chrono", "dep:reqwest", "dep:serde_json", "dep:sha2"]
 # Forward-auth identity and the page language of the bots' websites (src/web.rs):
 # cleaning-bot, schnaeppchenjaeger-bot.
@@ -15,8 +15,7 @@ web = ["dep:http", "dep:subtle"]
 
 [dependencies]
 anyhow     = "1"
-# serde: the membership state keeps its times as RFC 3339, as plenum-bot's state.json did.
-chrono     = { version = "0.4", features = ["serde"], optional = true }
+chrono     = { version = "0.4", optional = true }
 # Request headers of the websites (web); axum's HeaderMap is this one.
 http       = { version = "1", optional = true }
 reqwest    = { version = "0.13", default-features = false, features = ["rustls"], optional = true }

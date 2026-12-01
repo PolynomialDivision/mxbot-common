@@ -257,8 +257,8 @@ cleaning room.
 
 One repository, a cargo workspace, one `Cargo.lock`: `mxbot-common` at the root (the Matrix
 runtime; the only crate that names the SDK), `house-calendar` (`calendar/*`: no Matrix at all)
-and `house-directory` (allow-lists, `directory`, `link`, `membership`, `web`: ruma's ID types
-only, in the SDK's ruma version). The dependency points one way: mxbot-common uses both (the
+and `house-directory` (allow-lists, `directory`, `link`, the mass-removal guard `membership`,
+`web`: ruma's ID types only, in the SDK's ruma version). The dependency points one way: mxbot-common uses both (the
 allow-lists of `[security]` are house-directory's `AllowList`), neither uses mxbot-common.
 mxbot-common re-exports them under their old paths and features, so a bot sees no difference;
 their tests run without building the SDK. Tests that need the runtime and a moved module
@@ -516,7 +516,7 @@ The design is house-infra's docs/HOUSE-DIRECTORY.md; here what lives in this cra
   its room, plenum, calendar and cleaning plan) and nothing of the house plenum. "Lives here"
   is in either: cleaning-bot's `[directory] residents_group` takes a list (any of them; one
   name still works), plenum-bot's `[members] subtenant_groups` lets them into the kitchens'
-  rooms, whose `membership::Rule::require` is therefore a list (in any of them; empty: no
+  rooms, whose `membership::Rule::require` (plenum-bot) is therefore a list (in any of them; empty: no
   rule; every group named must be known, else `Skip::UnknownGroup`). "Full member" is
   `residents` alone: the house plenum's room, private plenums (finance). Link requests and
   direct chats (`rooms::known_accounts`) follow the managed groups, so a subtenant in a
@@ -529,10 +529,16 @@ The design is house-infra's docs/HOUSE-DIRECTORY.md; here what lives in this cra
   (its `stay` module); nobody is locked or removed for it.
 - `link`: the link code a person gets from the directory bot for `!link <username>` and enters
   in the provider's flow; the provider computes the same code (shared test vectors).
-- `membership`: the pure plan of a room that follows directory groups, its guards (stale or
-  failed read, empty house group, unknown group, mass-removal hold confirmed by digest) and
-  what is remembered between rounds. plenum-bot does the Matrix side; cleaning-bot keeps its
-  own reconcile for the plan (same ideas; a shared helper is a follow-up).
+- `membership` (house-directory): the guard against removing many at once, shared by
+  plenum-bot and cleaning-bot: `removal_limit` (20 % of the room's or group's people, at least
+  2; decision of 2026-11-28: unchanged) and `digest` (the fingerprint an admin's confirmation
+  names). Each bot counts its own people and keeps its own hold.
+- The planner of a room that follows directory groups lives in plenum-bot (`src/membership.rs`,
+  since 2026-12; the only bot that used it): the pure plan of a round, its guards (stale or
+  failed read, empty house group, unknown group, mass-removal hold confirmed by digest, over
+  the shared `removal_limit`) and what is remembered between rounds; plenum-bot does the Matrix
+  side too. cleaning-bot keeps its own reconcile for the plan (same ideas, the same shared
+  limit and digest).
   One account per person and room: a wanted person who chose keeps only the chosen account;
   their other recognised accounts in the room (house account, links, an older choice) are
   outgoing and stay for a handover (`Handover`, `Grace`): until 7 days after the bot first
