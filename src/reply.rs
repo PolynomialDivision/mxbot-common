@@ -1,24 +1,6 @@
-//! What replies start with, and the plain/HTML pair most of them are.
-//!
-//! The fleet's replies open with a status emoji. The constants name the
-//! vocabulary for new texts; existing texts keep their wording.
+//! The refusal for a command only admins may run, and the plain/HTML pair most replies are.
 
 use crate::format::html_escape;
-
-/// Done, saved, confirmed.
-pub const DONE: &str = "✅";
-/// Tried and failed.
-pub const FAILED: &str = "❌";
-/// Not allowed for this sender.
-pub const FORBIDDEN: &str = "⛔";
-pub const WARNING: &str = "⚠️";
-/// The bot did not understand the message.
-pub const NOT_UNDERSTOOD: &str = "🤔";
-/// Nothing there (no results, nothing pending).
-pub const NOTHING: &str = "🤷";
-pub const HINT: &str = "💡";
-/// Points to a help command.
-pub const HELP: &str = "❔";
 
 /// A refusal for a command only admins may run. One of today's wordings
 /// (garbage, quiz); bots that answer differently keep their text until the
