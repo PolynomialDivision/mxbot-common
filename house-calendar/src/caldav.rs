@@ -430,6 +430,32 @@ mod tests {
         assert_eq!(none.password, None);
     }
 
+    /// The events of a source are read in Berlin: a start at 23:30 UTC is 00:30 the next day.
+    #[tokio::test]
+    async fn a_sources_events_are_read_in_berlin() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Late\r\n\
+                 DTSTART:20261120T233000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            ))
+            .mount(&server)
+            .await;
+        let src = Source {
+            ics_url: Some(format!("{}/cal.ics", server.uri())),
+            ..Default::default()
+        };
+        let day = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+        let events = fetch_source_ics_events(&reqwest::Client::new(), &src, day(20), day(22))
+            .await
+            .unwrap();
+        assert_eq!(
+            events[0].start,
+            crate::ics::IcsTime::DateTime(day(21).and_hms_opt(0, 30, 0).unwrap())
+        );
+    }
+
     #[test]
     fn caldav_xml_is_unescaped() {
         assert_eq!(
