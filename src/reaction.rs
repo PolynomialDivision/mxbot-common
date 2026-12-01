@@ -1,6 +1,7 @@
 //! Reactions as buttons: what a reaction's key means, putting buttons under a message and
 //! keeping them in line ([`seed`], [`align`], the bot's [`Buttons`]), taking a resident's tap
 //! away again ([`consume`]) and reading the reactions a message has on the server ([`collect`]).
+//! A state of what the bot does with someone's message, as its one reaction on it ([`mark`]).
 //!
 //! Clients send the same emoji with or without a variation selector (`✅` and
 //! `✅` + U+FE0F), so keys are compared without them. Skin tones and ZWJ
@@ -25,7 +26,7 @@ use matrix_sdk::{
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::send::{classify_error, send_content, Occurrence, Retry, SendKey};
+use crate::send::{classify_error, send_content, Occurrence, Retry, SendKey, Target};
 
 /// A reaction `reaction` to `target` under `key`; the reaction's event ID (to take it back:
 /// [`unreact`]). Reactions go out unencrypted, also in encrypted rooms (the SDK does not
@@ -36,15 +37,20 @@ pub async fn react(
     reaction: &str,
     key: &SendKey,
 ) -> Result<OwnedEventId, matrix_sdk::Error> {
+    react_with(room, target, reaction, key, Retry::default()).await
+}
+
+/// [`react`] with `retry`.
+async fn react_with(
+    room: &Room,
+    target: &EventId,
+    reaction: &str,
+    key: &SendKey,
+    retry: Retry,
+) -> Result<OwnedEventId, matrix_sdk::Error> {
     let content =
         ReactionEventContent::new(Annotation::new(target.to_owned(), reaction.to_owned()));
-    send_content(
-        room,
-        &content,
-        &key.txn_in(room.room_id()),
-        Retry::default(),
-    )
-    .await
+    send_content(room, &content, &key.txn_in(room.room_id()), retry).await
 }
 
 /// Take back the bot's reaction `reaction` (its event ID) under `key`: a redaction.
@@ -201,6 +207,84 @@ pub async fn align<K: AsRef<str>>(
     }
     add(room, target, &want[keep..], key, keep, &mut now).await;
     Some(now)
+}
+
+// ── The bot's one mark on someone's message ────────────────────────────────
+
+/// What became of a [`mark`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Marked {
+    /// The message carries the mark now as the bot's only reaction (none, when none was asked
+    /// for).
+    Shown,
+    /// The message is not there any more (taken away, or the server does not know it):
+    /// nothing was changed on it.
+    Gone,
+    /// The server could not be asked, or did not take a change, in a way it may get over:
+    /// mark again later, with the same key. A mark taken back before the new one could be set
+    /// stays taken back until then, so two never show at once.
+    Unsure(String),
+    /// The server refused a change for good (the bot may not react or redact there).
+    Refused(String),
+}
+
+/// Show `mark` as the bot's one reaction on `target`, someone's message (a state of what the
+/// bot does with it: 📤, later ✅), or none: the bot's other reactions on it are taken back
+/// first, then the mark is added if it is missing. Read from the server each time, so the
+/// same call after a restart, or again, changes only what is not so yet; a message taken
+/// away gets no mark. `key` names this change (each change its own, e.g. an outbox row's
+/// [`crate::outbox::Row::send_key`]): its parts name the redactions and the reaction, so a try
+/// repeated after a restart is answered with what the first one did. At most `retry`'s
+/// attempts per request.
+pub async fn mark(
+    room: &Room,
+    target: &EventId,
+    mark: Option<&str>,
+    key: &SendKey,
+    retry: Retry,
+) -> Marked {
+    match crate::send::target(room, target).await {
+        Target::There { .. } => {}
+        Target::Gone => return Marked::Gone,
+        Target::Unsure(error) => return Marked::Unsure(format!("reading the message: {error}")),
+    }
+    let collected = match collect(room, target).await {
+        Ok(collected) => collected,
+        Err(error) => return failed("reading its reactions", &error),
+    };
+    let Some(own) = collected.own.clone() else {
+        return Marked::Unsure("the bot's own user is not known".to_owned());
+    };
+    let mut shown = false;
+    for tap in collected.of(&own) {
+        if mark.is_some_and(|mark| is_one_of(&tap.key, &[mark])) && !shown {
+            shown = true;
+            continue;
+        }
+        let off = key.part(Occurrence::id(format!("off:{}", tap.event)));
+        match crate::send::redact_with(room, &tap.event, None, &off, retry).await {
+            Ok(_) => {}
+            Err(error) if matches!(error.client_api_error_kind(), Some(ErrorKind::NotFound)) => {}
+            Err(error) => return failed("taking a mark back", &error),
+        }
+    }
+    let Some(mark) = mark.filter(|_| !shown) else {
+        return Marked::Shown;
+    };
+    match react_with(room, target, mark, &key.part("on"), retry).await {
+        Ok(_) => Marked::Shown,
+        Err(error) if is_duplicate(&error) => Marked::Shown,
+        Err(error) => failed("setting the mark", &error),
+    }
+}
+
+/// [`Marked`] for a request that failed while `doing`.
+fn failed(doing: &str, error: &matrix_sdk::Error) -> Marked {
+    if classify_error(error).0 {
+        Marked::Unsure(format!("{doing}: {error}"))
+    } else {
+        Marked::Refused(format!("{doing}: {error}"))
+    }
 }
 
 /// The homeserver refused a reaction because the same one is already there.
@@ -408,6 +492,244 @@ pub fn is_one_of(raw: &str, keys: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        send::{target, Target},
+        testing::{
+            matrix_error, quick_retries, security,
+            wiremock::{matchers, Mock, ResponseTemplate},
+            Homeserver,
+        },
+    };
+    use matrix_sdk::ruma::{event_id, room_id, RoomId};
+    use serde_json::json;
+
+    const ROOM: &str = "!room:example.org";
+    const HERS: &str = "$hers:example.org";
+
+    /// A message of Alice's in the room, as the server serves it at `/event` (`thread`: in
+    /// that thread; `taken_away`: redacted).
+    fn her_message(thread: Option<&str>, taken_away: bool) -> serde_json::Value {
+        let mut event = json!({
+            "type": "m.room.message", "event_id": HERS, "room_id": ROOM,
+            "sender": "@alice:example.org", "origin_server_ts": 1,
+            "content": {"msgtype": "m.text", "body": "to the list"},
+        });
+        if let Some(root) = thread {
+            event["content"]["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": root,
+                "is_falling_back": true, "m.in_reply_to": {"event_id": root}});
+        }
+        if taken_away {
+            event["content"] = json!({});
+            event["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction",
+                "event_id": "$gone", "sender": "@alice:example.org", "origin_server_ts": 2,
+                "redacts": HERS, "content": {}}});
+        }
+        event
+    }
+
+    /// The bot in `ROOM` on a server that takes its sends and keeps its reactions; Alice's
+    /// message served as `answer` gives it (priority `priority`: lower wins).
+    async fn bench() -> (Homeserver, Room, tempfile::TempDir) {
+        let server = Homeserver::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bot = server
+            .start_bot(&dir.path().join("bot"), &security(""))
+            .await
+            .unwrap();
+        server.join(&bot, room_id!("!room:example.org")).await;
+        server.accept_sends().await;
+        server.serves_reactions_it_made().await;
+        serve(&server, her_message(None, false), 5).await;
+        let room = bot
+            .client
+            .get_room(<&RoomId>::try_from(ROOM).unwrap())
+            .unwrap();
+        (server, room, dir)
+    }
+
+    async fn serve(server: &Homeserver, answer: serde_json::Value, priority: u8) {
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path_regex(r"/rooms/[^/]+/event/(%24|\$)hers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .with_priority(priority)
+            .mount(server.server().server())
+            .await;
+    }
+
+    /// The bot's reactions on Alice's message, as the server holds them.
+    async fn marks(room: &Room) -> Vec<String> {
+        collect(room, event_id!("$hers:example.org"))
+            .await
+            .unwrap()
+            .own()
+            .keys()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn change(n: u32) -> SendKey {
+        SendKey::stored(format!("row-{n}"))
+    }
+
+    #[tokio::test]
+    async fn a_mark_takes_the_place_of_the_one_before_and_the_same_again_changes_nothing() {
+        let (server, room, _dir) = bench().await;
+        let hers = event_id!("$hers:example.org");
+        let at = |marked| (marked, Marked::Shown);
+        let (a, b) = at(mark(&room, hers, Some("📤"), &change(1), Retry::default()).await);
+        assert_eq!(a, b);
+        assert_eq!(marks(&room).await, ["📤"]);
+        let (a, b) = at(mark(
+            &room,
+            hers,
+            Some("✅\u{fe0f}"),
+            &change(2),
+            Retry::default(),
+        )
+        .await);
+        assert_eq!(a, b);
+        assert_eq!(marks(&room).await, ["✅\u{fe0f}"]);
+        let puts = server.sent().await.len();
+        // the same change again (a restart after it), and an older one coming late
+        for (n, key) in [(2, "✅"), (2, "✅\u{fe0f}")] {
+            let (a, b) = at(mark(&room, hers, Some(key), &change(n), Retry::default()).await);
+            assert_eq!(a, b);
+        }
+        assert_eq!(server.sent().await.len(), puts, "nothing sent again");
+        let kinds: Vec<_> = server
+            .sent()
+            .await
+            .into_iter()
+            .map(|sent| {
+                let what = sent.key().or(sent.redacts()).map(str::to_owned);
+                (sent.event_type, what)
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("m.reaction".to_owned(), Some("📤".to_owned())),
+                ("m.room.redaction".to_owned(), Some("$sent-1".to_owned())),
+                ("m.reaction".to_owned(), Some("✅\u{fe0f}".to_owned())),
+            ],
+            "taken back before the new one is set"
+        );
+        // no mark at all
+        let (a, b) = at(mark(&room, hers, None, &change(3), Retry::default()).await);
+        assert_eq!(a, b);
+        assert!(marks(&room).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_taken_away_gets_no_mark_and_one_the_server_does_not_know_neither() {
+        let (server, room, _dir) = bench().await;
+        let hers = event_id!("$hers:example.org");
+        serve(&server, her_message(None, true), 1).await;
+        assert_eq!(
+            mark(&room, hers, Some("📤"), &change(1), Retry::default()).await,
+            Marked::Gone
+        );
+        let unknown = event_id!("$unknown:example.org");
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path_regex(r"/event/(%24|\$)unknown"))
+            .respond_with(matrix_error(404, "M_NOT_FOUND"))
+            .mount(server.server().server())
+            .await;
+        assert_eq!(
+            mark(&room, unknown, Some("📤"), &change(2), Retry::default()).await,
+            Marked::Gone
+        );
+        assert!(server.sent().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mark_while_the_homeserver_is_away_waits_and_never_shows_two() {
+        quick_retries();
+        let (server, room, _dir) = bench().await;
+        let hers = event_id!("$hers:example.org");
+        mark(&room, hers, Some("📤"), &change(1), Retry::default()).await;
+        let away = server.away().await;
+        away.set(true);
+        assert!(matches!(
+            mark(&room, hers, Some("✅"), &change(2), Retry::default()).await,
+            Marked::Unsure(_)
+        ));
+        away.set(false);
+        // the redaction went through, then the server went away before the new mark
+        Mock::given(matchers::method("PUT"))
+            .and(matchers::path_regex(r"/send/m\.reaction/"))
+            .respond_with(matrix_error(503, "M_UNKNOWN"))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(server.server().server())
+            .await;
+        assert!(matches!(
+            mark(&room, hers, Some("✅"), &change(2), Retry::default()).await,
+            Marked::Unsure(_)
+        ));
+        assert!(
+            marks(&room).await.is_empty(),
+            "the old one gone, no two at once"
+        );
+        assert_eq!(
+            mark(&room, hers, Some("✅"), &change(2), Retry::default()).await,
+            Marked::Shown
+        );
+        assert_eq!(marks(&room).await, ["✅"]);
+        let reactions: Vec<_> = server
+            .sent()
+            .await
+            .into_iter()
+            .filter(|sent| sent.event_type == "m.reaction")
+            .map(|sent| sent.key().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            reactions,
+            ["📤", "✅", "✅", "✅"],
+            "one ✅ tried three times"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mark_the_server_refuses_for_good_is_refused() {
+        let (server, room, _dir) = bench().await;
+        Mock::given(matchers::method("PUT"))
+            .and(matchers::path_regex(r"/send/m\.reaction/"))
+            .respond_with(matrix_error(403, "M_FORBIDDEN"))
+            .with_priority(1)
+            .mount(server.server().server())
+            .await;
+        let marked = mark(
+            &room,
+            event_id!("$hers:example.org"),
+            Some("📤"),
+            &change(1),
+            Retry::default(),
+        )
+        .await;
+        assert!(matches!(marked, Marked::Refused(_)), "{marked:?}");
+    }
+
+    #[tokio::test]
+    async fn target_says_where_an_answer_goes_and_whether_the_message_is_gone() {
+        quick_retries();
+        let (server, room, _dir) = bench().await;
+        let hers = event_id!("$hers:example.org");
+        let thread_of = |found: Target| match found {
+            Target::There { thread } => thread.to_string(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(thread_of(target(&room, hers).await), HERS);
+        serve(&server, her_message(Some("$root:example.org"), false), 4).await;
+        assert_eq!(thread_of(target(&room, hers).await), "$root:example.org");
+        let away = server.away().await;
+        away.set(true);
+        assert!(matches!(target(&room, hers).await, Target::Unsure(_)));
+        away.set(false);
+        serve(&server, her_message(Some("$root:example.org"), true), 3).await;
+        assert!(matches!(target(&room, hers).await, Target::Gone));
+    }
 
     #[test]
     fn variation_selectors_do_not_count() {

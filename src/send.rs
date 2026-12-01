@@ -10,7 +10,8 @@
 //! * One retry layer, the SDK's: the same request (so one transaction ID by construction)
 //!   repeated on transient failures, at most [`Retry`]'s attempts, all inside a deadline;
 //!   plus, with `trust = "cross_signed"`, one more try after accepting a changed identity.
-//! * [`thread_root`] is the thread a received message is in (or would start).
+//! * [`thread_root`] is the thread a received message is in (or would start); [`target`] asks
+//!   the server whether a message the bot answers later is still there, and in which thread.
 
 use std::{
     collections::HashSet,
@@ -666,6 +667,48 @@ pub async fn tell_admins(
 }
 
 // ── The thread of a received message ───────────────────────────────────────
+
+/// How long [`target`] waits for the server.
+const TARGET_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A message the bot answers some time after it came (a reply in its thread, a mark on it),
+/// as the server has it now ([`target`]).
+#[derive(Debug)]
+pub enum Target {
+    /// It is there; an answer in its thread goes under `thread` (its thread's root, or the
+    /// message itself).
+    There { thread: OwnedEventId },
+    /// It was taken away (redacted), or the server does not know it: nothing answers it.
+    Gone,
+    /// The server could not say (away, an error it may get over, …): ask again later.
+    Unsure(matrix_sdk::Error),
+}
+
+/// Whether `event` in `room` is still there, and in which thread: read from the server, so
+/// a message taken away while the bot was busy with it (or stopped) gets no answer. The
+/// thread comes from the relation, which an encrypted message carries in the clear as well.
+pub async fn target(room: &Room, event: &EventId) -> Target {
+    let found = match tokio::time::timeout(TARGET_TIMEOUT, room.event(event, None)).await {
+        Err(_) => return Target::Unsure(deadline_passed()),
+        Ok(Err(error)) if matches!(error.client_api_error_kind(), Some(ErrorKind::NotFound)) => {
+            return Target::Gone
+        }
+        Ok(Err(error)) => return Target::Unsure(error),
+        Ok(Ok(found)) => found,
+    };
+    let raw: serde_json::Value = found.raw().deserialize_as_unchecked().unwrap_or_default();
+    if !raw["unsigned"]["redacted_because"].is_null() {
+        return Target::Gone;
+    }
+    let relation = &raw["content"]["m.relates_to"];
+    let thread = (relation["rel_type"] == "m.thread")
+        .then(|| relation["event_id"].as_str())
+        .flatten()
+        .and_then(|root| OwnedEventId::try_from(root).ok());
+    Target::There {
+        thread: thread.unwrap_or_else(|| event.to_owned()),
+    }
+}
 
 /// The thread root to answer `event` in: its own thread root, or itself. (An answer to it is
 /// [`Message::answer_in_thread`].)

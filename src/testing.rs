@@ -526,6 +526,54 @@ impl Made {
     }
 }
 
+impl Made {
+    /// The bot's reactions to the event in the request's path (`/relations/{event}/…`) that it
+    /// did not take back, the newest first, as `/relations` answers.
+    fn reactions_to(&self, request: &wiremock::Request) -> Value {
+        let parts: Vec<String> = request
+            .url
+            .path()
+            .split('/')
+            .map(urlencoding_decode)
+            .collect();
+        let target = parts
+            .iter()
+            .position(|p| p == "relations")
+            .and_then(|at| parts.get(at + 1))
+            .cloned()
+            .unwrap_or_default();
+        let made = self.0.lock().expect("mock homeserver");
+        let mut chunk: Vec<(u64, Value)> = made
+            .events
+            .iter()
+            .filter(|(id, (_, kind, content))| {
+                kind == "m.reaction"
+                    && content["m.relates_to"]["event_id"] == target.as_str()
+                    && !made.redacted.contains(*id)
+            })
+            .map(|(id, (room, kind, content))| {
+                let n: u64 = id.trim_start_matches("$sent-").parse().unwrap_or_default();
+                let event = json!({
+                    "type": kind, "event_id": id, "room_id": room, "sender": BOT_USER,
+                    "origin_server_ts": 1_000_000 + n, "content": content,
+                });
+                (n, event)
+            })
+            .collect();
+        chunk.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        json!({"chunk": chunk.into_iter().map(|(_, event)| event).collect::<Vec<_>>()})
+    }
+}
+
+/// The bot's reactions, as [`Made`] has them ([`Homeserver::serves_reactions_it_made`]).
+struct ReactionsItMade(Made);
+
+impl wiremock::Respond for ReactionsItMade {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(self.0.reactions_to(request))
+    }
+}
+
 /// The bot's own events, as [`Made`] has them ([`Homeserver::serves_what_it_made`]).
 struct WhatItMade(Made);
 
@@ -587,6 +635,13 @@ impl Away {
 
     fn is_away(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Matches every request while away ([`Homeserver::away`]).
+impl wiremock::Match for Away {
+    fn matches(&self, _request: &wiremock::Request) -> bool {
+        self.is_away()
     }
 }
 
@@ -669,6 +724,33 @@ impl Homeserver {
             .with_priority(DEFAULT_PRIORITY)
             .mount(self.server.server())
             .await;
+    }
+
+    /// From now on `/relations` of an event answers with the bot's reactions to it that it
+    /// sent here ([`Homeserver::accept_sends`]) and did not take back, the newest first, as a
+    /// homeserver keeps them: what [`crate::reaction::collect`] reads back. Others' reactions
+    /// are the test's to answer.
+    pub async fn serves_reactions_it_made(&self) {
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/[^/]+/relations/[^/]+/m\.annotation"))
+            .respond_with(ReactionsItMade(self.made.clone()))
+            .with_priority(DEFAULT_PRIORITY)
+            .mount(self.server.server())
+            .await;
+    }
+
+    /// A switch for the whole server: while it is set ([`Away::set`]), every request is
+    /// answered 503 (`M_UNKNOWN`), as by a homeserver that restarts; then it answers as
+    /// before. What it was sent meanwhile it does not keep ([`Homeserver::sent`] lists those
+    /// tries too).
+    pub async fn away(&self) -> Away {
+        let away = Away::default();
+        Mock::given(away.clone())
+            .respond_with(matrix_error(503, "M_UNKNOWN"))
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+        away
     }
 
     /// What the bot sent and redacted, oldest first.

@@ -257,6 +257,15 @@ selectors (skin tones still count). Buttons under a message:
   whole. `latest_per_sender(|key| ..)` (each person's latest accepted choice, not the
   bot's), `of(&user)`, `own()` (the bot's as `Buttons`), `undecryptable`.
 
+A state of what the bot does with someone's message, as its one reaction on it:
+
+* `reaction::mark(&room, &event, Some("📤"), &key, retry)`: the bot's other reactions on the
+  message are taken back first, then the mark is added if it is missing (`None`: no mark).
+  Read from the server each time, so the same call after a restart, or again, changes only
+  what is not so yet; never two marks at once. `Marked::Shown`, `Gone` (the message was taken
+  away or is unknown: nothing set), `Unsure` (try again later with the same key: the server
+  was away), `Refused` (for good). `key` names the change (an outbox row's `send_key()`).
+
 ## Live messages (`live`)
 
 A message of the bot's that is edited in place as what it shows changes. The bot keeps where
@@ -508,6 +517,9 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
     the server's list, people's pins kept), `send::tell_admins`, `Bot::broadcast_message`,
     `schedule::post_message`.
   * `send::thread_root(&event)`: the thread a received message is in (or would start).
+  * `send::target(&room, &event)`: a message the bot answers later, as the server has it now:
+    `Target::There { thread }` (where an answer in its thread goes), `Gone` (redacted or
+    unknown), `Unsure` (ask again later).
   * For tests that compare with what the earlier API sent (feature `testing`):
     `format::mentionify`, `format::mentionify_with_names`, `send::in_thread`.
 * `media`: files and images for a room, encrypted in an encrypted room
