@@ -10,12 +10,7 @@
 //! * One retry layer, the SDK's: the same request (so one transaction ID by construction)
 //!   repeated on transient failures, at most [`Retry`]'s attempts, all inside a deadline;
 //!   plus, with `trust = "cross_signed"`, one more try after accepting a changed identity.
-//! * [`Chat`] is the same as a trait over room IDs, for code a test runs against
-//!   [`crate::testing::FakeChat`]; [`MatrixChat`] is the real one.
-//!
-//! The functions of the earlier API ([`send_with_retry`], [`send_with_retry_txn`],
-//! [`send_until`], [`send_raw_with_retry_txn`], [`in_thread`], [`thread_root`]) stay for
-//! one phase and go through the same layer; new code uses the above.
+//! * [`thread_root`] is the thread a received message is in (or would start).
 
 use std::{
     collections::HashSet,
@@ -33,17 +28,16 @@ use matrix_sdk::{
             error::{ErrorKind, RetryAfter},
         },
         events::{
-            relation::Thread,
-            room::message::{OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent},
+            room::message::{OriginalSyncRoomMessageEvent, Relation},
             MessageLikeEventContent,
         },
         EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, TransactionId,
         UserId,
     },
-    Client, Room, RoomState,
+    Client, Room,
 };
 
-use crate::{admin::Admins, format::Message, pins::PinOutcome, pins::Pins};
+use crate::format::Message;
 
 /// Attempts of a send by default: the first and eight more. The SDK waits 0.5 s, 1 s, 2 s,
 /// 4 s, 8 s, 16 s, then 30 s twice between them (doubling from 0.5 s, no jitter, capped at
@@ -671,253 +665,10 @@ pub async fn tell_admins(
     }
 }
 
-// ── The port as a trait ─────────────────────────────────────────────────────
+// ── The thread of a received message ───────────────────────────────────────
 
-/// The operations of this module over room IDs, for code that a test runs against
-/// [`crate::testing::FakeChat`] instead of a homeserver. [`MatrixChat`] is the real one.
-pub trait Chat: Send + Sync {
-    /// [`post_with`] into `room`.
-    fn post_with(
-        &self,
-        room: &RoomId,
-        message: &Message,
-        key: &SendKey,
-        retry: Retry,
-    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send;
-
-    /// A reaction `reaction` to `target` ([`crate::reaction::react`]).
-    fn react(
-        &self,
-        room: &RoomId,
-        target: &EventId,
-        reaction: &str,
-        key: &SendKey,
-    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send;
-
-    /// [`redact`] in `room`.
-    fn redact(
-        &self,
-        room: &RoomId,
-        event: &EventId,
-        reason: Option<&str>,
-        key: &SendKey,
-    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send;
-
-    /// [`crate::pins::apply`] in `room`.
-    fn set_pins(
-        &self,
-        room: &RoomId,
-        change: &Pins,
-    ) -> impl Future<Output = Result<PinOutcome, matrix_sdk::Error>> + Send;
-
-    /// [`tell_admins`].
-    fn tell_admins(
-        &self,
-        message: &Message,
-        key: &SendKey,
-    ) -> impl Future<Output = Result<Vec<(OwnedRoomId, OwnedEventId)>, matrix_sdk::Error>> + Send;
-
-    /// [`post`] into `room`.
-    fn post(
-        &self,
-        room: &RoomId,
-        message: &Message,
-        key: &SendKey,
-    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send {
-        self.post_with(room, message, key, Retry::default())
-    }
-
-    /// Take back the bot's reaction `reaction` (its event ID): a redaction.
-    fn unreact(
-        &self,
-        room: &RoomId,
-        reaction: &EventId,
-        key: &SendKey,
-    ) -> impl Future<Output = Result<OwnedEventId, matrix_sdk::Error>> + Send {
-        self.redact(room, reaction, None, key)
-    }
-
-    /// Pin `event` (last, after what is pinned now).
-    fn pin(
-        &self,
-        room: &RoomId,
-        event: &EventId,
-    ) -> impl Future<Output = Result<PinOutcome, matrix_sdk::Error>> + Send {
-        async move { self.set_pins(room, &Pins::new().pin(event)).await }
-    }
-
-    /// Unpin `event`.
-    fn unpin(
-        &self,
-        room: &RoomId,
-        event: &EventId,
-    ) -> impl Future<Output = Result<PinOutcome, matrix_sdk::Error>> + Send {
-        async move { self.set_pins(room, &Pins::new().unpin([event])).await }
-    }
-
-    /// Reaction buttons `keys` under `target`, one after the other, the n-th under
-    /// `key.part(n)`; each one's result (best effort: one that fails does not stop the next).
-    fn buttons<K: AsRef<str> + Sync>(
-        &self,
-        room: &RoomId,
-        target: &EventId,
-        keys: &[K],
-        key: &SendKey,
-    ) -> impl Future<Output = Vec<Result<OwnedEventId, matrix_sdk::Error>>> + Send {
-        async move {
-            let mut sent = Vec::with_capacity(keys.len());
-            for (n, button) in keys.iter().enumerate() {
-                sent.push(
-                    self.react(room, target, button.as_ref(), &key.part(n))
-                        .await,
-                );
-            }
-            sent
-        }
-    }
-}
-
-/// [`Chat`] on a homeserver: the bot's client and its admins.
-#[derive(Clone, Debug)]
-pub struct MatrixChat {
-    client: Client,
-    admins: Admins,
-}
-
-impl MatrixChat {
-    pub fn new(client: Client, admins: Admins) -> Self {
-        Self { client, admins }
-    }
-
-    pub fn client(&self) -> &Client {
-        &self.client
-    }
-
-    /// `room` if the bot is in it.
-    pub fn joined(&self, room: &RoomId) -> Result<Room, matrix_sdk::Error> {
-        self.client
-            .get_room(room)
-            .filter(|r| r.state() == RoomState::Joined)
-            .ok_or_else(|| not_in_room(room))
-    }
-}
-
-impl Chat for MatrixChat {
-    async fn post_with(
-        &self,
-        room: &RoomId,
-        message: &Message,
-        key: &SendKey,
-        retry: Retry,
-    ) -> Result<OwnedEventId, matrix_sdk::Error> {
-        post_with(&self.joined(room)?, message, key, retry).await
-    }
-
-    async fn react(
-        &self,
-        room: &RoomId,
-        target: &EventId,
-        reaction: &str,
-        key: &SendKey,
-    ) -> Result<OwnedEventId, matrix_sdk::Error> {
-        crate::reaction::react(&self.joined(room)?, target, reaction, key).await
-    }
-
-    async fn redact(
-        &self,
-        room: &RoomId,
-        event: &EventId,
-        reason: Option<&str>,
-        key: &SendKey,
-    ) -> Result<OwnedEventId, matrix_sdk::Error> {
-        redact(&self.joined(room)?, event, reason, key).await
-    }
-
-    async fn set_pins(
-        &self,
-        room: &RoomId,
-        change: &Pins,
-    ) -> Result<PinOutcome, matrix_sdk::Error> {
-        crate::pins::apply(&self.joined(room)?, change).await
-    }
-
-    async fn tell_admins(
-        &self,
-        message: &Message,
-        key: &SendKey,
-    ) -> Result<Vec<(OwnedRoomId, OwnedEventId)>, matrix_sdk::Error> {
-        tell_admins(&self.client, &self.admins.current(), message, key).await
-    }
-}
-
-// ── The earlier API (one phase) ─────────────────────────────────────────────
-
-/// Send `content`, retrying transient failures ([`classify_error`]).
-///
-/// Every attempt reuses one transaction ID: `PUT /send/{type}/{txnId}` is
-/// idempotent, so a retry after a lost *response* returns the original event
-/// instead of posting a duplicate.
-///
-/// Deprecated (kept for one phase): [`post`] with a [`Message`] and [`SendKey::fresh`].
-pub async fn send_with_retry<C>(room: &Room, content: C) -> Result<OwnedEventId, matrix_sdk::Error>
-where
-    C: MessageLikeEventContent + Clone,
-{
-    send_content(room, &content, &TransactionId::new(), Retry::default()).await
-}
-
-/// [`send_with_retry_txn`] that keeps retrying transient failures (a
-/// homeserver restart, a network outage) until `deadline` ([`Retry::until`]), with the same
-/// transaction ID throughout. The first attempt is always made, even past the deadline.
-///
-/// Deprecated (kept for one phase): [`post_with`] with [`Retry::until`].
-pub async fn send_until<C>(
-    room: &Room,
-    content: C,
-    txn_id: &TransactionId,
-    deadline: Instant,
-) -> Result<OwnedEventId, matrix_sdk::Error>
-where
-    C: MessageLikeEventContent + Clone,
-{
-    send_content(room, &content, txn_id, Retry::until(deadline)).await
-}
-
-/// [`send_with_retry`] with a transaction ID chosen (and stored) by the
-/// caller: a bot that records the ID before sending can retry the same
-/// logical message after a restart without posting it twice, as long as
-/// the homeserver still remembers the ID. Never reuse an ID for a
-/// different message.
-///
-/// Deprecated (kept for one phase): [`post`] with a [`SendKey`] ([`SendKey::stored`] for an
-/// ID the bot keeps).
-pub async fn send_with_retry_txn<C>(
-    room: &Room,
-    content: C,
-    txn_id: &TransactionId,
-) -> Result<OwnedEventId, matrix_sdk::Error>
-where
-    C: MessageLikeEventContent + Clone,
-{
-    send_content(room, &content, txn_id, Retry::default()).await
-}
-
-/// [`send_with_retry_txn`] for raw JSON content, e.g. a message that
-/// carries an extra field of the bot's own.
-///
-/// Deprecated (kept for one phase): [`post`] with [`Message::field`].
-pub async fn send_raw_with_retry_txn(
-    room: &Room,
-    event_type: &str,
-    content: serde_json::Value,
-    txn_id: &TransactionId,
-) -> Result<OwnedEventId, matrix_sdk::Error> {
-    send_json(room, event_type, &content, txn_id, Retry::default()).await
-}
-
-/// The thread root to answer `event` in: its own thread root, or itself.
-///
-/// Deprecated (kept for one phase): [`Message::answer_in_thread`].
+/// The thread root to answer `event` in: its own thread root, or itself. (An answer to it is
+/// [`Message::answer_in_thread`].)
 pub fn thread_root(event: &OriginalSyncRoomMessageEvent) -> OwnedEventId {
     match &event.content.relates_to {
         Some(Relation::Thread(thread)) => thread.event_id.clone(),
@@ -925,14 +676,15 @@ pub fn thread_root(event: &OriginalSyncRoomMessageEvent) -> OwnedEventId {
     }
 }
 
-/// Make `content` a thread reply quoting `reply_to` under `root`.
-///
-/// Deprecated (kept for one phase): [`Message::thread_reply`].
+/// Make `content` a thread reply quoting `reply_to` under `root`: what the earlier API sent,
+/// for tests that compare [`Message::thread_reply`] with it.
+#[cfg(any(test, feature = "testing"))]
 pub fn in_thread(
-    mut content: RoomMessageEventContent,
+    mut content: matrix_sdk::ruma::events::room::message::RoomMessageEventContent,
     root: OwnedEventId,
     reply_to: OwnedEventId,
-) -> RoomMessageEventContent {
+) -> matrix_sdk::ruma::events::room::message::RoomMessageEventContent {
+    use matrix_sdk::ruma::events::relation::Thread;
     content.relates_to = Some(Relation::Thread(Thread::reply(root, reply_to)));
     content
 }

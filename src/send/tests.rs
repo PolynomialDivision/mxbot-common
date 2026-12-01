@@ -1,21 +1,24 @@
 //! The outbound port against the SDK's mock homeserver (the real adapter, request bodies and
-//! counts), and the same script against [`FakeChat`].
+//! counts).
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use matrix_sdk::{
     config::RequestConfig,
-    ruma::{event_id, room_id, user_id, OwnedEventId},
+    ruma::{event_id, room_id, user_id},
 };
 use matrix_sdk_crypto::{OlmError, SessionRecipientCollectionError};
 use matrix_sdk_test::JoinedRoomBuilder;
 use serde_json::{json, Value};
 
 use super::*;
+use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
 use crate::{
     format::{Notify, Text},
     media::Attachment,
-    testing::{matrix_error, wiremock::ResponseTemplate, FakeChat, MatrixMockServer},
+    pins::{PinOutcome, Pins},
+    testing::{matrix_error, wiremock::ResponseTemplate, MatrixMockServer},
 };
 
 const ROOM: &str = "!room:example.org";
@@ -226,7 +229,9 @@ async fn a_rate_limited_send_waits_and_succeeds_with_the_same_transaction_id() {
         .await;
 
     let txn = txn_for("rate limited");
-    let event = send_with_retry_txn(&room, text(), &txn).await.unwrap();
+    let event = send_content(&room, &text(), &txn, Retry::default())
+        .await
+        .unwrap();
     assert_eq!(event, event_id!("$sent:example.org"));
     let sends = sends(&server).await;
     assert_eq!(sends.len(), 2, "{sends:?}");
@@ -246,7 +251,9 @@ async fn a_refused_send_is_not_retried() {
         .mount()
         .await;
 
-    let error = send_with_retry(&room, text()).await.unwrap_err();
+    let error = send_content(&room, &text(), &TransactionId::new(), Retry::default())
+        .await
+        .unwrap_err();
     assert_eq!(
         error.as_client_api_error().map(|e| e.status_code.as_u16()),
         Some(403),
@@ -274,7 +281,9 @@ async fn a_send_makes_at_most_its_attempts_in_requests() {
         .mount()
         .await;
 
-    let error = send_with_retry(&room, text()).await.unwrap_err();
+    let error = send_content(&room, &text(), &TransactionId::new(), Retry::default())
+        .await
+        .unwrap_err();
     assert!(classify_error(&error).0, "{error}");
     let made = sends(&server).await;
     assert!(made.len() <= ATTEMPTS, "{} requests", made.len());
@@ -709,12 +718,15 @@ async fn the_admins_are_told_in_each_of_their_direct_chats() {
         .await;
 
     let admins = HashSet::from([user_id!("@admin:example.org").to_owned()]);
-    let chat = MatrixChat::new(client.clone(), Admins::new(admins));
     let key = SendKey::new("alert", 3u64);
-    let sent = chat
-        .tell_admins(&Message::plain("⚠️ Disk full").notice(), &key)
-        .await
-        .unwrap();
+    let sent = tell_admins(
+        &client,
+        &admins,
+        &Message::plain("⚠️ Disk full").notice(),
+        &key,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         sent,
         vec![(dm.to_owned(), event_id!("$notice:example.org").to_owned())]
@@ -722,140 +734,6 @@ async fn the_admins_are_told_in_each_of_their_direct_chats() {
     let sends = sends(&server).await;
     assert_eq!(sends.len(), 1);
     assert!(sends[0].contains(dm.as_str()) && sends[0].ends_with(key.txn_in(dm).as_str()));
-    assert!(chat
-        .post(
-            room_id!("!elsewhere:example.org"),
-            &Message::plain("x"),
-            &key
-        )
-        .await
-        .is_err_and(|e| classify_error(&e) == (false, None)));
-}
-
-// ── The fake does what the homeserver does ──────────────────────────────────
-
-/// One bot flow against any [`Chat`]: post, the same post again, an edit, two buttons, one
-/// taken back, a pin.
-async fn script(chat: &impl Chat, room: &RoomId) -> Vec<OwnedEventId> {
-    let key = SendKey::new("menu", 1u64);
-    let menu = Message::text(Text::new().markup("**Menu** for ").push("Floor *1*"));
-    let first = chat.post(room, &menu, &key).await.unwrap();
-    let again = chat.post(room, &menu, &key).await.unwrap();
-    let edit = Message::text("Menu (closed)").edit(&first, Notify::Nobody);
-    let edited = chat.post(room, &edit, &key.part("closed")).await.unwrap();
-    let buttons = chat.buttons(room, &first, &["1️⃣", "2️⃣"], &key).await;
-    let two = buttons[1].as_ref().unwrap().clone();
-    let undone = chat.unreact(room, &two, &key.part("undo")).await.unwrap();
-    vec![first, again, edited, two, undone]
-}
-
-#[tokio::test]
-async fn the_fake_answers_as_the_homeserver_does() {
-    let fake = FakeChat::new();
-    let room = room_id!("!room:example.org");
-    let ids = script(&fake, room).await;
-    assert_eq!(ids[0], ids[1], "a repeat is answered with the first event");
-    assert_eq!(fake.bodies(), vec!["Menu for Floor *1*".to_owned()]);
-    assert_eq!(fake.shown(&ids[0]).as_deref(), Some("Menu (closed)"));
-    assert_eq!(fake.reactions_to(&ids[0]), vec!["1️⃣".to_owned()]);
-    assert_eq!(fake.redacted(), vec![ids[3].to_string()]);
-
-    // the same flow on the mock homeserver: the same requests, the same contents
-    let server = MatrixMockServer::new().await;
-    let matrix_room = joined_room(&server, None).await;
-    server
-        .mock_room_send()
-        .ok(event_id!("$sent:example.org"))
-        .mount()
-        .await;
-    server
-        .mock_room_redact()
-        .ok(event_id!("$redaction:example.org"))
-        .mount()
-        .await;
-    let chat = MatrixChat::new(matrix_room.client(), Admins::default());
-    script(&chat, room).await;
-    let mut sent = Vec::new();
-    for request in server.server().received_requests().await.unwrap() {
-        let path = request.url.path().to_owned();
-        if path.contains("/send/") || path.contains("/redact/") {
-            let txn = path.rsplit('/').next().unwrap().to_owned();
-            sent.push((txn, request.body_json::<Value>().unwrap()));
-        }
-    }
-    // the fake keeps one event per transaction ID, the server got the repeat as well
-    let homeserver: Vec<_> = sent
-        .iter()
-        .enumerate()
-        .filter(|(i, (txn, _))| !sent[..*i].iter().any(|(t, _)| t == txn))
-        .map(|(_, (txn, body))| (txn.clone(), body.clone()))
-        .collect();
-    let fake_events: Vec<_> = fake
-        .events()
-        .into_iter()
-        .map(|e| (e.txn.to_string(), e.content))
-        .collect();
-    assert_eq!(fake_events.len(), homeserver.len());
-    for ((fake_txn, fake_body), (txn, body)) in fake_events.iter().zip(&homeserver) {
-        assert_eq!(fake_txn, txn);
-        if body.get("redacts").is_some() || fake_body.get("redacts").is_some() {
-            // the redaction's target is in the path, not in the body
-            continue;
-        }
-        // the event IDs differ ($fake-n, $sent): compare what does not name one
-        let strip = |mut v: Value| {
-            if let Some(rel) = v.get_mut("m.relates_to") {
-                rel.as_object_mut().unwrap().remove("event_id");
-            }
-            v
-        };
-        assert_eq!(strip(fake_body.clone()), strip(body.clone()));
-    }
-}
-
-#[tokio::test]
-async fn the_fake_fails_when_told_and_keeps_peoples_pins() {
-    use crate::testing::Failure;
-    let room = room_id!("!room:example.org");
-    let dm = room_id!("!dm:example.org");
-    let fake = FakeChat::with_admin_rooms([dm]);
-    let key = SendKey::new("game", 1u64);
-    let first = fake
-        .post(room, &Message::plain("round 1"), &key)
-        .await
-        .unwrap();
-    fake.pinned_by_someone(room, event_id!("$people:example.org"));
-    fake.pin(room, &first).await.unwrap();
-    let second = fake
-        .post(room, &Message::plain("round 2"), &key.part(2))
-        .await
-        .unwrap();
-    let outcome = fake
-        .set_pins(room, &Pins::new().pin(&second).unpin_own())
-        .await
-        .unwrap();
-    assert_eq!(
-        outcome,
-        PinOutcome::Changed(vec![
-            event_id!("$people:example.org").to_owned(),
-            second.clone()
-        ])
-    );
-    assert_eq!(fake.pinned(room).len(), 2);
-
-    fake.fail(Some(Failure::Transient));
-    let error = fake
-        .post(room, &Message::plain("x"), &SendKey::fresh())
-        .await
-        .unwrap_err();
-    assert!(classify_error(&error).0);
-    fake.fail(None);
-    let told = fake
-        .tell_admins(&Message::plain("hi"), &SendKey::new("hello", 1u64))
-        .await
-        .unwrap();
-    assert_eq!(told.len(), 1);
-    assert_eq!(told[0].0, dm);
 }
 
 #[cfg(feature = "schedule")]
@@ -1072,37 +950,6 @@ async fn mentions_go_into_the_cleartext_of_encrypted_events_where_the_setting_sa
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, "m.reaction");
     assert!(sent[0].2.get("m.mentions").is_none(), "{:?}", sent[0].2);
-
-    // the old wrappers go the same way
-    #[allow(deprecated)]
-    {
-        let content = RoomMessageEventContent::text_plain("hi bob").add_mentions(
-            matrix_sdk::ruma::events::Mentions::with_user_ids([
-                user_id!("@bob:example.org").to_owned()
-            ]),
-        );
-        send_with_retry(&room, content.clone()).await.unwrap();
-        assert_eq!(
-            cleartext(&sent_bodies(&server, &mut seen).await),
-            Some(bob.clone())
-        );
-        send_with_retry(&except, content).await.unwrap();
-        assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
-        send_raw_with_retry_txn(
-            &room,
-            "m.room.message",
-            to_bob().to_json(None),
-            &TransactionId::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            cleartext(&sent_bodies(&server, &mut seen).await),
-            Some(bob.clone())
-        );
-        crate::media::send(&room, &file).await.unwrap();
-        assert_eq!(cleartext(&sent_bodies(&server, &mut seen).await), None);
-    }
 
     // switched off: nowhere
     set_cleartext_mentions(CleartextMentions {

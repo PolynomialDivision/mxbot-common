@@ -46,15 +46,16 @@ use matrix_sdk::{
 
 use crate::media::Attachment;
 
-/// Build a message, labelling pills with the MXID localpart.
-///
-/// Deprecated (kept for one phase): [`Message::text`] with [`Text`].
+/// Build a message, labelling pills with the MXID localpart: what the earlier API sent, for
+/// tests that compare [`Message::text`] with it.
+#[cfg(any(test, feature = "testing"))]
 pub fn mentionify(text: &str) -> RoomMessageEventContent {
     build(text, |token| default_label(token).to_owned())
 }
 
 /// Like [`mentionify`], but label pills with `names[mxid]` when present. The
 /// plain body shows the same labels.
+#[cfg(any(test, feature = "testing"))]
 pub fn mentionify_with_names(
     text: &str,
     names: &HashMap<String, String>,
@@ -65,35 +66,6 @@ pub fn mentionify_with_names(
             .cloned()
             .unwrap_or_else(|| default_label(token).to_owned())
     })
-}
-
-/// Like [`mentionify_with_names`], with display names looked up in `room`.
-pub async fn mentionify_rich(text: &str, room: &Room) -> RoomMessageEventContent {
-    let mxids = extract_mxids(text);
-    if mxids.is_empty() {
-        return mentionify(text);
-    }
-    let refs: Vec<&str> = mxids.iter().map(String::as_str).collect();
-    let names = fetch_names(room, &refs).await;
-    mentionify_with_names(text, &names)
-}
-
-/// A message mentioning exactly `user_id`, as `{prefix}<pill>{suffix}`.
-pub fn mention_user(
-    user_id: &UserId,
-    label: &str,
-    prefix: &str,
-    suffix: &str,
-) -> RoomMessageEventContent {
-    let plain = format!("{prefix}{label}{suffix}");
-    let html = format!(
-        "{}{}{}",
-        html_escape(prefix),
-        user_pill(user_id, label),
-        html_escape(suffix)
-    );
-    RoomMessageEventContent::text_html(plain, html)
-        .add_mentions(Mentions::with_user_ids([user_id.to_owned()]))
 }
 
 /// HTML for a single user pill.
@@ -289,6 +261,7 @@ fn markdown_link_at(text: &str, pos: usize) -> Option<(&str, &str, usize)> {
     ))
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn build(text: &str, label_for: impl Fn(&str) -> String) -> RoomMessageEventContent {
     let rendered = render_light(&[Segment::Markup(text.to_owned())], &label_for);
     let content = if rendered.formatted {
@@ -1157,15 +1130,6 @@ mod tests {
             extract_mxids("@a:x.org, @b:y.org and @a:x.org!"),
             vec!["@a:x.org".to_owned(), "@b:y.org".to_owned()]
         );
-    }
-
-    #[test]
-    fn mention_user_builds_single_mention() {
-        let c = mention_user(user_id!("@a:x.org"), "Alice", "Hi ", "!");
-        let (plain, html) = bodies(&c);
-        assert_eq!(plain, "Hi Alice!");
-        assert!(html.unwrap().contains(">Alice</a>!"));
-        assert_eq!(c.mentions.unwrap().user_ids.len(), 1);
     }
 
     #[test]

@@ -18,8 +18,7 @@ use matrix_sdk::{
             relation::{Annotation, RelationType},
             AnySyncMessageLikeEvent, AnySyncTimelineEvent,
         },
-        EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId,
-        TransactionId, UInt, UserId,
+        EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, UInt, UserId,
     },
     Room,
 };
@@ -404,35 +403,6 @@ pub fn key(raw: &str) -> String {
 pub fn is_one_of(raw: &str, keys: &[&str]) -> bool {
     let raw = key(raw);
     keys.iter().any(|candidate| key(candidate) == raw)
-}
-
-/// React to `event_id` with each of `keys`, so people have buttons to tap.
-/// Best effort: a button that cannot be sent (after retries) is logged.
-///
-/// With `txn`, the buttons have stable transaction IDs (the first `txn`
-/// itself, the next ones `txn-1`, `txn-2`, …): seeding again after a restart
-/// returns the buttons already there instead of reacting twice.
-///
-/// Deprecated (kept for one phase): [`buttons`] with a [`SendKey`].
-pub async fn add_buttons<K: AsRef<str>>(
-    room: &Room,
-    event_id: &EventId,
-    keys: &[K],
-    txn: Option<&str>,
-) {
-    for (index, button) in keys.iter().enumerate() {
-        let button = button.as_ref();
-        let reaction =
-            ReactionEventContent::new(Annotation::new(event_id.to_owned(), button.to_owned()));
-        let txn: OwnedTransactionId = match (txn, index) {
-            (None, _) => TransactionId::new(),
-            (Some(txn), 0) => txn.into(),
-            (Some(txn), _) => format!("{txn}-{index}").into(),
-        };
-        if let Err(e) = send_content(room, &reaction, &txn, Retry::default()).await {
-            warn!(room_id = %room.room_id(), %event_id, button, "Could not add a reaction button: {e}");
-        }
-    }
 }
 
 #[cfg(test)]

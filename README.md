@@ -257,8 +257,6 @@ selectors (skin tones still count). Buttons under a message:
   whole. `latest_per_sender(|key| ..)` (each person's latest accepted choice, not the
   bot's), `of(&user)`, `own()` (the bot's as `Buttons`), `undecryptable`.
 
-`reaction::add_buttons` (deprecated) seeds buttons with `txn`-based transaction IDs.
-
 ## Live messages (`live`)
 
 A message of the bot's that is edited in place as what it shows changes. The bot keeps where
@@ -489,12 +487,9 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
     `buttons`, `send::redact`, `pins::apply(Pins::new().pin(..).unpin(..).unpin_own())` (from
     the server's list, people's pins kept), `send::tell_admins`, `Bot::broadcast_message`,
     `schedule::post_message`.
-  * `send::Chat` is the same over room IDs (`bot.chat()` is the real one);
-    `testing::FakeChat` (feature `testing`) records what a homeserver would store, answers a
-    repeated transaction ID with the first event, and fails when told.
-  * Until every bot is moved, the earlier functions stay and go through the same layer:
-    `format::mentionify*`, `send::send_with_retry*`, `send_until`, `send_raw_with_retry_txn`,
-    `in_thread`, `thread_root`, `reaction::add_buttons`, `media::send*`.
+  * `send::thread_root(&event)`: the thread a received message is in (or would start).
+  * For tests that compare with what the earlier API sent (feature `testing`):
+    `format::mentionify`, `format::mentionify_with_names`, `send::in_thread`.
 * `media`: files and images for a room, encrypted in an encrypted room
   (never `client.media().upload` and a plain `url` there). An `Attachment`
   (file name, MIME type, bytes; `caption`, an image's `dimensions`) uploads
@@ -504,8 +499,7 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   `content(source)` is `m.image` for `image/*`, `m.file` otherwise (with
   `playable()`, `m.audio` / `m.video` for audio and video), with `info`; the
   caption is the body and the file name `filename` (MSC2530).
-  `Message::file(Arc<Attachment>)` sends one with `send::post`.
-  `media::send` / `send_txn` upload and post in one go. A bot that builds
+  `Message::file(Arc<Attachment>)` sends one with `send::post`. A bot that builds
   its own event takes `media::upload(&room, &mime, bytes)` and puts the
   `MediaSource` into `ImageMessageEventContent::new` / `FileMessageEventContent::new`.
 
@@ -513,7 +507,7 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   let map = media::Attachment::new("map.png", mime::IMAGE_PNG, png)
       .caption("🗺️ Guess 2/5")
       .dimensions(w, h);
-  media::send_txn(&room, &map, &send::txn_for(&key)).await?;
+  send::post(&room, &Message::file(Arc::new(map)), &key).await?;
   ```
 
   Not the SDK's `Room::send_attachment`: it uploads again on every retry,

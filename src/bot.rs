@@ -345,27 +345,8 @@ impl Bot {
         self.admin.privacy().clone()
     }
 
-    /// Whether `room` is `user`'s private chat with the bot and `user` is a
-    /// member of a `[security] dm_rooms` room right now: both asked of the
-    /// server, any error means no. For handlers that serve such chats.
-    pub async fn is_member_dm(&self, room: &Room, user: &UserId) -> bool {
-        for trusted in self.invites.dm_rooms.iter() {
-            if crate::private::is_private_chat_of_member(
-                &self.client,
-                room.room_id(),
-                trusted,
-                user,
-            )
-            .await
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     /// `content` into every room of [`Bot::broadcast_rooms`], each with retries of transient
-    /// failures (429, 5xx, network: [`crate::send::send_with_retry`]), so a busy homeserver
+    /// failures (429, 5xx, network: one transaction ID through the retries), so a busy homeserver
     /// loses no post. Returns the rooms it still failed in; each is logged as a warning.
     pub async fn broadcast<C>(&self, content: C) -> Vec<(OwnedRoomId, matrix_sdk::Error)>
     where
@@ -373,17 +354,19 @@ impl Bot {
     {
         let mut failed = Vec::new();
         for room in self.broadcast_rooms() {
-            if let Err(e) = crate::send::send_with_retry(&room, content.clone()).await {
+            let sent = crate::send::send_content(
+                &room,
+                &content,
+                &matrix_sdk::ruma::TransactionId::new(),
+                crate::send::Retry::default(),
+            )
+            .await;
+            if let Err(e) = sent {
                 warn!(room = %room.room_id(), "Broadcast failed: {e}");
                 failed.push((room.room_id().to_owned(), e));
             }
         }
         failed
-    }
-
-    /// The outbound port ([`crate::send::Chat`]) on this bot's client and admins.
-    pub fn chat(&self) -> crate::send::MatrixChat {
-        crate::send::MatrixChat::new(self.client.clone(), self.admin.admin_list().clone())
     }
 
     /// [`Self::broadcast`] for a [`crate::format::Message`] under `key` (a transaction ID per

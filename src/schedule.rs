@@ -62,7 +62,7 @@ use crate::{
     clock::{naive_time, Zone},
     config::TimeOfDay,
     persist::{IfDamaged, JsonFile},
-    send::{classify_error, send_until, txn_for},
+    send::{classify_error, send_content, txn_for, Retry},
     supervise::Alive,
 };
 
@@ -1630,7 +1630,7 @@ where
     for room in rooms {
         let room_id = room.room_id().to_owned();
         let txn = txn_for(&format!("{key}:{room_id}"));
-        match send_until(&room, content.clone(), &txn, deadline).await {
+        match send_content(&room, &content, &txn, Retry::until(deadline)).await {
             Ok(event_id) => delivered.sent.push((room_id, event_id)),
             Err(error) => delivered.failed.push((room_id, error)),
         }

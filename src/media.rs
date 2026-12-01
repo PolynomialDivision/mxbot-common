@@ -24,8 +24,7 @@ use matrix_sdk::{
             },
             ImageInfo, MediaSource,
         },
-        events::MessageLikeEventContent,
-        OwnedEventId, TransactionId, UInt,
+        UInt,
     },
     Room,
 };
@@ -34,7 +33,7 @@ use std::time::Duration;
 
 use tokio::sync::OnceCell;
 
-use crate::send::{request, send_content, Retry};
+use crate::send::{request, Retry};
 
 /// Upload throughput assumed for an upload's timeout (the SDK's figure), and its least
 /// timeout.
@@ -240,62 +239,6 @@ pub async fn upload(
         .await
 }
 
-/// Upload `attachment` for `room` (see [`Attachment::upload`]) and post it, retried as
-/// [`crate::send::send_with_retry`] is.
-///
-/// Deprecated (kept for one phase): [`crate::send::post`] with
-/// [`crate::format::Message::file`].
-pub async fn send(room: &Room, attachment: &Attachment) -> Result<OwnedEventId, matrix_sdk::Error> {
-    send_txn(room, attachment, &TransactionId::new()).await
-}
-
-/// [`send`] with a transaction ID chosen by the caller (see
-/// [`crate::send::send_with_retry_txn`]): a repeat after a restart uploads again but posts
-/// no second event.
-///
-/// Deprecated (kept for one phase): [`crate::send::post`] with
-/// [`crate::format::Message::file`] and a [`crate::send::SendKey`].
-pub async fn send_txn(
-    room: &Room,
-    attachment: &Attachment,
-    txn_id: &TransactionId,
-) -> Result<OwnedEventId, matrix_sdk::Error> {
-    send_content_txn(
-        room,
-        attachment,
-        |source| attachment.content(source),
-        txn_id,
-    )
-    .await
-}
-
-/// [`send_txn`] for a bot that builds the event itself (a thread relation, its own `info`):
-/// `content` makes it from the source.
-///
-/// Encryption can be switched on while the upload and its retries run, and the send encrypts
-/// the event by the room's state when it goes out: an encrypted event pointing at a file
-/// uploaded in plaintext. So the source is asked for again right before the send, from
-/// the state the send itself goes by: a room encrypted by now gets the file uploaded again,
-/// encrypted (cached like the first). Never the other way round, encryption is not switched
-/// off again. (The SDK's retries repeat the request it made, with that source.)
-///
-/// Deprecated (kept for one phase): [`crate::send::post`] with
-/// [`crate::format::Message::content`] or [`crate::format::Message::file`].
-pub async fn send_content_txn<C>(
-    room: &Room,
-    attachment: &Attachment,
-    content: impl Fn(MediaSource) -> C,
-    txn_id: &TransactionId,
-) -> Result<OwnedEventId, matrix_sdk::Error>
-where
-    C: MessageLikeEventContent,
-{
-    // The upload first, with its own retries; failing there is not a failed send.
-    attachment.upload(room).await?;
-    let source = attachment.upload(room).await?;
-    send_content(room, &content(source), txn_id, Retry::default()).await
-}
-
 #[cfg(test)]
 mod tests {
     use matrix_sdk::ruma::{mxc_uri, serde::Raw};
@@ -393,6 +336,10 @@ mod tests {
         };
 
         use super::*;
+        use crate::{
+            format::Message,
+            send::{post, SendKey},
+        };
 
         /// A logged-in client; the upload size limit is asked before every upload.
         async fn homeserver() -> (MatrixMockServer, matrix_sdk::Client) {
@@ -431,9 +378,20 @@ mod tests {
                 .sync_joined_room(&client, room_id!("!two:house.org"))
                 .await;
 
-            let image = Attachment::new("x.png", mime::IMAGE_PNG, b"PNG bytes".to_vec());
-            assert_eq!(send(&one, &image).await.unwrap(), event_id!("$sent"));
-            assert_eq!(send(&two, &image).await.unwrap(), event_id!("$sent"));
+            let image = Message::file(std::sync::Arc::new(Attachment::new(
+                "x.png",
+                mime::IMAGE_PNG,
+                b"PNG bytes".to_vec(),
+            )));
+            let fresh = SendKey::fresh();
+            assert_eq!(
+                post(&one, &image, &fresh).await.unwrap(),
+                event_id!("$sent")
+            );
+            assert_eq!(
+                post(&two, &image, &fresh).await.unwrap(),
+                event_id!("$sent")
+            );
             assert_eq!(body.await.unwrap(), b"PNG bytes");
         }
 
@@ -537,7 +495,8 @@ mod tests {
                 client.sync_once(SyncSettings::default()).await.unwrap();
                 assert!(room.encryption_state().is_encrypted());
             };
-            let (sent, ()) = tokio::join!(send(&room, &image), switch_on);
+            let (image, fresh) = (Message::file(std::sync::Arc::new(image)), SendKey::fresh());
+            let (sent, ()) = tokio::join!(post(&room, &image, &fresh), switch_on);
             assert_eq!(sent.unwrap(), event_id!("$sent"));
             // The event that went out encrypted points at the encrypted upload (`expect(1)`
             // on both uploads), not at the plaintext one.

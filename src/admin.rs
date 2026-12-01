@@ -559,8 +559,13 @@ impl AdminConsole {
     }
 
     async fn reply(&self, room: &Room, text: String) {
-        if let Err(error) =
-            crate::send::send_with_retry(room, RoomMessageEventContent::notice_plain(text)).await
+        if let Err(error) = crate::send::send_content(
+            room,
+            &RoomMessageEventContent::notice_plain(text),
+            &matrix_sdk::ruma::TransactionId::new(),
+            crate::send::Retry::default(),
+        )
+        .await
         {
             warn!(room_id = %room.room_id(), %error, "Failed to send admin reply");
         }
