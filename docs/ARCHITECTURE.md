@@ -99,8 +99,8 @@ their databases unchanged. A rollback reads the same files (radar ignores the ne
 
 A new bot: `Bot::builder`, `supervise`/`supervise_ticking`, `schedule::Job` for posts, a
 `command` table for its commands, `web` for a website, `sqlite` for a store: the plumbing is
-in the library. Next migrations that pay: quiz/geoguessr schedulers onto `schedule` (both mark
-the slot before the round), cleaning/plenum/kummerkasten private chats onto one helper,
+in the library. (The schedulers and private chats named here as next steps moved in
+2026-12; see "Tracked messages, private chats, schedules and state" below.) Still open:
 `command` tables for calendar, radar and translate, a `[security] room_admin_commands`
 setting on `parse_as`, metrics from `supervise`/`send` once the network question is decided.
 
@@ -193,6 +193,35 @@ older than 120 s counts as frozen), without one from the heartbeat.
 `Homeserver::{join, admin_dm, accept_sends, sent, settle}`, `Inbound::{settled, backlog,
 abort}`, `InboundBuilder::clock`.
 
+## Tracked messages, private chats, schedules and state (2026-12-01)
+
+What several bots did each in their own way now has one building block each. The rule: a bot
+does not keep a variant of its own because moving is work or a risk; a block that cannot do
+what a bot needs learns it. What a bot keeps is its business logic and its state in its own
+format: the blocks read and write that state through a small trait of the bot (`Source`,
+`Book`, `schedule::Ledger`, `private::Book`, a ledger store over the bot's table), so nothing
+on disk changed form when the bots moved.
+
+| Block | What it is for | What stays in the bot |
+|---|---|---|
+| `live` | A message of the bot's edited in place (a card, a reminder, a plan, a screen, a countdown): posts and edits through the outbox (once, in order per room, across a restart and a homeserver that is away), no edit to the text the message shows, quiet edits, buttons seeded or aligned, `reconcile` at a start. `Live::given` for bots that say with each change what a message shows; `Live::sent_by` when the bot's own outbox carries the rows too; `post_row`/`edit_row` for a post decided in the bot's own transaction. | Where its messages are (event IDs in its own state), what they show (`Source::render`), which taps count (`Shown::taps`), and when to post anew instead of editing. |
+| `reaction` | Buttons: `seed` (once per key, also after a restart), `align`, `consume` (take a tap away, once), `collect` (the reactions a message has on the server: every page, decrypted, tried again; whole or an error). | What a key means, who may tap, what a tap does. |
+| `ledger` | Messages made from a source (a translation, a mirrored post, an email): source → the bot's events per room, a transaction ID from the source's key, one handling of a source at a time, edits and deletions of the source taken to what was made of it, `send_anew` once a derived message was taken away. Stores: a table the bot has (`ledger::sqlite::Table`) or the sent rows of its outbox (`FromOutbox`). | What is made of a source and when; email-bot's thread structure (`thread_map`) and its route back (`message_routes`). |
+| `private` | The one verdict "is this a private chat of the bot and X" (`judge_state`; `bot.privacy()`, held at most ten minutes, read from the store at each call; the admin console asks it too) and the one register of private chats (`Chats` over the bot's `Book`, or `NoBook`): find, open, invite again, adopt, greet on joining. "Could not ask" (`Privacy::Unknown`, `Found/Opened/Joined::Unsure`) never leaves, rejects or drops: it is `Outcome::RetryIn(ASK_AGAIN)`. `membership_now` for "is X in that room now" when an action follows; `rooms::handle_invite` leaves an invitation open while the server cannot say. | Who may write to the bot and what it says; where it keeps whose chat is which (`residents`, `private_chats`, `state.json`). |
+| `schedule` | Wall-clock jobs: `Runner` (daily, weekly, monthly rules, a ledger, catch-up within a window, `Window::UntilNext`/`ForThatDay`, `wait_while`, `look_again_every`), `Runner::poll` (a job fed by the bot's poll loop), `Once` (one-time slots), `Pending`/`Deliveries` (one post to several rooms with progress and expiry), `Every` (a fixed beat), `drive`/`drive_notified` (several jobs in one task). Every planner reports `scheduled` to the status file; `next_due` is the next slot unless a slot failed and is tried again. | What a slot does, its ledger in the bot's format, polls against other services (IMAP, Telegram, calendars, directory, radar's sources, health's alarms), outbox delivery loops, waits inside a game round; heating-bot's expiry branch in its event loop. |
+| `clock::Zone` | One zone rule for the fleet: `Zone::or_env` (config `timezone`, else `TZ`, else Berlin) and one DST rule (`Zone::at`). | Nothing; no default of its own. Not yet everywhere: radar-bot still shows the times in its warnings, its weather post and its article dates in `chrono::Local` (the container's zone; the same as `TZ` in its image, which has the zone data). |
+| `sqlite` | A bot's database: one connection, pragmas, numbered migrations in order, each in a transaction (with `schema_migrations` in the first one's), a newer database refused. Migration 1 (email: 0) of each moved bot is the schema the image before left, so moving changed no database. | Its schema and queries. |
+| `persist` | `JsonFile<T>`: load, change and save under one lock, a damaged file `Fail` or `Quarantine`; one atomic write (`write_blocking`) for every file the library and the bots write. | Its state types. cleaning-bot and plenum-bot write their own state with `save_json_atomic` (their state is not rewritten). |
+| `dispatch::edits`, `edit.original` | Reading another's message as it reads now: the edits by the original's sender, every page, decrypted (`edits`); whether an edit counts at all (`Original::ask`: by the original's sender, `NotBySender`, `Unsure`). | What the edit means to the bot. |
+
+What is still in a bot on purpose, each with its reason: heating-bot posts a new message and redacts the old
+one (a `live` form would need a new state file, would not retry a failed redaction across a
+restart, and would merge two reports of one place); cleaning-bot posts its menus itself
+(their content is in no state before the post; edits go through `live`); email-bot keeps
+`thread_map`; schnaeppchenjaeger-bot delivers its operator notices through its own outbox in
+the transaction that decides them; cleaning-bot's fallback of an admin notice into the
+cleaning room.
+
 ## Principles
 
 - **A library, not a runtime.** Every bot stays its own process with its own account, store
@@ -216,9 +245,11 @@ abort}`, `InboundBuilder::clock`.
 | Layer | Modules | Who |
 |---|---|---|
 | Start and run | `Bot`, `session`, `recovery`, `sync`, `config`, `logging`, `heartbeat`, `supervise` | every bot |
-| Sending | `send` (idempotent retries, stable transaction IDs), `format`, `private`, `rooms` | every bot |
-| Time | `clock` (zone, DST rule), `schedule` (rules, slots, ledger, runner) | posting bots |
-| State | `persist` (atomic JSON), `sqlite` (migrations) | bots with stores |
+| Sending | `send` (idempotent retries, stable transaction IDs), `format`, `outbox`, `media`, `rooms` | every bot |
+| Tracked messages | `live` (messages edited in place), `reaction` (buttons, taps, reading reactions back), `ledger` (messages made from a source) | bots that edit, take taps or derive messages |
+| Private chats | `private` (the verdict, the register, `membership_now`) and the admin console on the same verdict | bots that talk to people one to one |
+| Time | `clock` (zone, DST rule), `schedule` (rules, slots, ledger, runner, `Once`, `Pending`, `Every`, `drive`) | posting bots |
+| State | `persist` (`JsonFile`, the one atomic write), `sqlite` (migrations) | bots with stores |
 | People | `admin`, `trust`, `verify`, `directory`, `web` (forward-auth identity) | per bot |
 | Surface | `command` (spec table, parse, help), `reply`, `reaction`, `i18n` | per bot |
 

@@ -127,7 +127,7 @@ Broadcasting bots post to `bot.broadcast_rooms()`: joined rooms allowed by
 | `matrix.recovery_key` | Optional passphrase. With it the bot keeps its cross-signing identity in its account's secret storage (with a room key backup) and takes it back when it starts from an empty store, so a lost store does not leave the account with an identity nobody holds (`recovery`). A lost store needs a new device ID: clients refuse new keys under an ID they know. `tests/recovery_homeserver.rs` runs this against a real homeserver (ignored by default). |
 | `security.allowed_inviters` | **Required.** `"all"` or a list of user IDs; `[]` allows nobody. Omitted = the bot refuses to start. |
 | `security.allowed_rooms` | **Required.** `"all"` or a list of room IDs the bot may join and post to; `[]` for none. Omitted = the bot refuses to start. |
-| `security.dm_rooms` | Rooms whose current members may open a private chat with the bot (direct invite; the bot leaves unless it is just the two of them, encrypted; while the server cannot say whether the inviter is a member, the invite stays pending and is looked at again later, never rejected for that). Bots check such chats with `bot.is_member_dm(&room, &user)`. |
+| `security.dm_rooms` | Rooms whose current members may open a private chat with the bot (direct invite; the bot leaves unless it is just the two of them, encrypted; while the server cannot say whether the inviter is a member, the invite stays pending and is looked at again later, never rejected for that). Bots keep and check such chats through the register of private chats (`private::Chats`) and the one verdict (`bot.privacy()`), see `private` below. |
 | `security.admin_users` | Admins. Invalid IDs are a startup error. |
 | `security.encryption_strategy` | `identity_based` (default), `only_trusted`, `all_devices`. |
 | `security.trust` | Whose devices count. `verified` (default): an identity verified with the bot (`!admin verify`); if that person resets their keys, nothing reaches them until another admin runs `!reset-trust` and they verify again. `cross_signed`: every device signed with the person's current identity; a new identity is accepted (logged), unsigned devices still get nothing. Goes with `identity_based`. Gives up protection against a full account takeover with a key reset. |
@@ -158,8 +158,11 @@ of in shared rooms:
 ```
 
 A message is accepted only if the sender is an admin, the room is the bot's
-direct chat with exactly that admin (the bot's own `m.direct` data, no other
-members), the event was end-to-end encrypted (`require_encryption`, default
+direct chat with exactly that admin (the bot's own `m.direct` data) and a private
+chat by the one verdict (`bot.privacy()`: the bot and the admin joined, nobody else
+joined, invited or knocking, the join rule `invite`, encrypted; while the server
+cannot say, the command waits, `Dispatch::Later`, and is answered about 30 s later),
+the event was end-to-end encrypted (`require_encryption`, default
 on) and (with `require_verified_device = true`) it came from a device that
 counts under `security.trust`: verified with the bot, or (`cross_signed`)
 signed by the admin's own current identity. Bot-specific commands (e.g.
@@ -362,7 +365,7 @@ instant. `schedule` runs daily, weekly and monthly jobs on it:
 ```rust
 use mxbot_common::{clock::Zone, schedule::{self, Delivery, Job, JsonLedger, Outcome, Rule}};
 
-let zone = Zone::resolve(config.timezone.as_deref())?;
+let zone = Zone::or_env(config.timezone)?;   // `timezone: Option<Zone>` in the bot's config
 let ledger = JsonLedger::open(store.join("schedule.json")).await?;  // {"report": "2026-W44"}
 let job = Job::new("weekly report", zone, Delivery::AtLeastOnce, Duration::from_secs(12 * 3600),
                    move || settings.get().enabled.then(|| Rule::Weekly { day: Weekday::Mon, at: time }))
@@ -397,6 +400,33 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   shape of calendar-bot's `posted.json`. A bot with a database implements
   `schedule::Ledger` on a table (radar-bot: its `alerts` rows).
 * `Runner::round(ledger, now, work)` is one round at a given time, for tests.
+* The zone: `Zone::or_env(configured)` for every bot (the config key `timezone`, else `TZ`,
+  else Berlin); never `chrono::Local`, nor a default of the bot's own.
+* The window of a slot: the catch-up `Duration` of `Job::new`, `until_day_end()` (its
+  local day), `within_its_day()` (`Window::ForThatDay`), `until_next()` (`Window::UntilNext`:
+  until the next slot of the rule). `wait_while(..)` holds a due slot back while the bot says
+  so; `look_again_every(d)` asks a slot that returned `NothingYet` again after `d`.
+* `Outcome::NothingYet(d)` is planned waiting, no error (a day without a pickup, a poll that
+  has nothing yet): the status file shows the next slot as `next_due`. Only a slot that failed
+  and is tried again (`RetryIn`) or waits for the bot stays shown as due, so the monitoring's
+  "post missed" alert means a real miss. Something that should be there and is not is `RetryIn`.
+* `Runner::poll(ledger, now, work)`: a job fed by a loop of the bot's own (a poll against
+  another service): each poll runs what is due.
+* `Once::new(name, window)` over a `Book` of the bot's: one-time slots (a game set for
+  tonight), each run once within its window and taken off the book before it runs; one missed
+  for longer (the bot was down) is dropped.
+* `Pending<T>` with `Deliveries` and `Deliver`: one post that must reach several rooms (a
+  reminder): progress per room kept in the bot's state, the missing rooms tried again with
+  `backoff(attempt)`, given up once `expired` (too late to make sense).
+* `Every::new(name, every)` / `Every::run(alive, work)`: work in a fixed beat, no wall clock
+  (tidy up, refill a cache), from start to start.
+* `drive(rounds, alive)` / `drive_notified`: several jobs in one task (`Rounds`), sleeping
+  until the earliest of them; with several runners in one task only one gets `report_to`.
+* `SendKey::made(key)`: a key the bot makes at run time (`txn_for("{key}:{room}")`), for a
+  bot whose sends were keyed so before.
+* What stays in the bot: what a slot does and the state it keeps (its ledger in its own
+  format, adapted through `schedule::Ledger` or a `Book`), polls against other services,
+  outbox delivery loops and waits inside a game round.
 
 ## Other modules
 
@@ -468,9 +498,11 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   and fetches the replied-to event for a relation. No thumbnails (no bot
   sends any).
 * `private`: encrypted 1:1 chats the bot creates (`create_private_dm`,
-  `PREFERRED_ROOM_VERSIONS`), fresh checks asked of the server
-  (`is_private_dm`, `is_joined_now`, and `is_private_chat_of_member`:
-  joined to the main room and the chat still just the bot and them).
+  `PREFERRED_ROOM_VERSIONS`; bots open them through the register below), fresh checks asked
+  of the server (`is_private_dm`, `is_joined_now`, `is_private_chat_of_member`: the
+  register's and the verdict's own, no bot calls them), and `membership_now(room, user)`
+  (`Joined`, `NotJoined`, `Unknown`): the way to ask "is X in that room now" when something
+  follows from the answer (`Unknown` is no "no").
   One definition of a private chat (`judge_state`: the bot and the user joined,
   nobody else joined, invited or knocking, the join rule `invite`, encrypted)
   and one verdict a bot holds on it (`bot.privacy()`, a `Verdicts`, shared with
@@ -501,7 +533,23 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
       Privacy::Unknown => return Outcome::RetryIn(private::ASK_AGAIN),
   }
   ```
-* `persist`: a bot's JSON state (`JsonFile`: change and save under one lock) and the one atomic write (temporary file, fsync, rename) every file goes through.
+* `persist`: a bot's JSON state and the one atomic write (temporary file, fsync, rename)
+  every file goes through (`write_blocking`; the outbox's JSON store, `JsonLedger`,
+  settings, the status file and the heartbeat too).
+
+  ```rust
+  // path and format as the bot always had them; a damaged file stops the start (`Fail`) or is
+  // put aside as `<name>.corrupt-<unix>` and the bot starts empty (`Quarantine`)
+  let state: JsonFile<State> = JsonFile::open(store.join("state.json"), IfDamaged::Quarantine).await?;
+  let next = state.read(|s| s.next_id);
+  state.change(|s| s.next_id += 1).await.map_err(NotSaved::into_error)?;  // saved under the lock
+  ```
+
+  `f` in `change` does not wait (no network inside); what may have changed meanwhile is
+  checked again inside it. A failed save keeps the change in memory and says so
+  (`NotSaved::logged`). cleaning-bot and plenum-bot keep their own state types and write
+  them with `save_json_atomic` (their state is not rewritten). What stays in the bot: its
+  state types and what they mean.
 * `clock` / `schedule` (feature `schedule`): see above.
 * `retry`: `Backoff` with optional jitter.
 * `session`: build a client for secondary accounts.
@@ -561,7 +609,8 @@ let lang = web::lang::pick(&headers, query.as_deref(), web::lang::Lang::De);
 
 ## SQLite stores (`sqlite`; the feature `sqlite` adds the outbox's SQLite store)
 
-A bot's own database (kummerkasten-bot, schnaeppchenjaeger-bot): one
+A bot's own database (email-bot, geoguessr-bot, kummerkasten-bot, quiz-bot, radar-bot,
+schnaeppchenjaeger-bot, translate-bot; no bot opens or migrates one itself): one
 connection behind a mutex, used from `spawn_blocking`, and numbered
 migrations applied once each, in order, every one in its own transaction.
 
