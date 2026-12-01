@@ -148,6 +148,7 @@ Broadcasting bots post to `bot.broadcast_rooms()`: joined rooms allowed by
 | --- | --- |
 | `matrix.cleartext_mentions` | Default `true`: a message's `m.mentions` (when they name someone or `@room`) also go into the cleartext of its encrypted event, so mention push rules fire. Every server in the room then learns who is mentioned. `false`: nowhere. |
 | `matrix.cleartext_mentions_except` | Room IDs where that copy is off even with `cleartext_mentions = true`. Default `[]`. |
+| `matrix.working_reaction` | Default `true`: 👀 on someone's message while a long job for it runs (`working`, below); `false`: only the job runs. Read only by bots that have such jobs (cleaning-bot, schnaeppchenjaeger-bot). |
 | `matrix.access_token`, `matrix.recovery_key` | May instead be set via `MATRIX_ACCESS_TOKEN` / `MATRIX_RECOVERY_KEY`. |
 | `matrix.recovery_key` | Optional passphrase. With it the bot keeps its cross-signing identity in its account's secret storage (with a room key backup) and takes it back when it starts from an empty store, so a lost store does not leave the account with an identity nobody holds (`recovery`). A lost store needs a new device ID: clients refuse new keys under an ID they know. `tests/recovery_homeserver.rs` runs this against a real homeserver (ignored by default). |
 | `security.allowed_inviters` | **Required.** `"all"` or a list of user IDs; `[]` allows nobody. Omitted = the bot refuses to start. |
