@@ -18,11 +18,11 @@ New modules (features in brackets; everything else is always built):
 | `supervise` | background loops: an ending/failing/panicking loop ends the bot (Docker restarts it); `Alive::tick` for hangs, `ok`/`failed` for loops that fail every round | plain `tokio::spawn`, email's `spawn_task` |
 | `heartbeat` (extended) | withheld while a loop is unhealthy; `<file>.reason` names it, the house-infra healthcheck prints it | sync-only liveness |
 | `events` (removed 2026-11-29: `Bot::start` makes an empty store's first sync, `dispatch`) | `is_replayed`: history from the first sync of an empty store is not a command | old commands run again after a store restore |
-| `send` (extended) | `txn_for(key)` stable transaction IDs, `send_until(deadline)` | ten-plus ad-hoc transaction-ID formats, 4 attempts and lost |
+| `send` (extended) | `txn_for(key)` stable transaction IDs, `send_until(deadline)` (since 2026-12 only `Retry::until`) | ten-plus ad-hoc transaction-ID formats, 4 attempts and lost |
 | `media` | files/images encrypted in encrypted rooms, uploads retried, re-checked before the send | plaintext uploads in email, geoguessr, quiz |
-| `persist` (extended) | unique temp file, flush + fsync, `load_json_or_quarantine` | a race and silent truncation |
+| `persist` (extended) | unique temp file, flush + fsync, `load_json_or_quarantine` (removed 2026-12: `JsonFile` with `IfDamaged::Quarantine`) | a race and silent truncation |
 | `config` (extended) | unknown keys named (warning; refused with `MXBOT_STRICT_CONFIG`) | silent typos |
-| `retry` (extended) | `Backoff::delay_for(attempt)` | hand-rolled formulas |
+| `retry` (extended) | `Backoff::delay_for(attempt)` (removed 2026-12, no user) | hand-rolled formulas |
 | `clock` [schedule] | one zone (config, `$TZ`, Berlin) and one DST rule | naive local sleeps in calendar and radar |
 | `schedule` [schedule] | rules, per-period slots, a ledger (reads the old files), a runner (at-most-once / at-least-once explicit), `post` with stable IDs | seven scheduler designs |
 | `web` [web] | forward-auth identity (secret ≥ 32 bytes, constant-time, fail-closed groups, one login rule), website language pick and text tables | three drifted copies |
