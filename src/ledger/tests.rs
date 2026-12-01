@@ -611,6 +611,11 @@ async fn a_sources_messages_in_the_outbox_are_edited_and_taken_away_by_rows_of_t
     outbox.reconcile().await.unwrap();
     let ledger = Ledger::new("tg", FromOutbox(outbox.clone()));
     assert_eq!(ledger.queue_removal("tg:5", Some("gone")).await.unwrap(), 2);
+    assert!(
+        ledger.messages("tg:5").await.unwrap().is_empty(),
+        "taken away"
+    );
+    assert_eq!(ledger.queue_edits("tg:5", "101", edited).await.unwrap(), 0);
     let before = server.sent().await.len();
     b_away.set(false);
     outbox.deliver(&bot.client).await.unwrap();

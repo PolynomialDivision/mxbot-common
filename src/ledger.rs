@@ -402,13 +402,25 @@ pub fn edit_key(source: &str, part: &str, revision: &str, room: &RoomId) -> Stri
 /// whose source changes after it was posted).
 impl<O: outbox::Store> Ledger<FromOutbox<O>> {
     /// The rows of the messages made of `source` that are or may yet be in their rooms (sent,
-    /// or still to go), oldest first.
+    /// or still to go, and not taken away), oldest first.
     pub async fn messages(&self, source: &str) -> Result<Vec<outbox::Row>> {
         let (inner, source) = (Arc::clone(&self.inner), source.to_owned());
         tokio::task::spawn_blocking(move || {
-            inner
+            let taken_away: std::collections::HashSet<String> = inner
                 .store
-                .rows_of(&source, &[State::Pending, State::Sending, State::Sent])
+                .0
+                .store()
+                .rows(&[State::Pending, State::Sending, State::Sent])?
+                .into_iter()
+                .filter(|row| row.event_type == outbox::REDACTION)
+                .filter_map(|row| row.of)
+                .collect();
+            Ok(inner
+                .store
+                .rows_of(&source, &[State::Pending, State::Sending, State::Sent])?
+                .into_iter()
+                .filter(|row| !taken_away.contains(&row.key))
+                .collect())
         })
         .await?
     }
