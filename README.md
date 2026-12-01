@@ -376,6 +376,25 @@ let event = ledger.send_anew(&room, &source, "", &message).await?;
 same inside a transaction of the bot's. They are kept as long as the outbox keeps sent rows
 (`Policy::keep_sent`).
 
+Over the outbox, a source that changes long after it was posted (a mirror) has its messages
+edited and taken away by outbox rows of their own: kept on disk, sent once the message is out
+(behind it in its room), while the homeserver is away and after a restart, each once:
+
+```rust
+let ledger = Ledger::new("mirror", ledger::FromOutbox(outbox.clone()));
+// the source's revision 1733000000: each message edited to what the closure says for its part
+// and room (None: left alone), notifying nobody; the same revision again queues nothing
+ledger.queue_edits(&source, "1733000000", |part, _room| (part == "text").then(|| message.clone())).await?;
+ledger.edits_queued(&source, "1733000000").await?;    // true: nothing to download again
+// the source is gone: a message not tried yet is never sent, the others are redacted
+ledger.queue_removal(&source, None).await?;
+ledger.messages(&source).await?;                      // their rows: sent or still to go
+```
+
+An edit or a redaction is not a message of the source (`entries` leaves them out). Edits of
+a file message carry the file again (the outbox uploads it, the edit's `m.new_content` points
+at it).
+
 ## Scheduled posts (feature `schedule`)
 
 `clock::Zone` is a bot's time zone (`timezone` from its config, else `TZ`,
@@ -711,6 +730,12 @@ if outbox.group_done("notice:7").await? { outbox.remove_group("notice:7").await?
   wait for its room's rows nor they for it; it is tried again after any failure, a refusal
   too, as long as the policy lets it, and is cancelled when the server says the event is not
   there.
+* A row about another row of its room (`Outgoing::edit_of(key, &room, of_key, &message,
+  notify)`, `Outgoing::redaction_of(key, &room, of_key, reason)`): aimed at that row's event
+  when it goes out (at once when queued after it went out, so the row on disk is whole). An
+  edit goes in the room's order, behind that row; a redaction waits for that row's event
+  without counting a try. Not needed (cancelled) when that row never went out. The JSON and
+  memory stores keep them; the SQLite store refuses them (no column yet).
 * Stores: `json::JsonStore` (a file), `sqlite::SqliteStore` (a table of the bot's database),
   `memory::MemoryStore` (nothing on disk; lost with a restart).
 * A follow-up (`Outgoing::follow_up`): `Sender::after_send` right after the send, before the

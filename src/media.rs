@@ -19,8 +19,8 @@ use matrix_sdk::{
         events::room::{
             message::{
                 AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
-                ImageMessageEventContent, MessageType, RoomMessageEventContent, VideoInfo,
-                VideoMessageEventContent,
+                FormattedBody, ImageMessageEventContent, MessageType, RoomMessageEventContent,
+                VideoInfo, VideoMessageEventContent,
             },
             ImageInfo, MediaSource,
         },
@@ -49,6 +49,8 @@ pub struct Attachment {
     mime: Mime,
     data: Vec<u8>,
     caption: Option<String>,
+    /// The caption as HTML ([`Attachment::caption_html`]).
+    caption_html: Option<String>,
     dimensions: Option<(u32, u32)>,
     playable: bool,
     plain: OnceCell<MediaSource>,
@@ -62,6 +64,7 @@ impl Attachment {
             mime,
             data,
             caption: None,
+            caption_html: None,
             dimensions: None,
             playable: false,
             plain: OnceCell::new(),
@@ -73,6 +76,15 @@ impl Attachment {
     /// file name (MSC2530); without a caption, `body` is the file name.
     pub fn caption(mut self, caption: impl Into<String>) -> Self {
         self.caption = Some(caption.into());
+        self.caption_html = None;
+        self
+    }
+
+    /// A formatted caption: `plain` as the body, `html` (made and escaped by the bot) as its
+    /// `formatted_body` (MSC2530); the file name as `filename`.
+    pub fn caption_html(mut self, plain: impl Into<String>, html: impl Into<String>) -> Self {
+        self.caption = Some(plain.into());
+        self.caption_html = Some(html.into());
         self
     }
 
@@ -176,6 +188,10 @@ impl Attachment {
             Some(caption) => (caption.clone(), Some(self.file_name.clone())),
             None => (self.file_name.clone(), None),
         };
+        let formatted = match (&self.caption, &self.caption_html) {
+            (Some(_), Some(html)) => Some(FormattedBody::html(html.clone())),
+            _ => None,
+        };
         let mimetype = Some(self.mime.to_string());
         let size = known(self.data.len() as u64);
         let msgtype = if self.mime.type_() == mime::IMAGE {
@@ -187,6 +203,7 @@ impl Attachment {
             info.height = known(height.into());
             let mut content = ImageMessageEventContent::new(body, source);
             content.filename = filename;
+            content.formatted = formatted;
             content.info = Some(Box::new(info));
             MessageType::Image(content)
         } else if self.playable && self.mime.type_() == mime::AUDIO {
@@ -195,6 +212,7 @@ impl Attachment {
             info.size = size;
             let mut content = AudioMessageEventContent::new(body, source);
             content.filename = filename;
+            content.formatted = formatted;
             content.info = Some(Box::new(info));
             MessageType::Audio(content)
         } else if self.playable && self.mime.type_() == mime::VIDEO {
@@ -206,6 +224,7 @@ impl Attachment {
             info.height = known(height.into());
             let mut content = VideoMessageEventContent::new(body, source);
             content.filename = filename;
+            content.formatted = formatted;
             content.info = Some(Box::new(info));
             MessageType::Video(content)
         } else {
@@ -214,6 +233,7 @@ impl Attachment {
             info.size = size;
             let mut content = FileMessageEventContent::new(body, source);
             content.filename = filename;
+            content.formatted = formatted;
             content.info = Some(Box::new(info));
             MessageType::File(content)
         };
@@ -288,6 +308,48 @@ mod tests {
                 "info": { "mimetype": "image/png", "size": 2048, "w": 800, "h": 600 }
             })
         );
+    }
+
+    #[test]
+    fn a_formatted_caption_is_the_body_and_the_formatted_body_of_any_file() {
+        let video = Attachment::new("clip.mp4", "video/mp4".parse().unwrap(), vec![1; 4])
+            .caption_html("Look here", "<strong>Look</strong> here")
+            .playable();
+        assert_eq!(
+            json_of(&video.content(plain())),
+            json!({
+                "msgtype": "m.video",
+                "body": "Look here",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "<strong>Look</strong> here",
+                "filename": "clip.mp4",
+                "url": "mxc://house.org/abc",
+                "info": { "mimetype": "video/mp4", "size": 4 }
+            })
+        );
+        for (name, mime) in [("a.png", mime::IMAGE_PNG), ("a.pdf", mime::APPLICATION_PDF)] {
+            let content = json_of(
+                &Attachment::new(name, mime, vec![1])
+                    .caption_html("x", "<em>x</em>")
+                    .playable()
+                    .content(plain()),
+            );
+            assert_eq!(content["formatted_body"], "<em>x</em>", "{name}");
+        }
+        let audio = Attachment::new("a.ogg", "audio/ogg".parse().unwrap(), vec![1])
+            .caption_html("x", "<em>x</em>")
+            .playable();
+        assert_eq!(
+            json_of(&audio.content(plain()))["formatted_body"],
+            "<em>x</em>"
+        );
+        // a plain caption after it is plain
+        let plain_again = Attachment::new("a.png", mime::IMAGE_PNG, vec![1])
+            .caption_html("x", "<em>x</em>")
+            .caption("y");
+        assert!(json_of(&plain_again.content(plain()))
+            .get("formatted_body")
+            .is_none());
     }
 
     #[test]

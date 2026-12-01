@@ -18,6 +18,10 @@
 //!   [`Ledger::send_anew`]. Outbox rows of
 //!   derived messages: [`Ledger::post`], [`Ledger::later`] (key `"{source}:{part}:{room}"`,
 //!   grouped by the source).
+//! * Over the outbox ([`FromOutbox`]) a source's messages can also be edited and taken away
+//!   by rows of their own ([`Ledger::queue_edits`], [`Ledger::queue_removal`]): kept on disk,
+//!   sent in the room's order once the message is out, tried while the homeserver is away and
+//!   after a restart. For a bot whose source changes long after it was posted (a mirror).
 //! * The ledger sends nothing itself. Posts go through the bot's port or outbox; an edit of the
 //!   derived messages goes through [`crate::live`] ([`Ledger::edit`]: the ledger says where they
 //!   are, [`crate::live::Live::edit_to`] edits them, in order and not where the text is the
@@ -366,13 +370,145 @@ pub struct FromOutbox<O: outbox::Store>(pub Outbox<O>);
 
 impl<O: outbox::Store> FromOutbox<O> {
     fn sent(&self, source: &str) -> Result<Vec<outbox::Row>> {
+        self.rows_of(source, &[State::Sent])
+    }
+
+    /// The rows in `states` of the messages made of `source` (not the edits and redactions of
+    /// them).
+    fn rows_of(&self, source: &str, states: &[State]) -> Result<Vec<outbox::Row>> {
         Ok(self
             .0
             .store()
-            .rows(&[State::Sent])?
+            .rows(states)?
             .into_iter()
-            .filter(|row| of_source(&row.key, row.group.as_deref(), source))
+            .filter(|row| of_source(&row.key, row.group.as_deref(), source) && is_message(row))
             .collect())
+    }
+}
+
+/// A row that posts a message of its own: not an edit or a redaction of another.
+fn is_message(row: &outbox::Row) -> bool {
+    row.of.is_none() && row.event_type != outbox::REDACTION
+}
+
+/// The key of the edit of the message made from `source` as `part` in `room`, as its
+/// revision `revision` ([`Ledger::queue_edits`]).
+pub fn edit_key(source: &str, part: &str, revision: &str, room: &RoomId) -> String {
+    row_key(source, &format!("{part}/edit/{revision}"), room)
+}
+
+/// The messages of a source in the outbox, edited and taken away by rows of their own, which
+/// wait for the server as posts do and survive a restart (the edits and deletions of a mirror,
+/// whose source changes after it was posted).
+impl<O: outbox::Store> Ledger<FromOutbox<O>> {
+    /// The rows of the messages made of `source` that are or may yet be in their rooms (sent,
+    /// or still to go), oldest first.
+    pub async fn messages(&self, source: &str) -> Result<Vec<outbox::Row>> {
+        let (inner, source) = (Arc::clone(&self.inner), source.to_owned());
+        tokio::task::spawn_blocking(move || {
+            inner
+                .store
+                .rows_of(&source, &[State::Pending, State::Sending, State::Sent])
+        })
+        .await?
+    }
+
+    /// Whether `source` has messages and an edit to its revision `revision` is queued (or was
+    /// sent) for each of them.
+    pub async fn edits_queued(&self, source: &str, revision: &str) -> Result<bool> {
+        let messages = self.messages(source).await?;
+        if messages.is_empty() {
+            return Ok(false);
+        }
+        let keys: std::collections::HashSet<String> = self
+            .inner
+            .store
+            .0
+            .rows()
+            .await?
+            .into_iter()
+            .map(|row| row.key)
+            .collect();
+        Ok(messages.iter().all(|row| {
+            let part = part_of(&row.key, source, &row.room);
+            keys.contains(&edit_key(source, &part, revision, &row.room))
+        }))
+    }
+
+    /// Edit each message of `source` to what `view` says for its part and room (`None`: it
+    /// stays as it is), as the source's revision `revision`: one outbox row per message
+    /// ([`Outgoing::edit_of`], keyed [`edit_key`], in the group `source`, a transaction ID from
+    /// the ledger), behind the message in its room and aimed at its event, notifying nobody. A
+    /// revision queued before is not queued again. How many were queued.
+    pub async fn queue_edits(
+        &self,
+        source: &str,
+        revision: &str,
+        view: impl Fn(&str, &RoomId) -> Option<Message>,
+    ) -> Result<usize> {
+        let outbox = &self.inner.store.0;
+        let mut queued = 0;
+        for row in self.messages(source).await? {
+            let part = part_of(&row.key, source, &row.room);
+            let Some(message) = view(&part, &row.room) else {
+                continue;
+            };
+            let key = edit_key(source, &part, revision, &row.room);
+            let edit = Outgoing::edit_of(
+                key,
+                &row.room,
+                row.key.clone(),
+                &message,
+                crate::format::Notify::Nobody,
+            )
+            .group(source)
+            .send_key(&self.send_key(source, &format!("{part}/edit/{revision}")));
+            if outbox.enqueue(edit).await? {
+                queued += 1;
+            }
+        }
+        Ok(queued)
+    }
+
+    /// Take away every message of `source`, with `reason`: one not tried yet is not sent at all
+    /// (cancelled, and its edits that wait with it); one that is or may be in its room gets a
+    /// redaction row ([`Outgoing::redaction_of`], aimed at its event once it has one, tried
+    /// until it is gone). How many messages were taken away or will be.
+    pub async fn queue_removal(&self, source: &str, reason: Option<&str>) -> Result<usize> {
+        let outbox = &self.inner.store.0;
+        let all = outbox.rows().await?;
+        let of_it: Vec<&outbox::Row> = all
+            .iter()
+            .filter(|row| of_source(&row.key, row.group.as_deref(), source))
+            .collect();
+        let mut removed = 0;
+        for row in &of_it {
+            if row.state.is_open() && row.of.is_some() && row.event_type != outbox::REDACTION {
+                // an edit that waits: not needed any more (one on its way goes, harmless)
+                outbox.cancel(&row.key).await?;
+            }
+        }
+        for row in of_it.into_iter().filter(|row| is_message(row)) {
+            if !matches!(row.state, State::Pending | State::Sending | State::Sent) {
+                continue;
+            }
+            if outbox.cancel(&row.key).await? == outbox::Change::Made {
+                removed += 1;
+                continue;
+            }
+            let part = part_of(&row.key, source, &row.room);
+            let redaction = Outgoing::redaction_of(
+                row_key(source, &format!("{part}/redaction"), &row.room),
+                &row.room,
+                row.key.clone(),
+                reason,
+            )
+            .group(source)
+            .send_key(&self.send_key(source, &format!("{part}/redaction")));
+            outbox.enqueue(redaction).await?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 }
 

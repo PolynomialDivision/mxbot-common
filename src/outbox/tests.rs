@@ -1046,3 +1046,261 @@ async fn the_memory_store_is_an_outbox_like_the_others() {
     assert_eq!(s.fake.seen()[0].1, s.fake.seen()[1].1, "one transaction ID");
     assert_eq!(outbox.rows().await.unwrap()[0].state, State::Sent);
 }
+
+// ── Rows about another row: edits and redactions of what it posted ─────────────
+
+fn edit_of(key: &str, room: &str, of: &str, body: &str) -> Outgoing {
+    Outgoing::edit_of(
+        key,
+        &RoomId::parse(room).unwrap(),
+        of,
+        &text(body),
+        crate::format::Notify::Nobody,
+    )
+}
+
+fn redaction_of(key: &str, room: &str, of: &str) -> Outgoing {
+    Outgoing::redaction_of(key, &RoomId::parse(room).unwrap(), of, Some("gone"))
+}
+
+/// The row `key` as it is in the JSON file.
+fn on_disk(s: &Setup, key: &str) -> Value {
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(s.path()).unwrap()).unwrap();
+    file["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == key)
+        .cloned()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_edit_of_a_row_goes_behind_it_aimed_at_its_event_also_after_a_restart() {
+    let s = setup(Duration::from_millis(300)).await;
+    s.fake.down_rooms.lock().unwrap().push(A.to_owned());
+    let outbox = s.outbox();
+    outbox.enqueue(out("post", A, "hello")).await.unwrap();
+    assert_eq!(outbox.deliver(&s.client).await.unwrap().waiting, 1);
+    // the edit comes while the post still waits: it waits behind it, not aimed yet
+    assert!(outbox
+        .enqueue(edit_of("post:edit:1", A, "post", "hello again"))
+        .await
+        .unwrap());
+    assert!(!outbox
+        .enqueue(edit_of("post:edit:1", A, "post", "hello again"))
+        .await
+        .unwrap());
+    let row = on_disk(&s, "post:edit:1");
+    assert_eq!(row["of"], "post");
+    assert_eq!(
+        row["content"]["m.relates_to"]["event_id"],
+        "$unaimed:localhost"
+    );
+    assert!(
+        on_disk(&s, "post").get("of").is_none(),
+        "a plain row as before"
+    );
+    assert_eq!(outbox.deliver(&s.client).await.unwrap().waiting, 2);
+    drop(outbox);
+
+    // a restart, the room is back
+    let again = s.outbox();
+    again.reconcile().await.unwrap();
+    s.fake.down_rooms.lock().unwrap().clear();
+    let round = again.deliver(&s.client).await.unwrap();
+    assert_eq!(round.sent.len(), 2);
+    let seen = s.fake.seen();
+    let post = format!("$ev-{}", seen[0].1);
+    let (_, edit_txn, edit) = seen.last().unwrap().clone();
+    assert_eq!(seen[0].2["body"], "hello");
+    assert_eq!(edit["body"], "* hello again");
+    assert_eq!(edit["m.new_content"]["body"], "hello again");
+    assert_eq!(
+        edit["m.relates_to"],
+        json!({ "rel_type": "m.replace", "event_id": post })
+    );
+    assert_eq!(edit["m.mentions"], json!({}));
+    assert_eq!(edit["m.new_content"]["m.mentions"], json!({}));
+    assert_eq!(
+        round.sent[1].0.txn.as_str(),
+        edit_txn,
+        "with the transaction ID it was queued with"
+    );
+
+    // queued after the post went out: aimed at once, so the file holds a whole edit
+    again
+        .enqueue(edit_of("post:edit:2", A, "post", "hello at last"))
+        .await
+        .unwrap();
+    assert_eq!(
+        on_disk(&s, "post:edit:2")["content"]["m.relates_to"]["event_id"],
+        post.as_str()
+    );
+    again.deliver(&s.client).await.unwrap();
+    let last = s.fake.seen().last().unwrap().2.clone();
+    assert_eq!(last["m.relates_to"]["event_id"], post.as_str());
+    assert_eq!(last["m.new_content"]["body"], "hello at last");
+    assert!(again.deliver(&s.client).await.unwrap().sent.is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_or_a_redaction_of_a_row_that_never_went_out_is_not_needed() {
+    let s = setup(Duration::from_secs(5)).await;
+    *s.fake.refuse.lock().unwrap() = Some("doomed".to_owned());
+    let outbox = s.outbox();
+    outbox.enqueue(out("doomed", A, "doomed")).await.unwrap();
+    outbox
+        .enqueue(edit_of("doomed:edit", A, "doomed", "fine"))
+        .await
+        .unwrap();
+    outbox
+        .enqueue(redaction_of("doomed:redaction", A, "doomed"))
+        .await
+        .unwrap();
+    outbox.enqueue(out("cancelled", B, "never")).await.unwrap();
+    outbox.cancel("cancelled").await.unwrap();
+    outbox
+        .enqueue(edit_of("cancelled:edit", B, "cancelled", "never either"))
+        .await
+        .unwrap();
+    outbox
+        .enqueue(edit_of("nothing:edit", B, "no such row", "nothing"))
+        .await
+        .unwrap();
+    let round = outbox.deliver(&s.client).await.unwrap();
+    assert_eq!(round.failed.len(), 1, "the post that was refused");
+    let mut cancelled: Vec<String> = round.cancelled.iter().map(|r| r.key.clone()).collect();
+    cancelled.sort();
+    assert_eq!(
+        cancelled,
+        [
+            "cancelled:edit",
+            "doomed:edit",
+            "doomed:redaction",
+            "nothing:edit"
+        ]
+    );
+    assert_eq!(
+        s.fake.bodies(),
+        ["doomed"],
+        "only the refused post was tried"
+    );
+}
+
+#[tokio::test]
+async fn a_redaction_of_a_row_waits_for_its_event_without_counting_tries() {
+    let s = setup(Duration::from_millis(300)).await;
+    let redactions = Redactions::default();
+    Mock::given(matchers::method("PUT"))
+        .and(matchers::path_regex(r"/redact/"))
+        .respond_with(redactions.clone())
+        .mount(s.server.server())
+        .await;
+    s.fake.down_rooms.lock().unwrap().push(A.to_owned());
+    let outbox =
+        Outbox::new("test outbox", JsonStore::open(s.path()).unwrap()).with_policy(Policy {
+            max_attempts: Some(3),
+            room_wait: Duration::ZERO,
+            ..fast()
+        });
+    outbox.enqueue(out("post", A, "hello")).await.unwrap();
+    outbox
+        .enqueue(redaction_of("post:redaction", A, "post"))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(outbox.deliver(&s.client).await.unwrap().waiting, 2);
+    }
+    assert!(redactions.seen.lock().unwrap().is_empty());
+    let row = on_disk(&s, "post:redaction");
+    assert_eq!(row["attempts"], 0, "waiting for the event is not a try");
+    assert_eq!(row["state"], "pending");
+    assert!(row["content"].get("redacts").is_none());
+
+    s.fake.down_rooms.lock().unwrap().clear();
+    let round = outbox.deliver(&s.client).await.unwrap();
+    assert_eq!(round.sent.len(), 2);
+    let post = format!("$ev-{}", s.fake.seen().last().unwrap().1);
+    let seen = redactions.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1, post, "the post's event");
+    assert_eq!(seen[0].2, round.sent[1].0.txn.as_str());
+    assert_eq!(seen[0].3, "gone");
+}
+
+#[tokio::test]
+async fn an_edit_to_a_file_has_the_upload_in_its_new_content_too() {
+    let s = setup(Duration::from_secs(5)).await;
+    s.server
+        .mock_authenticated_media_config()
+        .ok_default()
+        .mount()
+        .await;
+    s.server
+        .mock_upload()
+        .ok(mxc_uri!("mxc://example.org/new"))
+        .mount()
+        .await;
+    let outbox = s.outbox();
+    let picture = |caption: &str| {
+        Message::file(Arc::new(
+            Attachment::new("photo.jpg", mime::IMAGE_JPEG, b"jpeg".to_vec())
+                .caption_html(caption, format!("<em>{caption}</em>")),
+        ))
+    };
+    outbox
+        .enqueue(Outgoing::new(
+            "post",
+            room_id!("!a:example.org"),
+            &picture("old"),
+        ))
+        .await
+        .unwrap();
+    outbox.deliver(&s.client).await.unwrap();
+    outbox
+        .enqueue(Outgoing::edit_of(
+            "post:edit",
+            room_id!("!a:example.org"),
+            "post",
+            &picture("new"),
+            crate::format::Notify::Nobody,
+        ))
+        .await
+        .unwrap();
+    outbox.deliver(&s.client).await.unwrap();
+    let seen = s.fake.seen();
+    let edit = &seen[1].2;
+    assert_eq!(edit["url"], "mxc://example.org/new");
+    assert_eq!(edit["m.new_content"]["url"], "mxc://example.org/new");
+    assert_eq!(edit["m.new_content"]["msgtype"], "m.image");
+    assert_eq!(edit["m.new_content"]["body"], "new");
+    assert_eq!(edit["m.new_content"]["formatted_body"], "<em>new</em>");
+    assert_eq!(edit["m.new_content"]["filename"], "photo.jpg");
+    assert_eq!(
+        edit["m.relates_to"]["event_id"],
+        format!("$ev-{}", seen[0].1).as_str()
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn the_sqlite_store_refuses_a_row_about_another_row() {
+    use super::sqlite::{self, SqliteStore};
+    static MIGRATIONS: &crate::sqlite::Migrations = &[(1, sqlite::SCHEMA)];
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::sqlite::Db::open(
+        &dir.path().join("bot.sqlite3"),
+        MIGRATIONS,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let outbox = Outbox::new("test outbox", SqliteStore(db.clone()));
+    assert!(outbox.enqueue(edit_of("e", A, "post", "x")).await.is_err());
+    assert!(outbox.enqueue(redaction_of("r", A, "post")).await.is_err());
+    assert!(db
+        .with(|c| sqlite::enqueue(c, &edit_of("e", A, "post", "x")))
+        .is_err());
+    assert!(outbox.rows().await.unwrap().is_empty());
+}

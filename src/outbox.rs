@@ -35,6 +35,12 @@
 //!   it, nor do they or the ones after it wait for it. It is tried again after any failure,
 //!   a refusal too (the bot's power may be fixed later), as long as the policy lets it, and
 //!   is done (cancelled) when the server says the event is not there.
+//! * A row may be about another row of the same room ([`Outgoing::edit_of`],
+//!   [`Outgoing::redaction_of`]): an edit or a redaction of the message that row posted. It is
+//!   aimed at that row's event when it goes out (at once when queued after it went out). An
+//!   edit goes in the room's order, so after that row; a redaction waits for that row's event
+//!   without counting a try. Either is not needed when that row never went out. Kept in the
+//!   JSON and the memory store; the SQLite store refuses them (no column for it).
 //! * The backlog and the age of the oldest waiting row are in the status file
 //!   ([`crate::status::queue`]).
 //!
@@ -132,6 +138,51 @@ impl State {
 /// The event type of a redaction's row ([`Outgoing::redaction`]).
 pub const REDACTION: &str = "m.room.redaction";
 
+/// The event an edit of another row names until it is aimed at that row's event
+/// ([`Outgoing::edit_of`]).
+const UNAIMED: &str = "$unaimed:localhost";
+
+/// The content of a row of `event_type` aimed at `event`: an edit's relation, a redaction's
+/// `redacts`.
+fn aim(event_type: &str, content: &mut Value, event: &EventId) {
+    if event_type == REDACTION {
+        content["redacts"] = Value::from(event.as_str());
+    } else {
+        content["m.relates_to"]["event_id"] = Value::from(event.as_str());
+    }
+}
+
+/// Where the row an edit or a redaction is about ([`Row::of`]) is.
+enum Target {
+    /// It went out as this event.
+    Event(OwnedEventId),
+    /// It is still to go out.
+    Waits,
+    /// It never went out (failed, cancelled), or there is no such row (any more).
+    Gone,
+}
+
+/// [`Target`] of the row keyed `of` among `rows`.
+fn target_in(rows: Vec<Row>, of: &str) -> Target {
+    match rows.into_iter().find(|row| row.key == of) {
+        Some(row) if row.state.is_open() => Target::Waits,
+        Some(Row {
+            state: State::Sent,
+            event_id: Some(event),
+            ..
+        }) => Target::Event(event),
+        _ => Target::Gone,
+    }
+}
+
+const ALL_STATES: [State; 5] = [
+    State::Pending,
+    State::Sending,
+    State::Sent,
+    State::Failed,
+    State::Cancelled,
+];
+
 /// A file a row sends: its bytes are `<files>/<sha256>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredFile {
@@ -184,6 +235,10 @@ pub struct Row {
     /// That step is done.
     #[serde(default)]
     pub acked: bool,
+    /// The key of the row whose event this one edits or takes away ([`Outgoing::edit_of`],
+    /// [`Outgoing::redaction_of`]): aimed at that event when it goes out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
 }
 
 impl Row {
@@ -222,6 +277,7 @@ pub struct Outgoing {
     meta: Value,
     group: Option<String>,
     follow_up: bool,
+    of: Option<String>,
 }
 
 impl Outgoing {
@@ -239,6 +295,7 @@ impl Outgoing {
             meta: Value::Null,
             group: None,
             follow_up: false,
+            of: None,
         }
     }
 
@@ -255,6 +312,7 @@ impl Outgoing {
             meta: Value::Null,
             group: None,
             follow_up: false,
+            of: None,
         }
     }
 
@@ -281,6 +339,53 @@ impl Outgoing {
             meta: Value::Null,
             group: None,
             follow_up: false,
+            of: None,
+        }
+    }
+
+    /// An edit of the message the row `of` (in this outbox and room) posted, to `message`
+    /// (without relation; a file is uploaded when it goes, as for a post), notifying as
+    /// `notify` says. It goes in its room's order, so behind that row; then it is aimed at the
+    /// row's event. Not needed (cancelled) when that row never went out (failed, cancelled,
+    /// gone). Queued after that row went out, it is aimed at once, so the row on disk is a
+    /// complete edit.
+    pub fn edit_of(
+        key: impl Into<String>,
+        room: &RoomId,
+        of: impl Into<String>,
+        message: &Message,
+        notify: crate::format::Notify,
+    ) -> Self {
+        let unaimed = OwnedEventId::try_from(UNAIMED).expect("a valid event ID");
+        let mut edit = Self::new(key, room, &message.clone().edit(&unaimed, notify));
+        edit.of = Some(of.into());
+        edit
+    }
+
+    /// Take away the message the row `of` (in this outbox and room) posted, with `reason`: as
+    /// [`Self::redaction`], aimed at that row's event once it has one (until then it waits,
+    /// without counting a try); not needed when that row never went out.
+    pub fn redaction_of(
+        key: impl Into<String>,
+        room: &RoomId,
+        of: impl Into<String>,
+        reason: Option<&str>,
+    ) -> Self {
+        let mut content = serde_json::json!({});
+        if let Some(reason) = reason {
+            content["reason"] = Value::from(reason);
+        }
+        Self {
+            key: key.into(),
+            room: room.to_owned(),
+            event_type: REDACTION.to_owned(),
+            content: Some(content),
+            file: None,
+            txn: TransactionId::new(),
+            meta: Value::Null,
+            group: None,
+            follow_up: false,
+            of: Some(of.into()),
         }
     }
 
@@ -335,6 +440,7 @@ impl Outgoing {
             group: self.group.clone(),
             follow_up: self.follow_up,
             acked: false,
+            of: self.of.clone(),
         }
     }
 }
@@ -616,7 +722,15 @@ impl<S: Store> Outbox<S> {
             Some(file) => Some(self.keep_file(file).await?),
             None => None,
         };
-        let row = outgoing.row(unix_now(), file);
+        let mut row = outgoing.row(unix_now(), file);
+        // about a row that went out already: aimed now, complete on disk
+        if let Some(of) = &row.of {
+            if let Target::Event(event) = self.target(of).await? {
+                if let Some(content) = row.content.as_mut() {
+                    aim(&row.event_type, content, &event);
+                }
+            }
+        }
         let added = self.blocking(move |s| s.insert(row)).await?.is_some();
         if added {
             self.wake.notify_one();
@@ -679,16 +793,14 @@ impl<S: Store> Outbox<S> {
 
     /// All rows (tests, admin views).
     pub async fn rows(&self) -> Result<Vec<Row>> {
-        self.blocking(|s| {
-            s.rows(&[
-                State::Pending,
-                State::Sending,
-                State::Sent,
-                State::Failed,
-                State::Cancelled,
-            ])
-        })
-        .await
+        self.blocking(|s| s.rows(&ALL_STATES)).await
+    }
+
+    /// Where the row keyed `of` is, for a row about it.
+    async fn target(&self, of: &str) -> Result<Target> {
+        let of = of.to_owned();
+        self.blocking(move |s| Ok(target_in(s.rows(&ALL_STATES)?, &of)))
+            .await
     }
 
     /// The waiting row of `with`'s key says what `with` says (its content and `meta`; the
@@ -956,7 +1068,28 @@ impl<S: Store> Outbox<S> {
         round: &mut Round,
     ) -> Result<bool> {
         let standalone = row.event_type == REDACTION;
+        // about another row: aimed at its event now, or waiting for it, or not needed
+        let gone = match row.of.clone() {
+            None => false,
+            Some(of) => match self.target(&of).await? {
+                Target::Event(event) => {
+                    if let Some(content) = row.content.as_mut() {
+                        aim(&row.event_type, content, &event);
+                    }
+                    false
+                }
+                Target::Waits => {
+                    row.state = State::Pending;
+                    row.next_try_at = unix_now() + self.policy.room_wait.as_secs();
+                    row.last_error = Some("waits for the message it is about".to_owned());
+                    self.save(row).await?;
+                    return Ok(true);
+                }
+                Target::Gone => true,
+            },
+        };
         let outcome = match &row.content {
+            _ if gone => Sent::NotNeeded,
             Some(_) if standalone => self.send_redaction(room, &row).await,
             Some(_) => match self.send_row(room, &row, uploads).await {
                 Ok(event_id) => Sent::Event(event_id),
@@ -1232,11 +1365,15 @@ fn room_readiness(room: Option<&Room>) -> Readiness {
     }
 }
 
-/// `content` (rendered without its file) pointing at the uploaded `source`.
+/// `content` (rendered without its file) pointing at the uploaded `source`; an edit's
+/// `m.new_content` too.
 fn with_source(content: &mut Value, source: MediaSource) -> Result<()> {
     let object = content
         .as_object_mut()
         .context("a file's content is not an object")?;
+    if let Some(new) = object.get_mut("m.new_content") {
+        with_source(new, source.clone())?;
+    }
     match source {
         MediaSource::Plain(uri) => {
             object.insert("url".to_owned(), Value::String(uri.to_string()));

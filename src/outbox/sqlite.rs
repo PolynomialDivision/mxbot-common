@@ -51,6 +51,10 @@ pub fn enqueue(conn: &Connection, outgoing: &Outgoing) -> Result<bool> {
 }
 
 fn insert(conn: &Connection, row: &Row) -> Result<Option<u64>> {
+    if row.of.is_some() {
+        // the table has no column for it (yet): a bot that needs it uses the JSON store
+        bail!("an edit or a redaction of another row is not kept in the SQLite outbox");
+    }
     let added = conn.execute(
         "INSERT OR IGNORE INTO mxbot_outbox (dedup_key, room_id, event_type, content, file, txn_id,
              state, attempts, created_at, next_try_at, done_at, event_id, last_error, meta, grp,
@@ -111,6 +115,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         group: r.get(15)?,
         follow_up: r.get(16)?,
         acked: r.get(17)?,
+        of: None,
     })
 }
 

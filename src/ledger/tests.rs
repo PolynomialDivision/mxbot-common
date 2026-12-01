@@ -511,3 +511,143 @@ async fn a_source_whose_message_was_taken_away_gets_a_new_one_and_a_restart_no_s
     assert!(third != first && third != second, "{third}");
     assert_eq!(send().await.unwrap(), third);
 }
+
+#[tokio::test]
+async fn a_sources_messages_in_the_outbox_are_edited_and_taken_away_by_rows_of_their_own() {
+    use crate::testing::{
+        wiremock::{matchers, Mock},
+        Away,
+    };
+    let server = Homeserver::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bot = server
+        .start_bot(&dir.path().join("bot"), &security(""))
+        .await
+        .unwrap();
+    server.join(&bot, room(A)).await;
+    server.join(&bot, room(B)).await;
+    // room B's sends and redactions fail while it is away
+    let b_away = Away::default();
+    b_away.set(true);
+    Mock::given(matchers::method("PUT"))
+        .and(matchers::path_regex(
+            r"/rooms/[^/]*b(%3A|:)example\.org/(send|redact)/",
+        ))
+        .respond_with(b_away.clone())
+        .with_priority(1)
+        .mount(server.server().server())
+        .await;
+    server.accept_sends().await;
+    let path = dir.path().join("outbox.json");
+    let open = || {
+        Outbox::new("test", JsonStore::open(&path).unwrap()).with_policy(outbox::Policy {
+            retry: crate::send::Retry::default().attempts(1),
+            backoff: Duration::ZERO,
+            room_wait: Duration::ZERO,
+            max_attempts: None,
+            ..outbox::Policy::default()
+        })
+    };
+    let outbox = open();
+    let ledger = Ledger::new("tg", FromOutbox(outbox.clone()));
+    for at in [A, B] {
+        outbox
+            .enqueue(ledger.post("tg:5", "text", room(at), &Message::plain("five")))
+            .await
+            .unwrap();
+    }
+    outbox.deliver(&bot.client).await.unwrap();
+    assert_eq!(
+        ledger.messages("tg:5").await.unwrap().len(),
+        2,
+        "sent or tried"
+    );
+    assert!(!ledger.edits_queued("tg:5", "100").await.unwrap());
+
+    let edited = |part: &str, _: &RoomId| (part == "text").then(|| Message::plain("five, edited"));
+    assert_eq!(ledger.queue_edits("tg:5", "100", edited).await.unwrap(), 2);
+    assert_eq!(
+        ledger.queue_edits("tg:5", "100", edited).await.unwrap(),
+        0,
+        "once"
+    );
+    assert!(ledger.edits_queued("tg:5", "100").await.unwrap());
+    assert_eq!(
+        ledger.queue_edits("tg:none", "100", edited).await.unwrap(),
+        0
+    );
+    outbox.deliver(&bot.client).await.unwrap();
+    let sent = server.sent().await;
+    let a_post = sent
+        .iter()
+        .find(|s| s.room == A && s.body() == "five")
+        .map(|s| s.content.clone())
+        .unwrap();
+    let entries = ledger.entries("tg:5").await.unwrap();
+    assert_eq!(entries.len(), 1, "an edit is not a message of its own");
+    let a_event = entries[0].event.clone();
+    let a_edit = sent
+        .iter()
+        .find(|s| s.rel_type() == Some("m.replace"))
+        .unwrap();
+    assert_eq!(a_edit.room, A);
+    assert_eq!(a_edit.relates_to(), Some(a_event.as_str()));
+    assert_eq!(a_edit.content["m.new_content"]["body"], "five, edited");
+    assert_eq!(a_edit.content["m.mentions"], serde_json::json!({}));
+    assert_eq!(a_post["body"], "five");
+
+    // a message not tried yet is never sent when its source goes
+    outbox
+        .enqueue(ledger.post("tg:6", "text", room(A), &Message::plain("six")))
+        .await
+        .unwrap();
+    assert_eq!(ledger.queue_removal("tg:6", None).await.unwrap(), 1);
+
+    // a restart; the source goes: in A the message is taken away, in B the post tried before
+    // goes once B is back, then it is taken away; its edit that waited is not needed
+    drop((outbox, ledger));
+    let outbox = open();
+    outbox.reconcile().await.unwrap();
+    let ledger = Ledger::new("tg", FromOutbox(outbox.clone()));
+    assert_eq!(ledger.queue_removal("tg:5", Some("gone")).await.unwrap(), 2);
+    let before = server.sent().await.len();
+    b_away.set(false);
+    outbox.deliver(&bot.client).await.unwrap();
+    outbox.deliver(&bot.client).await.unwrap();
+    let mut after: Vec<(String, String, String)> = server.sent().await[before..]
+        .iter()
+        .map(|s| {
+            (
+                s.room.to_string(),
+                s.event_type.clone(),
+                s.redacts().unwrap_or(s.body()).to_owned(),
+            )
+        })
+        .collect();
+    after.sort(); // the rooms in any order, each room's in its own
+    let b_event = ledger
+        .entries("tg:5")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.room == B)
+        .unwrap()
+        .event;
+    assert_eq!(
+        after,
+        [
+            (
+                A.to_owned(),
+                "m.room.redaction".to_owned(),
+                a_event.to_string()
+            ),
+            (B.to_owned(), "m.room.message".to_owned(), "five".to_owned()),
+            (
+                B.to_owned(),
+                "m.room.redaction".to_owned(),
+                b_event.to_string()
+            ),
+        ]
+    );
+    assert!(server.sent().await.iter().all(|s| s.body() != "six"));
+}
