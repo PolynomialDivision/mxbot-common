@@ -75,6 +75,12 @@ no other handler sees) and `on_undecryptable` (told only; the event comes to its
 it can be read). A handler returns `()` or an `Outcome` (`RetryIn(d)`: hand it over again
 later, kept across a restart).
 
+An edit counts only by the sender of the message it replaces (the spec ignores another's, the
+server refuses none). The pipeline does not know that sender without asking the server, so a
+bot that acts on edits of others' messages checks it: against the sender it kept, or with
+`edit.original(&event)` (`Room::event`: `Original::BySender(original)`, `NotBySender`, or
+`Unsure`, which is `RetryIn(private::ASK_AGAIN)`).
+
 The pipeline does once what every handler did at its top: the room is joined; the bot's own
 events go only to `on_own`; the admin console answers its commands and marks what an admin
 sends in their console chat (`Event::console`: such a command runs as the admin's, whatever

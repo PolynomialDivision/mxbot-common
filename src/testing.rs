@@ -15,7 +15,8 @@
 //! bot's own tests: it keeps what was sent as the events a homeserver would store.
 //!
 //! For a bot's inbound pipeline ([`crate::dispatch`]): [`deliver`] hands events to the bot as
-//! one sync response and waits until its handlers are through, [`deliver_after_gap`] does so
+//! one sync response and waits until its handlers are through ([`Homeserver::deliver`] also
+//! serves them at `/event` afterwards), [`deliver_after_gap`] does so
 //! after a gap; [`events`] makes the events (the SDK's `EventFactory`, sent now), and
 //! [`Homeserver::join`] / [`Homeserver::admin_dm`] put the bot into a room or an admin's direct
 //! chat.
@@ -69,6 +70,8 @@ pub struct Homeserver {
     server: MatrixMockServer,
     /// What [`Homeserver::accept_sends`] made of the bot's sends.
     made: Made,
+    /// What [`Homeserver::deliver`] delivered, by event ID.
+    delivered: Delivered,
 }
 
 impl Homeserver {
@@ -78,7 +81,15 @@ impl Homeserver {
         let homeserver = Self {
             server: MatrixMockServer::new().await,
             made: Made::default(),
+            delivered: Delivered::default(),
         };
+        Mock::given(method("GET"))
+            .and(path_regex(r"/rooms/[^/]+/event/[^/]+$"))
+            .and(homeserver.delivered.clone())
+            .respond_with(homeserver.delivered.clone())
+            .with_priority(DEFAULT_PRIORITY)
+            .mount(homeserver.server.server())
+            .await;
         homeserver
             .default_answer(
                 "GET",
@@ -536,6 +547,32 @@ impl wiremock::Respond for WhatItMade {
     }
 }
 
+/// The events [`Homeserver::deliver`] delivered, served at `/event` as delivered.
+#[derive(Clone, Default)]
+struct Delivered(std::sync::Arc<Mutex<HashMap<String, Value>>>);
+
+impl Delivered {
+    fn event_of(&self, request: &wiremock::Request) -> Option<Value> {
+        let id = urlencoding_decode(request.url.path().rsplit('/').next()?);
+        self.0.lock().expect("mock homeserver").get(&id).cloned()
+    }
+}
+
+impl wiremock::Match for Delivered {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        self.event_of(request).is_some()
+    }
+}
+
+impl wiremock::Respond for Delivered {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        match self.event_of(request) {
+            Some(event) => ResponseTemplate::new(200).set_body_json(event),
+            None => matrix_error(404, "M_NOT_FOUND"),
+        }
+    }
+}
+
 /// A homeserver that is away for a while: while [`Away::set`] says so, every request this
 /// answers gets 503 (`M_UNKNOWN`), as from a homeserver restarting; else an event ID made from
 /// the request's transaction ID (`$ev-<txn>`), as a homeserver answers a transaction it has seen
@@ -596,6 +633,32 @@ impl Homeserver {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": []})))
             .mount(self.server.server())
             .await;
+    }
+
+    /// [`deliver`], and from then on `/event` of each of `events` answers with it, as a
+    /// homeserver serves what it delivered (the original of an edit, the message a command
+    /// answers). A test's own answer for the same event wins.
+    pub async fn deliver(
+        &self,
+        client: &Client,
+        inbound: &crate::dispatch::Inbound,
+        room: &RoomId,
+        events: impl IntoIterator<Item = Raw<AnySyncTimelineEvent>>,
+    ) {
+        let events: Vec<_> = events.into_iter().collect();
+        {
+            let mut delivered = self.delivered.0.lock().expect("mock homeserver");
+            for event in &events {
+                let Ok(mut event) = event.deserialize_as_unchecked::<Value>() else {
+                    continue;
+                };
+                event["room_id"] = Value::from(room.as_str());
+                if let Some(id) = event["event_id"].as_str() {
+                    delivered.insert(id.to_owned(), event.clone());
+                }
+            }
+        }
+        deliver(&self.server, client, inbound, room, events).await;
     }
 
     /// From now on `/event` of a message the bot sent ([`Homeserver::accept_sends`]) answers

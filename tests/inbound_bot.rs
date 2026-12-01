@@ -228,3 +228,93 @@ async fn the_console_answers_its_commands_and_passes_the_bots_from_its_admin() {
     assert_eq!(sent.len(), 1, "the console's answer: {sent:?}");
     assert!(sent[0]["body"].as_str().unwrap().starts_with("🤖 test-bot"));
 }
+
+#[tokio::test]
+async fn an_edit_counts_only_by_the_sender_of_the_message_it_replaces() {
+    use mxbot_common::{
+        dispatch::{Edit, Original},
+        matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation,
+        testing::matrix_error,
+    };
+    let server = Homeserver::new().await;
+    let room = room_id!("!house:example.org");
+    let store = tempfile::tempdir().unwrap();
+    let bot = server
+        .start_bot(store.path(), &security("allowed_rooms = \"all\""))
+        .await
+        .unwrap();
+    server.join(&bot, room).await;
+    let seen = Seen::default();
+    let s = seen.clone();
+    let inbound = bot
+        .inbound()
+        .on_edit(move |ev: Event, edit: Edit| {
+            let seen = s.clone();
+            async move {
+                let asked = match edit.original(&ev).await {
+                    Original::BySender(original) => {
+                        format!("by its sender {}", original.event_id().unwrap())
+                    }
+                    Original::NotBySender => "not by its sender".to_owned(),
+                    Original::Unsure => "unsure".to_owned(),
+                };
+                seen.push(format!("{} {asked}", ev.event_id));
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    for (id, status, errcode) in [("gone", 404, "M_NOT_FOUND"), ("busy", 503, "M_UNKNOWN")] {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(format!(
+                r"/event/(%24|\$){id}$"
+            )))
+            .respond_with(matrix_error(status, errcode))
+            .mount(server.server().server())
+            .await;
+    }
+    let edit = |sender, target, id| {
+        events(room, sender)
+            .text_msg("* new")
+            .edit(
+                target,
+                RoomMessageEventContentWithoutRelation::text_plain("new"),
+            )
+            .event_id(id)
+            .into_raw_sync()
+    };
+    let (alice, bob) = (user_id!("@alice:example.org"), user_id!("@bob:example.org"));
+    server
+        .deliver(
+            &bot.client,
+            &inbound,
+            room,
+            [events(room, alice)
+                .text_msg("old")
+                .event_id(event_id!("$a"))
+                .into_raw_sync()],
+        )
+        .await;
+    server
+        .deliver(
+            &bot.client,
+            &inbound,
+            room,
+            [
+                edit(alice, event_id!("$a"), event_id!("$by-alice")),
+                edit(bob, event_id!("$a"), event_id!("$by-bob")),
+                edit(alice, event_id!("$gone"), event_id!("$of-gone")),
+                edit(alice, event_id!("$busy"), event_id!("$of-busy")),
+            ],
+        )
+        .await;
+    assert_eq!(
+        seen.lines(),
+        [
+            "$by-alice by its sender $a",
+            "$by-bob not by its sender",
+            "$of-gone not by its sender",
+            "$of-busy unsure",
+        ]
+    );
+}

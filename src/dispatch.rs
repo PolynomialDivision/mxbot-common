@@ -73,7 +73,8 @@ use tracing::{debug, error, info, warn};
 
 use event::{normalise, Normalised, What};
 pub use event::{
-    read_message, Edit, Event, Kind, Member, Origin, Reaction, Read, Redaction, Said, Undecryptable,
+    read_message, Edit, Event, Kind, Member, Origin, Original, Reaction, Read, Redaction, Said,
+    Undecryptable,
 };
 use ledger::{Claim, Ledger};
 

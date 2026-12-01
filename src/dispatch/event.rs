@@ -24,7 +24,7 @@ use matrix_sdk::{
             SyncStateEvent,
         },
         serde::Raw,
-        MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, UserId,
+        EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, UserId,
     },
     Room,
 };
@@ -122,6 +122,56 @@ pub struct Edit {
     pub new_content: RoomMessageEventContentWithoutRelation,
     /// The new text, as [`Said::body`].
     pub body: String,
+}
+
+/// The message an edit replaces, as far as the edit counts. The spec ignores an `m.replace`
+/// that is not by the original's sender, and a server does not refuse one: a bot that acts on
+/// edits of others' messages acts only on one by the original's sender.
+#[derive(Clone, Debug)]
+pub enum Original {
+    /// By the original's sender: the edit counts. The original as the server has it (decrypted
+    /// if the bot can, redacted if it was).
+    BySender(Box<TimelineEvent>),
+    /// Another's message, or one the server does not show the bot: the edit does not count.
+    NotBySender,
+    /// The server gave no answer: ask again later ([`crate::private::ASK_AGAIN`]).
+    Unsure,
+}
+
+impl Edit {
+    /// The message this edit (`event`) replaces, asked of the server ([`Original::ask`]), for a
+    /// bot that did not keep its sender (one that did compares it with [`Event::sender`]).
+    pub async fn original(&self, event: &Event) -> Original {
+        Original::ask(&event.room, &self.target, &event.sender).await
+    }
+}
+
+impl Original {
+    /// The message `target` in `room`, asked of the server (`Room::event`), against the edit's
+    /// sender `editor`.
+    pub async fn ask(room: &Room, target: &EventId, editor: &UserId) -> Self {
+        let original = match room.event(target, None).await {
+            Ok(original) => original,
+            Err(error) if crate::send::classify_error(&error).0 => {
+                tracing::warn!(room_id = %room.room_id(), %target,
+                    "The message an edit replaces could not be read (asked again later): {error}");
+                return Original::Unsure;
+            }
+            Err(error) => {
+                tracing::info!(room_id = %room.room_id(), %target,
+                    "The message an edit replaces is not there: the edit does not count ({error})");
+                return Original::NotBySender;
+            }
+        };
+        match original.raw().get_field::<OwnedUserId>("sender") {
+            Ok(Some(sender)) if sender == editor => Original::BySender(Box::new(original)),
+            _ => {
+                tracing::info!(room_id = %room.room_id(), %target,
+                    "An edit not by the sender of the message it replaces: it does not count");
+                Original::NotBySender
+            }
+        }
+    }
 }
 
 /// A reaction (`m.annotation`).
