@@ -164,50 +164,20 @@ async fn sync_once_until(client: &Client, stop: &Stop, mut backoff: Backoff, wha
     }
 }
 
-/// Sync forever, reconnecting with backoff that resets after a healthy run.
+/// Sync, reconnecting with backoff that resets after a healthy run, until the bot is asked to
+/// stop, always between two sync batches.
 ///
-/// The SDK tries a failed sync request a few times itself (the client's
-/// `retry_limit`, [`crate::session`]) before the sync returns its error, so a
-/// homeserver restart is enough to end it here: the loop then reconnects with
-/// its own backoff.
+/// The SDK tries a failed sync request a few times itself (the client's `retry_limit`,
+/// [`crate::session`]) before the sync returns its error, so a homeserver restart is enough to
+/// end a sync: the loop then reconnects with its own backoff. `on_reconnect` is called each
+/// time it restarts. Every successful sync response refreshes the optional
+/// [`crate::heartbeat`] file and the last sync in [`crate::status`]; a reconnect counts as a
+/// failed attempt.
 ///
-/// `on_reconnect` is called each time the loop restarts. Every successful
-/// sync response refreshes the optional [`crate::heartbeat`] file and the
-/// last sync in [`crate::status`]; a reconnect counts as a failed attempt.
-pub async fn sync_forever_with(client: &Client, mut on_reconnect: impl FnMut()) -> ! {
-    let mut backoff = Backoff::new(RETRY_INITIAL, RETRY_MAX);
-    loop {
-        let started = Instant::now();
-        let result = client
-            .sync_with_callback(sync_settings(), |_| async {
-                crate::status::sync_ok();
-                LoopCtrl::Continue
-            })
-            .await;
-        crate::status::sync_failed();
-        match result {
-            Ok(()) => warn!("Matrix sync loop exited cleanly; reconnecting"),
-            Err(error) => warn!(%error, "Matrix sync loop failed; reconnecting"),
-        }
-        on_reconnect();
-        if started.elapsed() >= HEALTHY_AFTER {
-            backoff.reset();
-        }
-        let delay = backoff.next_delay();
-        warn!(
-            retry_in_secs = delay.as_secs(),
-            "Waiting before Matrix sync reconnect"
-        );
-        sleep(delay).await;
-    }
-}
-
-/// [`sync_forever_with`], but ends once the bot is asked to stop, always
-/// between two sync batches. The SDK saves the sync position *before* event
-/// handlers run: a bot's own `add_event_handler` handler cut off is never
-/// handed its event again, while the inbound pipeline ([`crate::dispatch`])
-/// keeps what it took in its ledger and takes it up at the next start. See
-/// [`crate::Bot::run_with`] for the time limit.
+/// The SDK saves the sync position *before* event handlers run: a bot's own
+/// `add_event_handler` handler cut off is never handed its event again, while the inbound
+/// pipeline ([`crate::dispatch`]) keeps what it took in its ledger and takes it up at the next
+/// start. See [`crate::Bot::run_with`] for the time limit.
 pub async fn sync_until_stopped(client: &Client, on_reconnect: impl FnMut()) {
     sync_until(client, &Stop::bot(), reconnect_backoff(), on_reconnect).await;
 }
