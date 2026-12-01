@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 pub use rusqlite;
 
@@ -125,26 +125,41 @@ pub fn configure(conn: &Connection, options: Options) -> Result<()> {
     .context("Configuring SQLite")
 }
 
+/// The table of applied migrations; its text, indentation included, is what `sqlite_master`
+/// keeps of it in every bot's database.
+const SCHEMA_MIGRATIONS: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
+             version     INTEGER PRIMARY KEY,
+             applied_at  TEXT NOT NULL
+         );";
+
 /// Apply every migration not applied yet. Returns how many ran.
+///
+/// `schema_migrations` comes with the first migration that applies, in its transaction: a
+/// database the first migration fails on is left without it, as it was.
 pub fn migrate(conn: &mut Connection, migrations: &Migrations) -> Result<usize> {
     anyhow::ensure!(
         migrations.windows(2).all(|pair| pair[0].0 < pair[1].0),
         "Migrations must be numbered in increasing order"
     );
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
-             version     INTEGER PRIMARY KEY,
-             applied_at  TEXT NOT NULL
-         );",
-    )?;
+    let applied_versions = |conn: &Connection| -> Result<Vec<i64>> {
+        let kept: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                           WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !kept {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare("SELECT version FROM schema_migrations")?;
+        let versions = stmt.query_map([], |r| r.get(0))?;
+        Ok(versions.collect::<rusqlite::Result<_>>()?)
+    };
+    let done = applied_versions(conn)?;
     // An older image over a database a newer one migrated: it would write
     // what the schema no longer takes, or misread what it holds.
-    let newest: Option<i64> =
-        conn.query_row("SELECT max(version) FROM schema_migrations", [], |r| {
-            r.get(0)
-        })?;
     let known = migrations.last().map_or(0, |(version, _)| *version);
-    if let Some(newest) = newest.filter(|n| *n > known) {
+    if let Some(newest) = done.iter().max().filter(|n| **n > known) {
         anyhow::bail!(
             "The database is from a newer version of the bot (migration {newest}, this one knows \
              up to {known}). Run the newer image again, or restore a backup from before it."
@@ -152,17 +167,11 @@ pub fn migrate(conn: &mut Connection, migrations: &Migrations) -> Result<usize> 
     }
     let mut applied = 0;
     for (version, sql) in migrations {
-        let done: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                [version],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if done.is_some() {
+        if done.contains(version) {
             continue;
         }
         let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_MIGRATIONS)?;
         tx.execute_batch(sql)
             .with_context(|| format!("Applying migration {version}"))?;
         // RFC 3339, UTC, whole seconds, as the bots store their timestamps.
@@ -321,6 +330,47 @@ mod tests {
         assert_eq!(columns, 0);
         // The fixed image applies it.
         assert_eq!(migrate(&mut conn, MIGRATIONS).unwrap(), 2);
+    }
+
+    /// A database the first migration fails on (one no image of the bot brought up to date)
+    /// is left without a `schema_migrations` table: the image that adopts such a database by
+    /// its missing table can still do so.
+    #[test]
+    fn a_database_the_first_migration_fails_on_keeps_no_migration_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE notes (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        let checked: &Migrations = &[(
+            1,
+            "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+             SELECT text FROM notes LIMIT 0;",
+        )];
+        let error = format!("{:#}", migrate(&mut conn, checked).unwrap_err());
+        assert!(error.starts_with("Applying migration 1"), "{error}");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'schema_migrations'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        // a database it applies to gets the table as every bot's database has it
+        conn.execute_batch("ALTER TABLE notes ADD COLUMN text TEXT NOT NULL DEFAULT '';")
+            .unwrap();
+        assert_eq!(migrate(&mut conn, checked).unwrap(), 1);
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'schema_migrations'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sql,
+            "CREATE TABLE schema_migrations (\n             version     INTEGER PRIMARY KEY,\n             \
+             applied_at  TEXT NOT NULL\n         )"
+        );
     }
 
     #[test]
