@@ -169,9 +169,47 @@ pub async fn apply_with(
 
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::owned_event_id;
+    use matrix_sdk::ruma::{owned_event_id, room_id};
 
     use super::*;
+    use crate::testing::{security, Homeserver};
+
+    /// The mock homeserver's pins ([`Homeserver::keeps_pins`]): what the bot writes is read back,
+    /// people's pins stay, and a bot without the power level is refused and changes nothing.
+    #[tokio::test]
+    async fn the_mock_homeservers_pins_are_kept_and_may_be_refused() {
+        let server = Homeserver::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bot = server
+            .start_bot(&dir.path().join("bot"), &security(""))
+            .await
+            .unwrap();
+        let room_id = room_id!("!room:example.org");
+        server.join(&bot, room_id).await;
+        let board = server.keeps_pins().await;
+        let room = bot.client.get_room(room_id).unwrap();
+        let (old, new) = (owned_event_id!("$old"), owned_event_id!("$new"));
+
+        assert_eq!(
+            apply(&room, &Pins::new().pin(&old)).await.unwrap(),
+            PinOutcome::Changed(vec![old.clone()])
+        );
+        board.set(room_id, &["$people", "$old"]);
+        let change = Pins::new().pin(&new).unpin([&*old]);
+        assert_eq!(
+            apply(&room, &change).await.unwrap(),
+            PinOutcome::Changed(vec![owned_event_id!("$people"), new.clone()])
+        );
+        assert_eq!(board.in_room(room_id), ["$people", "$new"]);
+        assert_eq!(apply(&room, &change).await.unwrap(), PinOutcome::Unchanged);
+
+        board.allow(false);
+        assert_eq!(
+            apply(&room, &Pins::new().pin(&old)).await.unwrap(),
+            PinOutcome::Forbidden
+        );
+        assert_eq!(board.in_room(room_id), ["$people", "$new"]);
+    }
 
     #[test]
     fn a_change_keeps_what_it_does_not_name_and_pins_last() {

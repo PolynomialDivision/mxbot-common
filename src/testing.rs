@@ -401,6 +401,78 @@ pub async fn sync_timeline(
     .await;
 }
 
+/// A room's pinned messages as the mock homeserver keeps them ([`Homeserver::keeps_pins`]).
+#[derive(Clone, Default)]
+pub struct PinBoard {
+    pinned: std::sync::Arc<Mutex<HashMap<String, Vec<String>>>>,
+    refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PinBoard {
+    /// The events pinned in `room` now, in order.
+    pub fn in_room(&self, room: &RoomId) -> Vec<String> {
+        let pinned = self.pinned.lock().expect("mock homeserver");
+        pinned.get(room.as_str()).cloned().unwrap_or_default()
+    }
+
+    /// Pinned in `room` by someone (as a client of a person writes the list).
+    pub fn set(&self, room: &RoomId, events: &[&str]) {
+        let mut pinned = self.pinned.lock().expect("mock homeserver");
+        pinned.insert(
+            room.to_string(),
+            events.iter().map(|e| (*e).to_owned()).collect(),
+        );
+    }
+
+    /// Whether the bot may change the pins (`false`: its power level is too low, 403).
+    pub fn allow(&self, allowed: bool) {
+        self.refused
+            .store(!allowed, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn room_of(request: &wiremock::Request) -> String {
+        let parts: Vec<String> = request
+            .url
+            .path()
+            .split('/')
+            .map(urlencoding_decode)
+            .collect();
+        parts
+            .iter()
+            .position(|p| p == "rooms")
+            .and_then(|at| parts.get(at + 1))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl wiremock::Respond for PinBoard {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let room = Self::room_of(request);
+        if request.method.as_str() == "PUT" {
+            if self.refused.load(std::sync::atomic::Ordering::SeqCst) {
+                return matrix_error(403, "M_FORBIDDEN");
+            }
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let list = body["pinned"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str().map(str::to_owned))
+                .collect();
+            self.pinned
+                .lock()
+                .expect("mock homeserver")
+                .insert(room, list);
+            return ResponseTemplate::new(200).set_body_json(json!({"event_id": "$pins"}));
+        }
+        match self.pinned.lock().expect("mock homeserver").get(&room) {
+            Some(list) => ResponseTemplate::new(200).set_body_json(json!({ "pinned": list })),
+            None => matrix_error(404, "M_NOT_FOUND"),
+        }
+    }
+}
+
 /// What the bot sent ([`Homeserver::sent`]).
 #[derive(Clone, Debug)]
 pub struct Sent {
@@ -751,6 +823,19 @@ impl Homeserver {
             .mount(self.server.server())
             .await;
         away
+    }
+
+    /// From now on each room's `m.room.pinned_events` is kept as the bot and the test
+    /// ([`PinBoard::set`]) write it, and read back as kept (none yet: not found); with
+    /// [`PinBoard::allow`]`(false)` the bot may not write it (403, a power level too low).
+    pub async fn keeps_pins(&self) -> PinBoard {
+        let board = PinBoard::default();
+        Mock::given(path_regex(r"/state/m\.room\.pinned_events/?$"))
+            .respond_with(board.clone())
+            .with_priority(DEFAULT_PRIORITY)
+            .mount(self.server.server())
+            .await;
+        board
     }
 
     /// What the bot sent and redacted, oldest first.
