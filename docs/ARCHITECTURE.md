@@ -517,6 +517,38 @@ mount. `status` adds a file of its own, independent of Matrix:
 
 The house-infra exporter (`house-exporters bot-status`) reads only this file per bot.
 
+### Labelled gauges (2026-12-05)
+
+A dashboard of an update monitor needs numbers per state, per source and per component; a
+`gauge` has only a name. `status::labelled_gauge(name, [labels; N])` is a named number with a
+fixed set of labels: `set([values; N], f64)`, `remove`, `clear`, and `replace(series)` for a
+family set anew each round, so a series that is gone disappears from the file and from
+Prometheus.
+
+- **A field of its own** (`labelled_gauges`, `labelled_gauges_omitted`), not entries of
+  `gauges`, and still version 1: an exporter from before ignores unknown fields and exports
+  exactly what it did; one that knows them reads a file without them as having none. Putting
+  them into `gauges` would have made an old exporter export each as `mxbot_gauge{name}`, the
+  series of a family colliding under one name.
+- **Bounded twice.** The exporter does not trust the file, so it checks again what the library
+  checks: label names `[a-z_][a-z0-9_]*`, not `bot`, `name`, `job`, `instance`, `le`,
+  `quantile` or `__…`, each once, at most 8; values cut to 128 characters, control characters
+  made spaces; at most 64 families and 512 series per bot (a series per component of 150, and
+  the counts beside them), the file at most 256 KiB (the exporter's limit: a larger file would
+  cost the bot all its metrics). A family that breaks a limit is left out whole and its series
+  counted in `labelled_gauges_omitted`; a family is never exported in part, which would make a
+  table of components silently short.
+- **The arity is the type's** (`LabelledGauge<N>`): a series with the wrong number of values
+  does not compile. A name the exporter would refuse, or one already taken with other labels,
+  gives a gauge that is logged once and never written; a bot does not stop for a metric.
+- **No new module and no new crate:** an extension of `status`. The rule for new modules (two
+  bots shed code) is not asked; the update monitor is the first user, radar-bot (per source),
+  plenum-bot, cleaning-bot and email-bot could use it for what they count per room or source.
+
+The exporter exports them as `mxbot_labelled_gauge{bot, name, <labels>}` and the omitted
+series as `mxbot_labelled_gauge_omitted{bot, stage}` (`stage` `bot` from this field,
+`exporter` its own).
+
 ## The house directory: people, links, rooms, admins (2026-10-31)
 
 The design is house-infra's docs/HOUSE-DIRECTORY.md; here what lives in this crate (feature

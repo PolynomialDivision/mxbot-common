@@ -17,7 +17,29 @@
 //!   session, once it does ([`fatal`]: a token the homeserver rejects, another device's token,
 //!   a new store under an old device ID), written at once, before the bot exits;
 //! * queues: work waiting to be sent ([`queue`]), with the age of the oldest item;
-//! * gauges: a few named numbers of the bot's own ([`gauge`]).
+//! * gauges: a few named numbers of the bot's own ([`gauge`]);
+//! * labelled gauges: numbers of the bot's own with a fixed set of labels, a series per set of
+//!   values ([`labelled_gauge`]: components by state, checks by source, one series per
+//!   component), set one by one or replaced as a whole.
+//!
+//! ```no_run
+//! use mxbot_common::status;
+//!
+//! let by_state = status::labelled_gauge("components", ["state"]);
+//! by_state.set(["current"], 80.0);
+//! by_state.set(["update"], 9.0);
+//! // set anew each round: a component that is gone loses its series
+//! let components = status::labelled_gauge("component", ["stack", "component", "level"]);
+//! components.replace([(["caddy", "caddy", "update"], 1.0), (["immich", "server", "current"], 1.0)]);
+//! ```
+//!
+//! Labelled gauges are bounded here and again by the exporter, which does not trust the file:
+//! label names `[a-z_][a-z0-9_]*`, none of [`RESERVED_LABELS`] nor `__…`, at most [`MAX_LABELS`];
+//! values cut to [`MAX_LABEL_VALUE`] characters, control characters made spaces; at most
+//! [`MAX_FAMILIES`] gauges and [`MAX_SERIES`] series per bot, and the file at most
+//! [`MAX_BYTES`]. A gauge over a limit is left out whole, never in part, and its series are
+//! counted in `labelled_gauges_omitted`. The exporter (house-infra, `house-exporters
+//! bot-status`) exports them as `mxbot_labelled_gauge{bot, name, <labels>}`.
 //!
 //! Schema (version 1), timestamps in Unix seconds, `null` when unknown:
 //!
@@ -30,7 +52,10 @@
 //!             "gave_up_total": 0, "last_gave_up": null, "unavailable_total": 0,
 //!             "last_outcome": "idle", "next_due": null}],
 //!  "queues": [{"name": "email retry", "pending": 0, "oldest_age_s": null}],
-//!  "gauges": [{"name": "members_held_rooms", "value": 2.0}]}
+//!  "gauges": [{"name": "members_held_rooms", "value": 2.0}],
+//!  "labelled_gauges": [{"name": "components", "labels": ["state"],
+//!                       "series": [{"values": ["current"], "value": 80.0}]}],
+//!  "labelled_gauges_omitted": 0}
 //! ```
 //!
 //! `last_ok` is the last healthy round, [`Alive::ok`](crate::supervise::Alive::ok) or
@@ -39,9 +64,11 @@
 //! reader's first look at the totals). `unavailable_total` counts the rounds another service
 //! was down ([`Alive::unavailable`](crate::supervise::Alive::unavailable), in `failed_total`
 //! too; `last_outcome` "unavailable"). New fields may be added within version 1
-//! (`last_gave_up`, `unavailable_total`, `matrix.fatal_reason` were); readers ignore unknown ones.
+//! (`last_gave_up`, `unavailable_total`, `matrix.fatal_reason`, `labelled_gauges` and
+//! `labelled_gauges_omitted` were); readers ignore unknown ones.
 
 use std::{
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -120,8 +147,25 @@ pub fn start(bot: impl Into<String>) {
 /// cut short by a power loss costs nothing (the exporter reports it unreadable until the next
 /// write), while an fsync every 30 s per bot would wear the cache drive for no gain.
 pub async fn write(path: &Path, bot: &str) -> anyhow::Result<()> {
-    let data = serde_json::to_vec_pretty(&document(bot, SystemTime::now()))?;
+    let data = encode(document(bot, SystemTime::now()))?;
     crate::persist::write(path, data, crate::persist::Durable::No, Some(0o644)).await
+}
+
+/// The file's bytes, at most [`MAX_BYTES`]: while larger, the last labelled gauge is left out
+/// (whole, and counted), since an exporter refuses a larger file and with it everything else
+/// in it.
+pub fn encode(mut doc: Document) -> anyhow::Result<Vec<u8>> {
+    loop {
+        let data = serde_json::to_vec_pretty(&doc)?;
+        if data.len() <= MAX_BYTES {
+            return Ok(data);
+        }
+        // Without labelled gauges the file is what it was before them.
+        let Some(last) = doc.labelled_gauges.pop() else {
+            return Ok(data);
+        };
+        doc.labelled_gauges_omitted += last.series.len() as u64;
+    }
 }
 
 // ── Matrix ────────────────────────────────────────────────────────────────────
@@ -247,6 +291,228 @@ impl Gauge {
     }
 }
 
+// ── Labelled gauges ───────────────────────────────────────────────────────────
+
+/// Most labels of a labelled gauge (the exporter adds `bot` and `name`).
+pub const MAX_LABELS: usize = 8;
+
+/// The longest name of a labelled gauge or of one of its labels, in characters.
+pub const MAX_NAME: usize = 64;
+
+/// The longest label value kept, in characters; a longer one is cut.
+pub const MAX_LABEL_VALUE: usize = 128;
+
+/// Most labelled gauges of a bot.
+pub const MAX_FAMILIES: usize = 64;
+
+/// Most series of all labelled gauges of a bot together: a series per component of an
+/// inventory of 150, with room for the counts beside it.
+pub const MAX_SERIES: usize = 512;
+
+/// The largest status file the exporter reads (house-exporters `bot_status::MAX_BYTES`):
+/// labelled gauges that would make the file larger are left out.
+pub const MAX_BYTES: usize = 256 * 1024;
+
+/// Label names a labelled gauge may not use: the exporter's own (`bot`, `name`), the ones
+/// Prometheus sets at a scrape (`job`, `instance`) and those with a meaning in a histogram or
+/// summary (`le`, `quantile`). Names starting with `__` are Prometheus' own too.
+pub const RESERVED_LABELS: [&str; 6] = ["bot", "name", "job", "instance", "le", "quantile"];
+
+#[derive(Debug, Default)]
+struct Family {
+    labels: Vec<String>,
+    /// Why the family is never written (bad labels, a name taken with other labels).
+    invalid: Option<String>,
+    series: BTreeMap<Vec<String>, f64>,
+}
+
+fn families() -> &'static Named<Family> {
+    static FAMILIES: Named<Family> = Mutex::new(Vec::new());
+    &FAMILIES
+}
+
+/// Numbers of the bot's own with labels, one series per set of label values (components by
+/// state, checks by source), in the status file under `name` with the label names `labels`.
+/// `N` is the number of labels: every series gives exactly that many values.
+///
+/// The same name and labels give the same gauge. A name or labels the exporter would refuse
+/// (an empty or long name, a label name not `[a-z_][a-z0-9_]*`, reserved ([`RESERVED_LABELS`],
+/// `__…`), given twice, more than [`MAX_LABELS`]) or a name already taken with other labels
+/// make a gauge that is logged once and never written: its series count as omitted.
+#[derive(Clone, Debug)]
+pub struct LabelledGauge<const N: usize>(Arc<Mutex<Family>>);
+
+/// The labelled gauge named `name` with the label names `labels`, registered on first use
+/// (without series).
+pub fn labelled_gauge<const N: usize>(
+    name: impl Into<String>,
+    labels: [&str; N],
+) -> LabelledGauge<N> {
+    let name = name.into();
+    let labels: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
+    let mut registry = lock(families());
+    if let Some((_, family)) = registry
+        .iter()
+        .find(|(n, family)| *n == name && lock(family).labels == labels)
+    {
+        return LabelledGauge(Arc::clone(family));
+    }
+    let invalid = family_error(&name, &labels).or_else(|| {
+        registry
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, family)| {
+                format!(
+                    "the name is taken with the labels {:?}",
+                    lock(family).labels
+                )
+            })
+    });
+    if let Some(why) = &invalid {
+        warn!(gauge = %name, "Labelled gauge {labels:?} is not written to the status file: {why}");
+    }
+    let family = Arc::new(Mutex::new(Family {
+        labels,
+        invalid,
+        series: BTreeMap::new(),
+    }));
+    registry.push((name, Arc::clone(&family)));
+    LabelledGauge(family)
+}
+
+/// Why the exporter would refuse a labelled gauge of this name and labels.
+fn family_error(name: &str, labels: &[String]) -> Option<String> {
+    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Some(format!(
+            "the name must be 1 to {MAX_NAME} characters without control characters"
+        ));
+    }
+    if labels.len() > MAX_LABELS {
+        return Some(format!("more than {MAX_LABELS} labels"));
+    }
+    for (i, label) in labels.iter().enumerate() {
+        if let Some(why) = label_name_error(label) {
+            return Some(format!("label {label:?}: {why}"));
+        }
+        if labels[..i].contains(label) {
+            return Some(format!("label {label:?} is given twice"));
+        }
+    }
+    None
+}
+
+/// Why `label` cannot be a label name of a labelled gauge.
+pub fn label_name_error(label: &str) -> Option<&'static str> {
+    let mut chars = label.chars();
+    let well_formed = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if !well_formed {
+        Some("not [a-z_][a-z0-9_]*")
+    } else if label.len() > MAX_NAME {
+        Some("too long")
+    } else if label.starts_with("__") || RESERVED_LABELS.contains(&label) {
+        Some("reserved")
+    } else {
+        None
+    }
+}
+
+/// A label value as the file carries it: control characters made spaces, at most
+/// [`MAX_LABEL_VALUE`] characters.
+pub fn label_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_LABEL_VALUE)
+        .collect()
+}
+
+impl<const N: usize> LabelledGauge<N> {
+    /// The series with these label values (in the order of the labels) is `value`. A value
+    /// that is not finite is not written (as with [`Gauge`]).
+    pub fn set<S: AsRef<str>>(&self, values: [S; N], value: f64) {
+        lock(&self.0).series.insert(owned(values), value);
+    }
+
+    /// The series with these label values is gone.
+    pub fn remove<S: AsRef<str>>(&self, values: [S; N]) {
+        lock(&self.0).series.remove(&owned(values));
+    }
+
+    /// Exactly these series from now on: one not given is gone (a family set anew each round,
+    /// "every component and its state"). Of label values given twice the last counts.
+    pub fn replace<S: AsRef<str>>(&self, series: impl IntoIterator<Item = ([S; N], f64)>) {
+        let series = series
+            .into_iter()
+            .map(|(values, value)| (owned(values), value))
+            .collect();
+        lock(&self.0).series = series;
+    }
+
+    /// No series.
+    pub fn clear(&self) {
+        lock(&self.0).series.clear();
+    }
+}
+
+fn owned<S: AsRef<str>, const N: usize>(values: [S; N]) -> Vec<String> {
+    values.iter().map(|v| v.as_ref().to_owned()).collect()
+}
+
+/// Every labelled gauge within the limits, and how many series were left out: those of a
+/// gauge that is invalid or over [`MAX_FAMILIES`] or [`MAX_SERIES`] (a gauge is written whole
+/// or not at all), and those whose label values became equal to an earlier one's when cut.
+fn labelled_docs() -> (Vec<LabelledGaugeDoc>, u64) {
+    let registry = lock(families());
+    let guards: Vec<_> = registry
+        .iter()
+        .map(|(name, family)| (name.as_str(), lock(family)))
+        .collect();
+    bounded(guards.iter().map(|(name, family)| (*name, &**family)))
+}
+
+fn bounded<'a>(
+    families: impl Iterator<Item = (&'a str, &'a Family)>,
+) -> (Vec<LabelledGaugeDoc>, u64) {
+    let mut out: Vec<LabelledGaugeDoc> = Vec::new();
+    let mut omitted = 0u64;
+    let mut total = 0usize;
+    for (name, family) in families {
+        let mut seen = HashSet::new();
+        let mut series = Vec::new();
+        for (values, value) in &family.series {
+            if !value.is_finite() {
+                continue;
+            }
+            let values: Vec<String> = values.iter().map(|v| label_value(v)).collect();
+            if seen.insert(values.clone()) {
+                series.push(SeriesDoc {
+                    values,
+                    value: *value,
+                });
+            } else {
+                omitted += 1;
+            }
+        }
+        if family.invalid.is_some()
+            || out.len() == MAX_FAMILIES
+            || total + series.len() > MAX_SERIES
+        {
+            omitted += series.len() as u64;
+            continue;
+        }
+        total += series.len();
+        out.push(LabelledGaugeDoc {
+            name: name.to_owned(),
+            labels: family.labels.clone(),
+            series,
+        });
+    }
+    (out, omitted)
+}
+
 fn named<T: Default>(registry: &Named<T>, name: String) -> Arc<Mutex<T>> {
     let mut registry = lock(registry);
     if let Some((_, value)) = registry.iter().find(|(n, _)| *n == name) {
@@ -271,6 +537,11 @@ pub struct Document {
     pub tasks: Vec<TaskDoc>,
     pub queues: Vec<QueueDoc>,
     pub gauges: Vec<GaugeDoc>,
+    /// Gauges with labels ([`labelled_gauge`]); a field of its own, not entries of `gauges`,
+    /// so an exporter from before them reads the file as it did.
+    pub labelled_gauges: Vec<LabelledGaugeDoc>,
+    /// Series of labelled gauges left out for a limit.
+    pub labelled_gauges_omitted: u64,
     /// Healthy now, or why not ([`crate::health`]).
     pub health: crate::health::Verdict,
     /// The binary answers `--healthcheck` ([`crate::health::check_if_asked`]).
@@ -319,6 +590,20 @@ pub struct GaugeDoc {
     pub value: f64,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct LabelledGaugeDoc {
+    pub name: String,
+    /// The label names, in the order of each series' `values`.
+    pub labels: Vec<String>,
+    pub series: Vec<SeriesDoc>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct SeriesDoc {
+    pub values: Vec<String>,
+    pub value: f64,
+}
+
 /// The status of this process as of `now`.
 pub fn document(bot: &str, now: SystemTime) -> Document {
     let (last_sync_ok, sync_failures) = matrix();
@@ -341,6 +626,7 @@ pub fn document(bot: &str, now: SystemTime) -> Document {
         })
         .filter(|gauge| gauge.value.is_finite())
         .collect();
+    let (labelled_gauges, labelled_gauges_omitted) = labelled_docs();
     Document {
         version: VERSION,
         bot: bot.to_owned(),
@@ -355,6 +641,8 @@ pub fn document(bot: &str, now: SystemTime) -> Document {
         tasks: supervise::snapshot().into_iter().map(task_doc).collect(),
         queues,
         gauges,
+        labelled_gauges,
+        labelled_gauges_omitted,
         health: crate::health::now(),
         healthcheck: crate::health::answers_flag(),
     }
@@ -897,6 +1185,266 @@ mod tests {
         );
     }
 
+    fn labelled<'a>(doc: &'a Document, name: &str) -> Option<&'a LabelledGaugeDoc> {
+        doc.labelled_gauges.iter().find(|g| g.name == name)
+    }
+
+    fn values(gauge: &LabelledGaugeDoc) -> Vec<(Vec<&str>, f64)> {
+        gauge
+            .series
+            .iter()
+            .map(|s| (s.values.iter().map(String::as_str).collect(), s.value))
+            .collect()
+    }
+
+    #[test]
+    fn labelled_gauges_are_set_replaced_and_written_beside_the_gauges() {
+        let by_state = labelled_gauge("by state under test", ["state"]);
+        by_state.set(["current"], 80.0);
+        by_state.set(["update"], 9.0);
+        by_state.set(["unknown"], f64::NAN);
+        // the same name and labels: the same gauge
+        labelled_gauge("by state under test", ["state"]).set(["upgrade"], 2.0);
+        let components = labelled_gauge("components under test", ["stack", "component"]);
+        components.replace([(["caddy", "caddy"], 1.0), (["immich", "server"], 1.0)]);
+        gauge("plain under test").set(4.0);
+
+        let doc = document("test-bot", SystemTime::now());
+        let states = labelled(&doc, "by state under test").expect("written");
+        assert_eq!(states.labels, ["state"]);
+        assert_eq!(
+            values(states),
+            [
+                (vec!["current"], 80.0),
+                (vec!["update"], 9.0),
+                (vec!["upgrade"], 2.0)
+            ],
+            "sorted by values, the value that is not a number left out"
+        );
+        assert_eq!(
+            values(labelled(&doc, "components under test").unwrap()),
+            [
+                (vec!["caddy", "caddy"], 1.0),
+                (vec!["immich", "server"], 1.0)
+            ]
+        );
+        // not entries of `gauges`: an exporter from before them sees the gauges it always saw
+        assert!(doc.gauges.iter().any(|g| g.name == "plain under test"));
+        assert!(!doc
+            .gauges
+            .iter()
+            .any(|g| g.name == "by state under test" || g.name == "components under test"));
+        assert_eq!(doc.version, 1);
+
+        // replaced as a whole: a component that is gone loses its series
+        components.replace([(["caddy".to_string(), "caddy".to_string()], 0.0)]);
+        by_state.remove(["update"]);
+        let doc = document("test-bot", SystemTime::now());
+        assert_eq!(
+            values(labelled(&doc, "components under test").unwrap()),
+            [(vec!["caddy", "caddy"], 0.0)]
+        );
+        assert_eq!(
+            values(labelled(&doc, "by state under test").unwrap()).len(),
+            2
+        );
+        // cleared, it is still listed (without series): the exporter writes nothing for it
+        components.clear();
+        let doc = document("test-bot", SystemTime::now());
+        assert!(labelled(&doc, "components under test")
+            .unwrap()
+            .series
+            .is_empty());
+    }
+
+    #[test]
+    fn label_names_the_exporter_would_refuse_are_refused_here() {
+        for good in ["state", "_x", "a1_b2", &"x".repeat(MAX_NAME)] {
+            assert_eq!(label_name_error(good), None, "{good}");
+        }
+        for bad in [
+            "",
+            "State",
+            "1x",
+            "a-b",
+            "a b",
+            "ä",
+            "__meta",
+            "bot",
+            "name",
+            "job",
+            "instance",
+            "le",
+            "quantile",
+            &"x".repeat(MAX_NAME + 1),
+        ] {
+            assert!(label_name_error(bad).is_some(), "{bad:?}");
+        }
+        let nine = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        let invalid = [
+            labelled_gauge("bad label under test", ["Stack"]).0,
+            labelled_gauge("reserved under test", ["instance"]).0,
+            labelled_gauge("twice under test", ["a", "a"]).0,
+            labelled_gauge("nine under test", nine).0,
+            labelled_gauge("", ["a"]).0,
+            labelled_gauge("x".repeat(MAX_NAME + 1), ["a"]).0,
+            labelled_gauge("line\nbreak under test", ["a"]).0,
+        ];
+        for family in &invalid {
+            assert!(lock(family).invalid.is_some());
+        }
+        // a name taken with other labels: the second is refused, the first stays as it is
+        let first = labelled_gauge("taken under test", ["a"]);
+        let second = labelled_gauge("taken under test", ["a", "b"]);
+        first.set(["1"], 1.0);
+        second.set(["1", "2"], 2.0);
+        assert!(lock(&first.0).invalid.is_none());
+        assert!(lock(&second.0).invalid.is_some());
+        labelled_gauge("bad label under test", ["Stack"]).set(["x"], 1.0);
+        let doc = document("test-bot", SystemTime::now());
+        let taken: Vec<_> = doc
+            .labelled_gauges
+            .iter()
+            .filter(|g| g.name == "taken under test")
+            .collect();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(values(taken[0]), [(vec!["1"], 1.0)]);
+        assert!(labelled(&doc, "bad label under test").is_none());
+        assert!(
+            doc.labelled_gauges_omitted >= 2,
+            "the refused series are counted"
+        );
+    }
+
+    fn family(labels: &[&str], series: &[(&[&str], f64)]) -> Family {
+        Family {
+            labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+            invalid: None,
+            series: series
+                .iter()
+                .map(|(values, value)| (values.iter().map(|v| (*v).to_owned()).collect(), *value))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn labelled_gauges_beyond_the_limits_are_left_out_whole_and_counted() {
+        // values cut and made one line; two that become equal count once
+        let long = "v".repeat(MAX_LABEL_VALUE + 20);
+        let longer = format!("{long}x");
+        let cut = family(
+            &["version"],
+            &[
+                (&["2.11\n9"], 1.0),
+                (&[long.as_str()], 2.0),
+                (&[longer.as_str()], 3.0),
+            ],
+        );
+        let (docs, omitted) = bounded([("cut", &cut)].into_iter());
+        assert_eq!(omitted, 1);
+        assert_eq!(docs[0].series[0].values, ["2.11 9"]);
+        assert_eq!(docs[0].series[1].values[0].chars().count(), MAX_LABEL_VALUE);
+        assert_eq!(docs[0].series.len(), 2);
+
+        // over the series limit: the gauge that does not fit is left out whole, a later one
+        // that fits is written
+        let mut many = family(&["component"], &[]);
+        for i in 0..MAX_SERIES {
+            many.series.insert(vec![format!("c{i}")], 1.0);
+        }
+        let small = family(&["state"], &[(&["current"], 1.0), (&["update"], 1.0)]);
+        let single = family(&["state"], &[(&["current"], 1.0)]);
+        let mut refused = family(&["state"], &[(&["current"], 1.0)]);
+        refused.invalid = Some("test".into());
+        let (docs, omitted) = bounded(
+            [
+                ("small", &small),
+                ("many", &many),
+                ("single", &single),
+                ("refused", &refused),
+            ]
+            .into_iter(),
+        );
+        let names: Vec<&str> = docs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["small", "single"]);
+        assert_eq!(omitted, MAX_SERIES as u64 + 1);
+        // all of it alone fits exactly: 150 components are far inside
+        let (docs, omitted) = bounded([("many", &many)].into_iter());
+        assert_eq!((docs[0].series.len(), omitted), (MAX_SERIES, 0));
+
+        // over the number of gauges
+        let one = family(&["state"], &[(&["current"], 1.0)]);
+        let names: Vec<String> = (0..=MAX_FAMILIES).map(|i| format!("g{i}")).collect();
+        let (docs, omitted) = bounded(names.iter().map(|n| (n.as_str(), &one)));
+        assert_eq!((docs.len(), omitted), (MAX_FAMILIES, 1));
+    }
+
+    #[test]
+    fn the_file_stays_within_what_the_exporter_reads() {
+        let mut doc = document("size-bot", SystemTime::now());
+        // other tests' gauges are in the same registry
+        doc.labelled_gauges.clear();
+        doc.labelled_gauges_omitted = 0;
+        let before: serde_json::Value =
+            serde_json::from_slice(&encode(doc.clone()).unwrap()).unwrap();
+        let wide = |name: &str| LabelledGaugeDoc {
+            name: name.to_owned(),
+            labels: (0..MAX_LABELS).map(|i| format!("l{i}")).collect(),
+            series: (0..MAX_SERIES / 2)
+                .map(|i| SeriesDoc {
+                    values: (0..MAX_LABELS)
+                        .map(|_| format!("{i:0width$}", width = MAX_LABEL_VALUE))
+                        .collect(),
+                    value: 1.0,
+                })
+                .collect(),
+        };
+        doc.labelled_gauges = vec![wide("first"), wide("second")];
+        let data = encode(doc).unwrap();
+        assert!(data.len() <= MAX_BYTES, "{}", data.len());
+        let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(value["labelled_gauges"].as_array().unwrap().len(), 0);
+        assert_eq!(value["labelled_gauges_omitted"], MAX_SERIES as u64);
+        let rest = |mut value: serde_json::Value| {
+            let object = value.as_object_mut().unwrap();
+            object.remove("labelled_gauges");
+            object.remove("labelled_gauges_omitted");
+            value
+        };
+        assert_eq!(rest(value), rest(before), "the rest of the file as it was");
+
+        // a gauge of 150 components with five labels fits easily
+        let mut doc = document("size-bot", SystemTime::now());
+        doc.labelled_gauges = vec![LabelledGaugeDoc {
+            name: "component".into(),
+            labels: ["stack", "component", "installed", "available", "level"]
+                .map(String::from)
+                .to_vec(),
+            series: (0..150)
+                .map(|i| SeriesDoc {
+                    values: vec![
+                        format!("stack-{i}"),
+                        format!("registry.example.org/owner/image-{i}"),
+                        "2026.11.10-ls123".into(),
+                        "2026.12.1-ls130".into(),
+                        "update".into(),
+                    ],
+                    value: 1.0,
+                })
+                .collect(),
+        }];
+        let data = encode(doc).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            value["labelled_gauges"][0]["series"]
+                .as_array()
+                .unwrap()
+                .len(),
+            150
+        );
+        assert!(data.len() < MAX_BYTES / 4, "{}", data.len());
+    }
+
     #[tokio::test]
     async fn the_file_is_json_in_the_documented_shape() {
         let dir = tempfile::tempdir().unwrap();
@@ -915,9 +1463,24 @@ mod tests {
             "tasks",
             "queues",
             "gauges",
+            "labelled_gauges",
+            "labelled_gauges_omitted",
         ] {
             assert!(value.get(key).is_some(), "{key}");
         }
+        // the shape house-exporters' bot-status reads (its tests carry the same text)
+        let gauge = LabelledGaugeDoc {
+            name: "components".into(),
+            labels: vec!["state".into()],
+            series: vec![SeriesDoc {
+                values: vec!["current".into()],
+                value: 80.0,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_string(&gauge).unwrap(),
+            r#"{"name":"components","labels":["state"],"series":[{"values":["current"],"value":80.0}]}"#
+        );
         assert!(value["matrix"].get("last_sync_ok").is_some());
         assert!(value["matrix"]["sync_failures"].is_u64());
         let task = value["tasks"]

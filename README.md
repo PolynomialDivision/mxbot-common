@@ -617,6 +617,21 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   them with `save_json_atomic` (their state is not rewritten). What stays in the bot: its
   state types and what they mean.
 * `clock` / `schedule` (feature `schedule`): see above.
+* `status`: the status file monitoring reads (`$MXBOT_STATUS_FILE`, every 30 s): tasks,
+  queues, `gauge(name).set(f64)` and labelled gauges, a number per set of label values.
+
+  ```rust
+  let by_state = status::labelled_gauge("components", ["state"]);
+  by_state.set(["current"], 80.0);
+  // set anew each round: a component that is gone loses its series
+  let per_component = status::labelled_gauge("component", ["stack", "component", "level"]);
+  per_component.replace(rows.iter().map(|r| ([r.stack.as_str(), r.key.as_str(), r.level], 1.0)));
+  ```
+
+  Exported as `mxbot_labelled_gauge{bot, name, <labels>}`. Label names `[a-z_][a-z0-9_]*`,
+  not `bot`, `name`, `job`, `instance`, `le`, `quantile` or `__…`, at most 8; values cut to
+  128 characters; at most 64 gauges and 512 series per bot. A gauge over a limit is left out
+  whole and counted; no digests, URLs or free text as label values (docs/ARCHITECTURE.md).
 * `retry`: `Backoff` with optional jitter.
 * `session`: build a client for secondary accounts.
 * `calendar` (feature `calendar`): `ics` (parsing, recurrence), `caldav`
