@@ -30,8 +30,8 @@
 //! * `calendar` (feature `calendar`): iCalendar and CalDAV, for calendar-bot and plenum-bot;
 //!   a Nextcloud account's own calendars (make, share, write events), for plenum-bot and
 //!   cleaning-bot.
-//! * `directory` (feature `directory`): the house's directory (people, accounts, groups).
-//! * `link` (feature `directory`): link codes that prove a person's other Matrix account.
+//! * `directory` (feature `directory`): the client of the house directory's contract (people,
+//!   their Matrix accounts, groups; the Matrix-link write).
 //! * `membership` (feature `directory`): the guard against removing many people at once (the
 //!   limit of one round, the digest an admin confirms), shared by plenum-bot (whose own
 //!   `membership` plans its rooms) and cleaning-bot.
@@ -42,9 +42,9 @@
 //!   newer image refused.
 //! * `testing` (feature `testing`): a mock homeserver a bot starts against, for tests.
 //! * `web` (feature `web`): who asks a bot's website through the house's forward auth
-//!   (proxy secret, login, groups, Matrix accounts) and the language of its pages.
+//!   (proxy secret, person id, login, groups) and the language of its pages.
 //!
-//! `calendar` is the crate house-calendar; `directory`, `link`, `membership`, `web` and
+//! `calendar` is the crate house-calendar; `directory`, `membership`, `web` and
 //! `config::AllowList` are from the crate house-directory: both in this repository's
 //! workspace, without the Matrix runtime, re-exported here under the paths they always had.
 
@@ -63,8 +63,6 @@ pub mod format;
 pub mod health;
 pub mod heartbeat;
 pub mod ledger;
-#[cfg(feature = "directory")]
-pub use house_directory::link;
 pub mod live;
 pub mod logging;
 pub mod media;

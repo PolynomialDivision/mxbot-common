@@ -18,10 +18,10 @@ testing = ["matrix-sdk/testing", "dep:matrix-sdk-test", "dep:wiremock"]
 # iCalendar and CalDAV (`calendar`, the crate house-calendar): calendar-bot, plenum-bot,
 # cleaning-bot, kummerkasten-bot.
 calendar = ["dep:house-calendar"]
-# The house's directory (`directory`), link codes (`link`) and the guard against removing many
-# at once (`membership`), from the crate house-directory: plenum-bot, cleaning-bot. chrono: the
-# directory's link requests in rooms.rs's tests.
-directory = ["house-directory/directory", "dep:chrono"]
+# The house directory's client (`directory`) and the guard against removing many at once
+# (`membership`), from the crate house-directory: plenum-bot, cleaning-bot,
+# schnaeppchenjaeger-bot.
+directory = ["house-directory/directory"]
 # Markdown messages (format::markdown): plenum-bot, health-bot.
 markdown = ["dep:pulldown-cmark"]
 # Time zone and DST rule (src/clock.rs), scheduled jobs (src/schedule.rs): calendar-bot, radar-bot,
@@ -40,7 +40,7 @@ chrono             = { version = "0.4", features = ["serde"], optional = true }
 chrono-tz          = { version = "0.10", optional = true }
 futures-util       = "0.3"
 # The workspace's crates without the Matrix runtime (re-exported: calendar; allow-lists,
-# directory, link, membership, web).
+# directory, membership, web).
 house-calendar     = { path = "house-calendar", optional = true }
 house-directory    = { path = "house-directory" }
 # The type of a file sent with `media` (the SDK takes it); already in the tree through matrix-sdk.

@@ -18,10 +18,10 @@ The repository is a cargo workspace with one `Cargo.lock`:
 |---|---|---|---|
 | `mxbot-common` | `.` | the Matrix runtime and everything below | matrix-sdk |
 | `house-calendar` | `house-calendar/` | `ics`, `caldav`, `nextcloud` | none |
-| `house-directory` | `house-directory/` | `allow` (allow-lists), `directory`, `link`, `membership` (the mass-removal guard; feature `directory`), `web` (feature `web`) | ruma's ID types only, the SDK's ruma version |
+| `house-directory` | `house-directory/` | `allow` (allow-lists), `directory` (the house directory's client), `membership` (the mass-removal guard; feature `directory`), `web` (feature `web`) | ruma's ID types only, the SDK's ruma version |
 
 mxbot-common re-exports them under the paths they always had, behind the same features:
-`mxbot_common::calendar` (feature `calendar`), `mxbot_common::{directory, link, membership}`
+`mxbot_common::calendar` (feature `calendar`), `mxbot_common::{directory, membership}`
 (feature `directory`), `mxbot_common::web` (feature `web`), `mxbot_common::config::AllowList`.
 Cargo finds each crate by name in the one git repository, so a bot may also depend on one of
 them directly:
@@ -643,8 +643,13 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   with `Precondition::Create` / `Match(etag)` / `Overwrite`, `delete_event`,
   where a missing event is no error) and listed with their ETags
   (`list_events`, one PROPFIND without event data).
-* `directory` (feature `directory`): the house's directory (people, their
-  Matrix accounts and groups).
+* `directory` (feature `directory`): the client of the house directory's
+  contract (house-infra `docs/DIRECTORY-CONTRACT.md`): `Directory::snapshot`
+  (`GET /v1/snapshot`, the consumer rules applied once in `directory::parse`:
+  known schema, complete, younger than `stale_after_minutes`, people in it; no
+  redirects) and `Directory::set_matrix` (`PUT /v1/people/{id}/matrix`, the
+  link write, plenum-bot only). Config `[directory]`: `url`, `token_env`
+  (default `DIRECTORY_TOKEN`), `refresh_minutes`, `stale_after_minutes`.
 
 ## Websites behind the house login (feature `web`)
 
@@ -666,7 +671,7 @@ let auth = ForwardAuth::new(secret, access, "example.org")?; // allowed_groups u
 
 // Per request:
 match auth.identify(&headers) {
-    Ok(Visitor::Person(p)) => { /* p.login, p.name, p.email, p.groups, p.house_account, p.accounts */ }
+    Ok(Visitor::Person(p)) => { /* p.uid, p.login, p.name, p.email, p.groups, p.house_account */ }
     Ok(Visitor::Guest) => { /* only with `guests` */ }
     Err(refusal) => { /* Proxy: 403, NoLogin: 401, NotAllowed: 403, in the page's language */ }
 }
@@ -677,13 +682,14 @@ let lang = web::lang::pick(&headers, query.as_deref(), web::lang::Lang::De);
   other bearer checks); only the website's own header counts.
 * Groups fail closed like `AllowList`: `[]` lets nobody with a login in,
   `"all"` everybody; a guest is not group-checked.
+* The edge contract's headers: `X-House-Uid` and `X-House-User` (both
+  required, each once, no control characters, 128 bytes at most),
+  `X-House-Groups` (comma separated), `X-House-Name` and `X-House-Email`
+  (optional). Matrix IDs are not in them: a website reads a person's other
+  accounts from the directory's snapshot by `p.uid`.
 * `house_account(login, server)`: `@<login>:<server>`, lowercased, for a
-  plain localpart (a–z, 0–9, `._=-/`, up to 64), else `None`. The headers
-  carry no `matrix_localpart`, so a person renamed at the login is their new
-  login's account on a website (the directory honours the attribute). The
-  deals website keeps its `@web-<hash>` stand-in for other logins.
-* `accounts`: the house account first, then `X-House-Matrix-Ids`, each once,
-  eleven at most.
+  plain localpart (a–z, 0–9, `._=-/`, up to 64), else `None`. The deals
+  website keeps its `@web-<hash>` stand-in for other logins.
 * `web::lang`: `Lang` (de, en, uk), `pick` (`?lang=`, the `house_lang`
   cookie, Accept-Language by weight then order, else the website's default),
   and `text` / `fill` over a website's own `(key, de, en, uk)` table.

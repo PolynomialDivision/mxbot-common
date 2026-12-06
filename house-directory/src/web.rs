@@ -1,23 +1,24 @@
 //! Who asks a bot's website, and in which language ([`lang`]).
 //!
-//! The house's reverse proxy asks the identity provider before a request (forward auth) and
-//! passes the person on as the neutral X-House-* headers, after dropping a client's own
-//! copies. On a shared Docker network other containers could send those headers too, so a
-//! request must also carry the proxy's secret in the bot's own header
+//! The house's reverse proxy authenticates the request at the identity provider (forward
+//! auth), checks the site's group rule and passes the person on as the neutral X-House-*
+//! headers of the edge contract (house-infra `docs/DIRECTORY-CONTRACT.md`), after dropping a
+//! client's own copies: `X-House-Uid` (the person's id in the directory), `X-House-User`
+//! (their username), `X-House-Groups` (comma separated), and optionally `X-House-Name` and
+//! `X-House-Email`. On a shared Docker network other containers could send those headers too,
+//! so a request must also carry the proxy's secret in the bot's own header
 //! (X-Cleaning-Proxy-Secret, …), which only the proxy knows: [`ProxySecret`], required, at
 //! least 32 bytes, compared in constant time.
 //!
 //! [`ForwardAuth::identify`] turns a request's headers into a [`Visitor`]: a guest (no login,
-//! where the website lets guests in) or a [`WebPerson`] with their login, name, e-mail,
-//! groups and Matrix accounts. Groups fail closed like [`AllowList`]: an empty list lets
-//! nobody in, `"all"` (the string, not a list containing it) everybody with a login, and members of `admin_groups` always get in.
+//! where the website lets guests in) or a [`WebPerson`] with their id, login, name, e-mail
+//! and groups. Groups fail closed like [`AllowList`]: an empty list lets nobody in, `"all"`
+//! (the string, not a list containing it) everybody with a login, and members of
+//! `admin_groups` always get in.
 //!
-//! A person's house account is [`house_account`] of their login. The headers carry no
-//! `matrix_localpart` (which the directory honours for people renamed at the login), so on
-//! a website a renamed person is their new login's account: a known gap until the proxy
-//! passes the house account itself. Logins that are no plain localpart have no house
-//! account here (the directory's `UserId::parse` takes some of them); each website decides
-//! what such a login is.
+//! The headers carry no Matrix IDs: a website that needs a person's other accounts reads them
+//! from the directory's snapshot by [`WebPerson::uid`]. Their house account is
+//! [`house_account`] of their login (the username is the house account's localpart).
 //!
 //! Framework-free: everything takes an `http::HeaderMap` (axum's is the same type).
 
@@ -33,15 +34,11 @@ use crate::allow::AllowList;
 
 pub mod lang;
 
+pub const UID_HEADER: &str = "x-house-uid";
 pub const USER_HEADER: &str = "x-house-user";
 pub const GROUPS_HEADER: &str = "x-house-groups";
 pub const NAME_HEADER: &str = "x-house-name";
 pub const EMAIL_HEADER: &str = "x-house-email";
-/// A person's other Matrix accounts, comma-separated (set by an admin in the directory).
-pub const MATRIX_IDS_HEADER: &str = "x-house-matrix-ids";
-
-/// A person's accounts on a website at most: the house account and ten others.
-pub const MAX_ACCOUNTS: usize = 11;
 
 // ── The proxy's secret ──────────────────────────────────────────────────────
 
@@ -143,19 +140,18 @@ pub enum Visitor {
 /// A person with a login.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebPerson {
+    /// Their id in the directory (X-House-Uid): the key into its snapshot.
+    pub uid: String,
     /// The login name (X-House-User), as sent.
     pub login: String,
     /// X-House-Name, else the login: without control characters, 64 characters at most.
     pub name: String,
     /// X-House-Email; empty without one.
     pub email: String,
-    /// X-House-Groups, `|`-separated.
+    /// X-House-Groups, comma separated.
     pub groups: Vec<String>,
     /// [`house_account`] of the login.
     pub house_account: Option<OwnedUserId>,
-    /// The house account first, then their other accounts (X-House-Matrix-Ids), each once,
-    /// [`MAX_ACCOUNTS`] at most.
-    pub accounts: Vec<OwnedUserId>,
     /// In one of [`Access::admin_groups`].
     pub admin_group: bool,
 }
@@ -165,7 +161,7 @@ pub struct WebPerson {
 pub enum Refusal {
     /// Not through the house's proxy (no or a wrong secret).
     Proxy,
-    /// No login (or not one a person can have).
+    /// No login or no id (or not one a person can have).
     NoLogin,
     /// In none of the allowed groups.
     NotAllowed,
@@ -205,11 +201,13 @@ impl ForwardAuth {
             // login through only where it is set up to (from inside the house).
             return Ok(Visitor::Guest);
         }
-        if login.is_empty() || login.len() > 128 || login.chars().any(char::is_control) {
+        let uid = header_text(headers, UID_HEADER);
+        let once = |name: &str| headers.get_all(name).iter().count() == 1;
+        if !plain(login) || !plain(uid) || !once(USER_HEADER) || !once(UID_HEADER) {
             return Err(Refusal::NoLogin);
         }
         let groups: Vec<String> = header_text(headers, GROUPS_HEADER)
-            .split('|')
+            .split(',')
             .map(str::trim)
             .filter(|g| !g.is_empty())
             .map(str::to_owned)
@@ -218,22 +216,25 @@ impl ForwardAuth {
         if !admin_group && !allows(&self.access.allowed_groups, &groups) {
             return Err(Refusal::NotAllowed);
         }
-        let house = house_account(login, &self.server_name);
-        let accounts = with_linked(house.clone(), header_text(headers, MATRIX_IDS_HEADER));
         let email = Some(header_text(headers, EMAIL_HEADER))
             .filter(|e| e.len() <= 254 && !e.chars().any(char::is_control))
             .unwrap_or("")
             .to_owned();
         Ok(Visitor::Person(WebPerson {
+            uid: uid.to_owned(),
             login: login.to_owned(),
             name: display_name(headers, login),
             email,
             groups,
-            house_account: house,
-            accounts,
+            house_account: house_account(login, &self.server_name),
             admin_group,
         }))
     }
+}
+
+/// A login or id a person can have: not empty, 128 bytes at most, no control characters.
+fn plain(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
 /// Fails closed: not set or an empty list, nobody.
@@ -267,7 +268,7 @@ pub fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 
 /// The house account of a login on `server`: `@<login>:<server>`, lowercased, where the
 /// login is a plain localpart (a–z, 0–9 and `._=-/`, 1–64 characters); `None` otherwise.
-/// The one rule of both websites; it ignores `matrix_localpart` (see the module's docs).
+/// The one rule of both websites.
 pub fn house_account(login: &str, server: &str) -> Option<OwnedUserId> {
     // ASCII before lowercasing: Unicode lowercasing maps the Kelvin sign (U+212A) to `k`.
     let login = login.trim();
@@ -282,21 +283,6 @@ pub fn house_account(login: &str, server: &str) -> Option<OwnedUserId> {
     valid
         .then(|| UserId::parse(format!("@{lower}:{server}")).ok())
         .flatten()
-}
-
-/// `first` (when there is one), then the Matrix IDs in `linked` (an X-House-Matrix-Ids
-/// value: comma-separated, anything else left out), each once, [`MAX_ACCOUNTS`] at most.
-pub fn with_linked(first: Option<OwnedUserId>, linked: &str) -> Vec<OwnedUserId> {
-    let mut accounts: Vec<OwnedUserId> = first.into_iter().collect();
-    for id in linked
-        .split(',')
-        .filter_map(|s| UserId::parse(s.trim()).ok())
-    {
-        if accounts.len() < MAX_ACCOUNTS && !accounts.contains(&id) {
-            accounts.push(id);
-        }
-    }
-    accounts
 }
 
 #[cfg(test)]
@@ -406,13 +392,32 @@ mod tests {
         assert!(secret_eq(b"", b""));
     }
 
+    /// A request through the proxy for `alice` (id `u-alice`) with `more` headers.
+    fn alice(more: &[(&str, &str)]) -> HeaderMap {
+        let mut pairs = vec![
+            (HEADER, SECRET),
+            (UID_HEADER, "u-alice"),
+            (USER_HEADER, "alice"),
+        ];
+        pairs.extend_from_slice(more);
+        request(&pairs)
+    }
+
     #[test]
     fn a_wrong_secret_is_refused_before_anything_else() {
         let site = auth(AllowList::All, &[], true);
         let wrong = "b".repeat(SECRET.len());
         for headers in [
-            request(&[(USER_HEADER, "alice"), (GROUPS_HEADER, "residents")]),
-            request(&[(HEADER, &wrong), (USER_HEADER, "alice")]),
+            request(&[
+                (UID_HEADER, "u-alice"),
+                (USER_HEADER, "alice"),
+                (GROUPS_HEADER, "residents"),
+            ]),
+            request(&[
+                (HEADER, &wrong),
+                (UID_HEADER, "u-alice"),
+                (USER_HEADER, "alice"),
+            ]),
             request(&[(HEADER, "short")]),
         ] {
             assert_eq!(site.identify(&headers), Err(Refusal::Proxy));
@@ -421,41 +426,38 @@ mod tests {
 
     #[test]
     fn groups_fail_closed() {
-        let alice = |groups: &str| {
-            request(&[
-                (HEADER, SECRET),
-                (USER_HEADER, "alice"),
-                (GROUPS_HEADER, groups),
-            ])
-        };
+        let with = |groups: &str| alice(&[(GROUPS_HEADER, groups)]);
         // An empty list: nobody, also not someone in every group.
         let nobody = auth(only(&[]), &[], false);
         assert_eq!(
-            nobody.identify(&alice("residents")),
+            nobody.identify(&with("residents")),
             Err(Refusal::NotAllowed)
         );
-        assert_eq!(nobody.identify(&alice("")), Err(Refusal::NotAllowed));
-        // A list: one of its groups, exactly.
+        assert_eq!(nobody.identify(&with("")), Err(Refusal::NotAllowed));
+        // A list: one of its groups, exactly; comma separated.
         let residents = auth(only(&["residents"]), &[], false);
-        assert!(residents.identify(&alice("other| residents ")).is_ok());
+        assert!(residents.identify(&with("other, residents ")).is_ok());
         assert_eq!(
-            residents.identify(&alice("guests|residentsx")),
+            residents.identify(&with("guests,residentsx")),
             Err(Refusal::NotAllowed)
         );
-        assert_eq!(residents.identify(&alice("")), Err(Refusal::NotAllowed));
+        // the separator of the provider before is no separator any more
+        assert_eq!(
+            residents.identify(&with("guests|residents")),
+            Err(Refusal::NotAllowed)
+        );
+        assert_eq!(residents.identify(&with("")), Err(Refusal::NotAllowed));
         // "all": everybody with a login.
-        assert!(auth(AllowList::All, &[], false)
-            .identify(&alice(""))
-            .is_ok());
+        assert!(auth(AllowList::All, &[], false).identify(&with("")).is_ok());
         // Admin groups always get in, and are told apart.
         let admins = auth(only(&[]), &["it-admins"], false);
-        assert!(person(admins.identify(&alice("it-admins"))).admin_group);
+        assert!(person(admins.identify(&with("it-admins"))).admin_group);
         assert_eq!(
-            admins.identify(&alice("residents")),
+            admins.identify(&with("residents")),
             Err(Refusal::NotAllowed)
         );
         let both = auth(only(&["residents"]), &["it-admins"], false);
-        assert!(!person(both.identify(&alice("residents"))).admin_group);
+        assert!(!person(both.identify(&with("residents"))).admin_group);
         // Not set at all: refused at the start.
         let unset = ForwardAuth::new(
             ProxySecret::new(HEADER, SECRET).unwrap(),
@@ -468,7 +470,7 @@ mod tests {
     #[test]
     fn without_a_login_a_guest_where_guests_are_let_in() {
         let no_login = request(&[(HEADER, SECRET), (GROUPS_HEADER, "residents")]);
-        let blank = request(&[(HEADER, SECRET), (USER_HEADER, " ")]);
+        let blank = request(&[(HEADER, SECRET), (USER_HEADER, " "), (UID_HEADER, "u-x")]);
         let closed = auth(only(&["residents"]), &[], false);
         assert_eq!(closed.identify(&no_login), Err(Refusal::NoLogin));
         assert_eq!(closed.identify(&blank), Err(Refusal::NoLogin));
@@ -476,59 +478,90 @@ mod tests {
         let open = auth(only(&[]), &[], true);
         assert_eq!(open.identify(&no_login), Ok(Visitor::Guest));
         assert_eq!(open.identify(&blank), Ok(Visitor::Guest));
-        // A login that no person has (a tab is the one control character a header takes).
-        for login in ["a\tb".to_owned(), "x".repeat(129)] {
-            let odd = request(&[(HEADER, SECRET), (USER_HEADER, &login)]);
-            assert_eq!(open.identify(&odd), Err(Refusal::NoLogin));
-        }
     }
 
     #[test]
-    fn a_person_with_their_name_email_groups_and_accounts() {
+    fn a_login_needs_a_plain_id_and_username_each_once() {
+        let site = auth(AllowList::All, &[], true);
+        let refused = |pairs: &[(&str, &str)]| {
+            let mut all = vec![(HEADER, SECRET)];
+            all.extend_from_slice(pairs);
+            site.identify(&request(&all))
+        };
+        // a login without its id, or an id without a login that is not a guest's
+        assert_eq!(refused(&[(USER_HEADER, "alice")]), Err(Refusal::NoLogin));
+        assert_eq!(
+            refused(&[(USER_HEADER, "alice"), (UID_HEADER, " ")]),
+            Err(Refusal::NoLogin)
+        );
+        // values no person has (a tab is the one control character a header takes)
+        for odd in ["a\tb".to_owned(), "x".repeat(129)] {
+            assert_eq!(
+                refused(&[(USER_HEADER, &odd), (UID_HEADER, "u-1")]),
+                Err(Refusal::NoLogin)
+            );
+            assert_eq!(
+                refused(&[(USER_HEADER, "alice"), (UID_HEADER, &odd)]),
+                Err(Refusal::NoLogin)
+            );
+        }
+        // sent twice: whichever the proxy meant, it is not told apart
+        assert_eq!(
+            refused(&[
+                (UID_HEADER, "u-alice"),
+                (UID_HEADER, "u-bob"),
+                (USER_HEADER, "alice")
+            ]),
+            Err(Refusal::NoLogin)
+        );
+        assert_eq!(
+            refused(&[
+                (UID_HEADER, "u-alice"),
+                (USER_HEADER, "bob"),
+                (USER_HEADER, "alice")
+            ]),
+            Err(Refusal::NoLogin)
+        );
+    }
+
+    #[test]
+    fn a_person_with_their_id_name_email_and_groups() {
         let site = auth(AllowList::All, &[], false);
         let kim = person(site.identify(&request(&[
             (HEADER, SECRET),
+            (UID_HEADER, " 0b6f-kim "),
             (USER_HEADER, " Kim "),
-            (GROUPS_HEADER, "residents|kitchen-1"),
+            (GROUPS_HEADER, "residents,kitchen-1"),
             (NAME_HEADER, "Kim K."),
             (EMAIL_HEADER, "kim@example.org"),
-            (
-                MATRIX_IDS_HEADER,
-                "@kim:matrix.org, not an id, @kim:example.org, @kim:matrix.org",
-            ),
+            // a header that no longer exists says nothing
+            ("x-house-matrix-ids", "@kim:matrix.org"),
         ])));
+        assert_eq!(kim.uid, "0b6f-kim");
         assert_eq!(kim.login, "Kim");
         assert_eq!(kim.name, "Kim K.");
         assert_eq!(kim.email, "kim@example.org");
         assert_eq!(kim.groups, ["residents", "kitchen-1"]);
         let id = |s: &str| UserId::parse(s).unwrap();
         assert_eq!(kim.house_account, Some(id("@kim:example.org")));
-        assert_eq!(
-            kim.accounts,
-            [id("@kim:example.org"), id("@kim:matrix.org")]
-        );
         assert!(!kim.admin_group);
 
         // No name: the login. Names are UTF-8, not just what `to_str` takes.
         let jurgen = person(site.identify(&request(&[
             (HEADER, SECRET),
+            (UID_HEADER, "u-j"),
             (USER_HEADER, "Jürgen Ö"),
             (EMAIL_HEADER, "bad\tmail"),
         ])));
         assert_eq!(jurgen.name, "Jürgen Ö");
         assert_eq!(jurgen.email, "");
         assert_eq!(jurgen.house_account, None);
-        assert!(jurgen.accounts.is_empty());
-        let named = person(site.identify(&request(&[
-            (HEADER, SECRET),
-            (USER_HEADER, "olha"),
-            (NAME_HEADER, "Ольга"),
-        ])));
+        let named = person(site.identify(&alice(&[(NAME_HEADER, "Ольга")])));
         assert_eq!(named.name, "Ольга");
     }
 
     #[test]
-    fn logins_become_house_accounts_and_linked_accounts_are_capped() {
+    fn logins_become_house_accounts() {
         assert_eq!(
             house_account(" Alice ", "example.org").unwrap().as_str(),
             "@alice:example.org"
@@ -540,15 +573,5 @@ mod tests {
         for odd in ["a b", "", "jürgen", "kim+1", &"x".repeat(65)] {
             assert!(house_account(odd, "example.org").is_none(), "{odd}");
         }
-
-        let many: Vec<String> = (0..20).map(|i| format!("@u{i}:example.org")).collect();
-        let linked = many.join(",");
-        let house = house_account("kim", "example.org");
-        let with_house = with_linked(house.clone(), &linked);
-        assert_eq!(with_house.len(), MAX_ACCOUNTS);
-        assert_eq!(with_house.first(), house.as_ref());
-        // Without a house account, the linked ones fill every place.
-        assert_eq!(with_linked(None, &linked).len(), MAX_ACCOUNTS);
-        assert!(with_linked(None, "").is_empty());
     }
 }

@@ -554,10 +554,20 @@ series as `mxbot_labelled_gauge_omitted{bot, stage}` (`stage` `bot` from this fi
 The design is house-infra's docs/HOUSE-DIRECTORY.md; here what lives in this crate (feature
 `directory`):
 
-- `directory`: `People` (a person keyed by the provider's uuid; house account, links
-  (`matrix_ids`: entered by an admin or proved with a code, the same), their chosen account), `Contact` (chosen, unchosen, invalid;
-  the house account is never chosen for anyone), conflicts (an account two active people claim
-  counts for nobody), `Snapshot` (one read, its age, `is_stale`). A read is all or nothing.
+- `directory` (2026-12, the house directory): a client of the contract v1 (house-infra
+  `docs/DIRECTORY-CONTRACT.md`) and nothing else; the provider is the house directory's
+  business. `Directory::snapshot` reads `GET /v1/snapshot` with the bot's token, follows no
+  redirect and applies the consumer rules once (`directory::parse`: schema 1, `complete`,
+  `generated_at` younger than `stale_after`, people in it and someone active, ids and
+  usernames once, the full view with Matrix accounts); a read that breaks one is an error,
+  never a part. `Person` is the snapshot's person (`id`, `username`, `name`, `email`,
+  `active`, `groups`, `stay_until`, `matrix {house, linked, preferred}`). `Contact`: the
+  preferred account, or the house account when it is null; `Invalid` when the preferred one
+  is no link or two active people claim it (the directory refuses both; checked anyway).
+  `Snapshot::generated_at` is the age that counts. `Stale` and 5xx/429/unreachable are
+  outages (`is_outage`). `Directory::set_matrix` is the one write (plenum-bot's linking).
+  What the bots keep about a person is keyed by the username (permanent and unique), not the
+  id, so a change of provider changes none of it.
 - Groups (2026-10-31): the directory says who is in which group, the bots' configs what a
   group means. The house's model: `residents` are the full members (house plenum, finance,
   shared passwords); `subtenants` live here for a while with a kitchen of their own (its group:
@@ -566,17 +576,12 @@ The design is house-infra's docs/HOUSE-DIRECTORY.md; here what lives in this cra
   name still works), plenum-bot's `[members] subtenant_groups` lets them into the kitchens'
   rooms, whose `membership::Rule::require` (plenum-bot) is therefore a list (in any of them; empty: no
   rule; every group named must be known, else `Skip::UnknownGroup`). "Full member" is
-  `residents` alone: the house plenum's room, private plenums (finance). Link requests and
-  direct chats (`rooms::known_accounts`) follow the managed groups, so a subtenant in a
+  `residents` alone: the house plenum's room, private plenums (finance). Linking (plenum-bot)
+  and direct chats (`rooms::known_accounts`) follow the managed groups, so a subtenant in a
   kitchen's group may link accounts and write to plenum-bot like a resident.
-- `Person::stay_until` (2026-10-31, `[directory] stay_until_attribute`, default `stay_until`):
-  the last day of a person's stay, "YYYY-MM-DD" (or a timestamp starting with that date, as a
-  YAML editor may store it), read for everyone (deactivated people too: the consumer skips
-  them); unset, empty or unreadable is None with a debug log, never a failed read. Nothing in
-  this crate acts on it: plenum-bot reminds the admins before it, on the day and when overdue
-  (its `stay` module); nobody is locked or removed for it.
-- `link`: the link code a person gets from the directory bot for `!link <username>` and enters
-  in the provider's flow; the provider computes the same code (shared test vectors).
+- `Person::stay_until`: the last day of a person's stay, from the snapshot. Nothing in this
+  crate acts on it: plenum-bot reminds the admins before it, on the day and when overdue (its
+  `stay` module); nobody is locked or removed for it.
 - `membership` (house-directory): the guard against removing many at once, shared by
   plenum-bot and cleaning-bot: `removal_limit` (20 % of the room's or group's people, at least
   2; decision of 2026-11-28: unchanged) and `digest` (the fingerprint an admin's confirmation
@@ -611,36 +616,17 @@ The design is house-infra's docs/HOUSE-DIRECTORY.md; here what lives in this cra
 - `admin::Admins`: the configured admins plus, with `[security] admin_groups`, the house
   accounts of those groups' members while the last read is fresh. Shared by the admin console
   and the invite policy; a linked account is never an admin.
-- Link requests (`directory::LinkRequest`, `[directory] link_request_attribute`, default
-  `matrix_link_request`): the flow `house-matrix-accounts` writes `{"id": "@x:server", "at":
-  <unix s>}` on a logged-in person who named an account without a code (one per person,
-  removed when the link succeeds). `Directory::link_requests(groups)` reads only them, and
-  only of the active people in one of `groups` (the groups whose rooms the bot manages;
-  plenum-bot: its plenums' `group` and `require_group`, so a guest or a former resident whose
-  user is still active asks for nothing): active users with their groups, with Authentik's
-  `attributes={"matrix_link_request__isnull": false}` filter (verified on 2026.8.5;
-  `LINK_REQUEST_FILTER` switches it off, an attribute name a Django lookup cannot carry goes
-  without it, a 400 falls back to every active user, remembered for the life of the process
-  with one warning). The requests are picked out of the answer either way, a malformed value
-  is no request, and the read is no part of a `Snapshot` (not all or nothing; it decides
-  nothing about rooms or rights). Fresh: younger than a slot, at most 5 minutes ahead
-  (`LinkRequest::is_fresh`). A request carries the person's login, not their shown name: the
-  bot writes to an account anyone may name, and a name the person edits would carry their
-  text into that message.
 - `rooms::DmAccounts` (in `InvitePolicy`, `Bot::dm_accounts`): accounts that may open a
   private direct chat besides the admins and `dm_rooms`, like `Admins`' part from the groups
   an expiring shared set: every account the directory recognises as an active person's in
   one of the bot's groups (`known_accounts(people, groups)`: `People::accounts`, conflicts,
   deactivated people and people outside those groups out), until the read's time plus
-  `stale_after` (`follow(snapshot, cfg, groups)`), and the account of each fresh link request
-  (of those people, as read) off the house's server, until its time plus a slot (`announce`). Such an invite is joined and
+  `stale_after` (`follow(snapshot, cfg, groups)`). Such an invite is joined and
   kept only if `is_private_dm` (as with `dm_rooms`). `InvitePolicy::plan` is the pure
   decision. A bot that fills the set calls `wait_for_first_read` before its first sync:
   until the first `set_known`, a direct-chat invite nobody else allows stays pending instead
   of being rejected, and `Bot::process_pending_invites` after that read takes it up (also
-  the ones from before the start). plenum-bot fills it and sends the codes (its
-  `link_delivery`, which names only the asking login, as code, and writes to one account at
-  most 3 times a day whoever asks); what a non-admin may do in such a chat is the bot's
+  the ones from before the start). plenum-bot fills it; what a non-admin may do in such a chat is the bot's
   business (plenum-bot: `!link` only; its own room, where `!plenum` gives the overview, is
   known by the room ID its homeserver resolves the bot's alias to, never by the
   `m.room.canonical_alias` a room names itself).

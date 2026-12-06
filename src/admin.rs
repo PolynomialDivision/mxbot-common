@@ -167,7 +167,7 @@ impl Admins {
     ) {
         self.set_from_groups(
             from_groups(&snapshot.people, groups),
-            snapshot.read_at + cfg.stale_after(),
+            snapshot.generated_at + cfg.stale_after(),
         );
     }
 }
@@ -179,7 +179,7 @@ pub fn from_groups(people: &crate::directory::People, groups: &[String]) -> Hash
     people
         .active()
         .filter(|p| groups.iter().any(|g| p.groups.contains(g)))
-        .filter_map(|p| p.house.as_ref())
+        .map(|p| &p.matrix.house)
         .filter(|house| !people.is_conflict(house))
         .cloned()
         .collect()
@@ -986,29 +986,23 @@ mod tests {
     #[cfg(feature = "directory")]
     #[test]
     fn admin_groups_give_house_accounts_only() {
-        use crate::directory::{Choice, Link, People, Person};
-        let person = |id: &str, groups: &[&str], active: bool, links: &[&str]| {
-            let house = OwnedUserId::try_from(format!("@{id}:house.org")).unwrap();
-            let links: Vec<Link> = links
-                .iter()
-                .map(|l| Link {
-                    id: OwnedUserId::try_from(*l).unwrap(),
-                })
-                .collect();
-            Person {
-                id: id.into(),
-                username: id.into(),
-                name: String::new(),
-                active,
-                accounts: std::iter::once(house.clone())
-                    .chain(links.iter().map(|l| l.id.clone()))
+        use crate::directory::{Matrix, People, Person};
+        let person = |id: &str, groups: &[&str], active: bool, links: &[&str]| Person {
+            id: id.into(),
+            username: id.into(),
+            name: String::new(),
+            email: None,
+            active,
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+            stay_until: None,
+            matrix: Matrix {
+                house: OwnedUserId::try_from(format!("@{id}:house.org")).unwrap(),
+                linked: links
+                    .iter()
+                    .map(|l| OwnedUserId::try_from(*l).unwrap())
                     .collect(),
-                groups: groups.iter().map(|g| g.to_string()).collect(),
-                house: Some(house),
-                links,
-                choice: Choice::None,
-                stay_until: None,
-            }
+                preferred: None,
+            },
         };
         let people = People::new(vec![
             person("anna", &["it-admins"], true, &["@anna:matrix.org"]),

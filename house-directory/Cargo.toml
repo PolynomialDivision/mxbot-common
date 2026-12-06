@@ -2,12 +2,12 @@
 name = "house-directory"
 version = "0.1.0"
 edition = "2021"
-description = "The house's directory, link codes, rooms that follow it and the websites' forward-auth identity, for the mxbot fleet (Matrix IDs only, no Matrix runtime)"
+description = "The house directory's client, rooms that follow it and the websites' forward-auth identity, for the mxbot fleet (Matrix IDs only, no Matrix runtime)"
 
 [features]
 default = []
-# The house's directory (src/directory.rs), link codes (src/link.rs) and the guard against
-# removing many at once (src/membership.rs): plenum-bot, cleaning-bot.
+# The house directory's client (src/directory.rs) and the guard against removing many at
+# once (src/membership.rs): plenum-bot, cleaning-bot, schnaeppchenjaeger-bot.
 directory = ["dep:chrono", "dep:reqwest", "dep:serde_json", "dep:sha2"]
 # Forward-auth identity and the page language of the bots' websites (src/web.rs):
 # cleaning-bot, schnaeppchenjaeger-bot.
@@ -24,7 +24,7 @@ reqwest    = { version = "0.13", default-features = false, features = ["rustls"]
 ruma       = { version = "0.18", default-features = false }
 serde      = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
-# Link codes (HMAC-SHA256) and the digest of a held plan.
+# The digest of a held plan.
 sha2       = { version = "0.10", optional = true }
 # The proxy secret compared in constant time (web); already in the tree through vodozemac.
 subtle     = { version = "2.6", optional = true }

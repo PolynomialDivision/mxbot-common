@@ -4,13 +4,13 @@
 //! `[security] dm_rooms`, and, for a bot that reads the house directory, the accounts in
 //! [`DmAccounts`]: every account the directory recognises as an active person's in the groups
 //! whose rooms the bot manages while its read may be used (not a guest's, not a former
-//! resident's), and each account such a person just asked to link (a link request) for a slot. Such
-//! a chat is joined, then kept only while it is the bot and that account alone, encrypted
+//! resident's). Such a chat is joined, then kept only while it is the bot and that account alone, encrypted
 //! ([`crate::private::is_private_dm`]); what the bot answers there is its own business (plenum-bot:
-//! `!link` only).
+//! `!link` only). An account a bot invites itself (plenum-bot asking an external account to
+//! confirm a link) needs none of this: the bot made that chat.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{Arc, RwLock},
     time::{Duration, SystemTime},
 };
@@ -73,12 +73,9 @@ impl DynamicRooms {
 
 /// Accounts that may open a private direct chat with the bot for a while, besides the admins
 /// and `dm_rooms`: a shared handle (the bot's directory loop fills it, the invite handler reads
-/// it), cheap to clone. Two parts, each expiring by itself:
-/// * `known`: the accounts the directory recognises as active people's in the bot's groups
-///   ([`known_accounts`]), until the read is too old ([`DmAccounts::follow`]); a later read
-///   replaces them;
-/// * `announced`: the account of each fresh link request, until a slot after it was made
-///   ([`DmAccounts::announce`]); a later call replaces them.
+/// it), cheap to clone: the accounts the directory recognises as active people's in the bot's
+/// groups ([`known_accounts`]), until the read is too old ([`DmAccounts::follow`]); a later
+/// read replaces them.
 ///
 /// A bot that will fill it calls [`DmAccounts::wait_for_first_read`] before its first sync:
 /// until the first [`DmAccounts::set_known`], a direct-chat invite nobody else allows is left
@@ -92,7 +89,6 @@ pub struct DmAccounts(Arc<RwLock<DmAccountsInner>>);
 struct DmAccountsInner {
     known: HashSet<OwnedUserId>,
     known_until: Option<SystemTime>,
-    announced: HashMap<OwnedUserId, SystemTime>,
     /// Set by `wait_for_first_read`, cleared by the first `set_known`.
     waiting: bool,
 }
@@ -100,7 +96,7 @@ struct DmAccountsInner {
 /// What [`DmAccounts`] says about a direct chat from an account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmVerdict {
-    /// Known or announced now: join, and keep it if it is private.
+    /// Known now: join, and keep it if it is private.
     Allowed,
     /// Not known, but the directory has not been read yet: leave the invite pending.
     Wait,
@@ -135,17 +131,6 @@ impl DmAccounts {
         inner.waiting = false;
     }
 
-    /// The accounts of fresh link requests, each valid until its own time. Replaces the
-    /// previous ones.
-    pub fn set_announced(&self, accounts: impl IntoIterator<Item = (OwnedUserId, SystemTime)>) {
-        let mut announced: HashMap<OwnedUserId, SystemTime> = HashMap::new();
-        for (account, until) in accounts {
-            let entry = announced.entry(account).or_insert(until);
-            *entry = (*entry).max(until);
-        }
-        self.write().announced = announced;
-    }
-
     pub fn verdict(&self, account: &UserId) -> DmVerdict {
         self.verdict_at(account, SystemTime::now())
     }
@@ -154,11 +139,7 @@ impl DmAccounts {
         let inner = self.read();
         let known =
             inner.known_until.is_some_and(|until| now <= until) && inner.known.contains(account);
-        let announced = inner
-            .announced
-            .get(account)
-            .is_some_and(|until| now < *until);
-        if known || announced {
+        if known {
             DmVerdict::Allowed
         } else if inner.waiting {
             DmVerdict::Wait
@@ -188,23 +169,13 @@ impl DmAccounts {
     ) {
         self.set_known(
             known_accounts(&snapshot.people, groups),
-            snapshot.read_at + cfg.stale_after(),
+            snapshot.generated_at + cfg.stale_after(),
         );
-    }
-
-    /// The accounts of the fresh link requests among `requests` ([`announced_accounts`]).
-    pub fn announce(
-        &self,
-        requests: &[crate::directory::LinkRequest],
-        house_server: &str,
-        now: SystemTime,
-    ) {
-        self.set_announced(announced_accounts(requests, house_server, now));
     }
 }
 
 /// Every account the directory recognises as the person's ([`People::accounts`]: the house
-/// account and the links, an account two people claim counts for nobody) of each active person
+/// account and the linked ones, an account two people claim counts for nobody) of each active person
 /// in one of `groups`: the groups whose rooms the bot manages (plenum-bot: its plenums' groups
 /// and the groups these require), so only the people the house rooms are for may write to the
 /// bot, not a guest or a former resident whose user is still active. Nobody's of deactivated
@@ -221,22 +192,6 @@ pub fn known_accounts(
         .filter(|p| p.groups.iter().any(|g| groups.contains(g)))
         .flat_map(|p| people.accounts(p))
         .map(UserId::to_owned)
-        .collect()
-}
-
-/// The account of each fresh link request ([`crate::directory::LinkRequest::is_fresh`]) with
-/// how long it counts. An account on the house's server is left out: it needs no link (its
-/// person is known through the login, and [`known_accounts`] has it).
-#[cfg(feature = "directory")]
-pub fn announced_accounts(
-    requests: &[crate::directory::LinkRequest],
-    house_server: &str,
-    now: SystemTime,
-) -> Vec<(OwnedUserId, SystemTime)> {
-    requests
-        .iter()
-        .filter(|r| r.is_fresh(now) && r.account.server_name().as_str() != house_server)
-        .map(|r| (r.account.clone(), r.until()))
         .collect()
 }
 
@@ -812,11 +767,10 @@ mod tests {
     }
 
     #[test]
-    fn known_and_announced_accounts_may_open_a_direct_chat_until_they_expire() {
+    fn known_accounts_may_open_a_direct_chat_until_they_expire() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let dm = DmAccounts::default();
         let anna = user_id!("@anna:matrix.org");
-        let ben = user_id!("@ben:example.org");
         assert_eq!(dm.verdict_at(anna, at), DmVerdict::Unknown);
         dm.set_known(
             HashSet::from([anna.to_owned()]),
@@ -832,24 +786,7 @@ mod tests {
             dm.verdict_at(anna, at + Duration::from_secs(3601)),
             DmVerdict::Unknown
         );
-        // announced (a link request): for its own time, the known part apart
-        dm.set_announced([
-            (ben.to_owned(), at + Duration::from_secs(600)),
-            (ben.to_owned(), at + Duration::from_secs(1800)),
-        ]);
-        assert_eq!(dm.verdict_at(ben, at), DmVerdict::Allowed);
-        assert_eq!(
-            dm.verdict_at(ben, at + Duration::from_secs(1799)),
-            DmVerdict::Allowed,
-            "the later of two times counts"
-        );
-        assert_eq!(
-            dm.verdict_at(ben, at + Duration::from_secs(1800)),
-            DmVerdict::Unknown
-        );
-        // a later call replaces them
-        dm.set_announced([]);
-        assert_eq!(dm.verdict_at(ben, at), DmVerdict::Unknown);
+        // a later read replaces them
         dm.set_known(HashSet::new(), at + Duration::from_secs(3600));
         assert_eq!(dm.verdict_at(anna, at), DmVerdict::Unknown);
     }
@@ -864,10 +801,6 @@ mod tests {
         // a clone (the invite handler's) sees the same
         let handler = dm.clone();
         assert_eq!(handler.verdict_at(anna, at), DmVerdict::Wait);
-        // an announced account is in before the first read
-        dm.set_announced([(anna.to_owned(), at + Duration::from_secs(60))]);
-        assert_eq!(handler.verdict_at(anna, at), DmVerdict::Allowed);
-        dm.set_announced([]);
         // the first read ends the wait: unknown is unknown from then on
         dm.set_known(HashSet::new(), at + Duration::from_secs(3600));
         assert!(!handler.is_waiting());
@@ -889,10 +822,10 @@ mod tests {
         );
         assert_eq!(p.dm_accounts.verdict(anna), DmVerdict::Unknown);
         let filled_by_the_bot = p.dm_accounts.clone();
-        filled_by_the_bot.set_announced([(
-            anna.to_owned(),
+        filled_by_the_bot.set_known(
+            HashSet::from([anna.to_owned()]),
             SystemTime::now() + Duration::from_secs(1800),
-        )]);
+        );
         assert_eq!(p.dm_accounts.verdict(anna), DmVerdict::Allowed);
         assert_eq!(
             p.dm_accounts.verdict(user_id!("@eve:matrix.org")),
@@ -906,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_for_a_direct_chat_from_an_announced_account_and_from_an_unknown_one() {
+    fn the_plan_for_a_direct_chat_from_a_known_account_and_from_an_unknown_one() {
         let now = SystemTime::now();
         let mut p = policy(
             UserAllowList::Only(HashSet::new()),
@@ -915,10 +848,10 @@ mod tests {
         let anna = Some(user_id!("@anna:matrix.org"));
         let eve = Some(user_id!("@eve:matrix.org"));
         let dm = room_id!("!dm:matrix.org");
-        p.dm_accounts.set_announced([(
-            user_id!("@anna:matrix.org").to_owned(),
-            now + Duration::from_secs(1800),
-        )]);
+        p.dm_accounts.set_known(
+            HashSet::from([user_id!("@anna:matrix.org").to_owned()]),
+            now + Duration::from_secs(1799),
+        );
         assert_eq!(p.plan(anna, dm, true, now), InvitePlan::PrivateDm);
         assert_eq!(
             p.plan(eve, dm, true, now),
@@ -939,7 +872,7 @@ mod tests {
             p.plan(Some(user_id!("@admin:example.org")), dm, true, now),
             InvitePlan::Join
         );
-        // with dm_rooms: the server is asked about the unknown one, not about the announced one
+        // with dm_rooms: the server is asked about the unknown one, not about the known one
         p.dm_rooms = Arc::new(vec![room_id!("!house:example.org").to_owned()]);
         assert_eq!(p.plan(anna, dm, true, now), InvitePlan::PrivateDm);
         assert_eq!(
@@ -968,29 +901,23 @@ mod tests {
     #[cfg(feature = "directory")]
     #[test]
     fn known_accounts_are_active_peoples_of_the_groups_without_conflicts() {
-        use crate::directory::{Choice, Link, People, Person};
-        let person = |id: &str, active: bool, links: &[&str], groups: &[&str]| {
-            let house = OwnedUserId::try_from(format!("@{id}:house.org")).unwrap();
-            let links: Vec<Link> = links
-                .iter()
-                .map(|l| Link {
-                    id: OwnedUserId::try_from(*l).unwrap(),
-                })
-                .collect();
-            Person {
-                id: id.into(),
-                username: id.into(),
-                name: String::new(),
-                active,
-                accounts: std::iter::once(house.clone())
-                    .chain(links.iter().map(|l| l.id.clone()))
+        use crate::directory::{Matrix, People, Person};
+        let person = |id: &str, active: bool, links: &[&str], groups: &[&str]| Person {
+            id: id.into(),
+            username: id.into(),
+            name: String::new(),
+            email: None,
+            active,
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+            stay_until: None,
+            matrix: Matrix {
+                house: OwnedUserId::try_from(format!("@{id}:house.org")).unwrap(),
+                linked: links
+                    .iter()
+                    .map(|l| OwnedUserId::try_from(*l).unwrap())
                     .collect(),
-                groups: groups.iter().map(|g| (*g).to_owned()).collect(),
-                house: Some(house),
-                links,
-                choice: Choice::None,
-                stay_until: None,
-            }
+                preferred: None,
+            },
         };
         let people = People::new(vec![
             person(
@@ -1021,12 +948,10 @@ mod tests {
         let snapshot = crate::directory::Snapshot {
             people,
             groups: managed.clone(),
-            read_at: SystemTime::now(),
+            generated_at: SystemTime::now(),
         };
-        let cfg: crate::directory::DirectoryConfig = toml::from_str(
-            "provider = \"authentik\"\napi_url = \"https://login.example.org/api/v3\"",
-        )
-        .unwrap();
+        let cfg: crate::directory::DirectoryConfig =
+            toml::from_str("url = \"http://directory:8080\"").unwrap();
         dm.follow(&snapshot, &cfg, &managed);
         assert_eq!(dm.verdict(user_id!("@ben:house.org")), DmVerdict::Allowed);
         assert_eq!(
@@ -1035,44 +960,6 @@ mod tests {
         );
         assert_eq!(
             dm.verdict(user_id!("@former:house.org")),
-            DmVerdict::Unknown
-        );
-    }
-
-    #[cfg(feature = "directory")]
-    #[test]
-    fn announced_accounts_are_fresh_requests_off_the_house_server() {
-        use crate::directory::LinkRequest;
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let request = |account: &str, ago: i64| LinkRequest {
-            person: account.into(),
-            username: "x".into(),
-            account: OwnedUserId::try_from(account).unwrap(),
-            at: chrono::DateTime::from_timestamp(1_800_000_000 - ago, 0).unwrap(),
-            linked: Vec::new(),
-        };
-        let requests = [
-            request("@anna:matrix.org", 60),
-            request("@old:matrix.org", 1800),
-            request("@ahead:matrix.org", -301),
-            request("@house:house.org", 0),
-        ];
-        let announced = announced_accounts(&requests, "house.org", now);
-        assert_eq!(
-            announced,
-            [(
-                user_id!("@anna:matrix.org").to_owned(),
-                now + Duration::from_secs(1740)
-            )]
-        );
-        let dm = DmAccounts::default();
-        dm.announce(&requests, "house.org", now);
-        assert_eq!(
-            dm.verdict_at(user_id!("@anna:matrix.org"), now),
-            DmVerdict::Allowed
-        );
-        assert_eq!(
-            dm.verdict_at(user_id!("@old:matrix.org"), now),
             DmVerdict::Unknown
         );
     }
