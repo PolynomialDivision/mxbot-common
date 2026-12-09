@@ -14,7 +14,7 @@ members = ["house-calendar", "house-directory"]
 default = []
 # A mock homeserver for tests (src/testing.rs): matrix-sdk's test helpers and the harness
 # that starts a bot against them.
-testing = ["matrix-sdk/testing", "dep:matrix-sdk-test", "dep:wiremock"]
+testing = ["matrix-sdk/testing", "dep:matrix-sdk-test", "dep:wiremock", "tokio/test-util"]
 # iCalendar and CalDAV (`calendar`, the crate house-calendar): calendar-bot, plenum-bot,
 # cleaning-bot, kummerkasten-bot.
 calendar = ["dep:house-calendar"]
@@ -26,7 +26,7 @@ directory = ["house-directory/directory"]
 markdown = ["dep:pulldown-cmark"]
 # Time zone and DST rule (src/clock.rs), scheduled jobs (src/schedule.rs): calendar-bot, radar-bot,
 # geoguessr-bot, quiz-bot, garbage-bot.
-schedule = ["dep:chrono", "dep:chrono-tz"]
+schedule = ["dep:chrono-tz"]
 # The outbox's SQLite store (outbox::sqlite). The `sqlite` module itself is always built: the
 # inbound pipeline keeps its ledger in it (src/dispatch/ledger.rs).
 sqlite = []
@@ -36,9 +36,9 @@ web = ["house-directory/web"]
 
 [dependencies]
 anyhow             = "1"
-chrono             = { version = "0.4", features = ["serde"], optional = true }
+chrono             = { version = "0.4", features = ["serde"] }
 chrono-tz          = { version = "0.10", optional = true }
-futures-util       = "0.3"
+futures-util       = { version = "0.3", features = ["channel", "io", "sink"] }
 # The workspace's crates without the Matrix runtime (re-exported: calendar; allow-lists,
 # directory, membership, web).
 house-calendar     = { path = "house-calendar", optional = true }
@@ -65,21 +65,67 @@ matrix-sdk         = { git = "https://github.com/PolynomialDivision/matrix-rust-
 matrix-sdk-crypto  = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0" }
 # Sync responses and events for the mock homeserver (testing).
 matrix-sdk-test    = { git = "https://github.com/PolynomialDivision/matrix-rust-sdk", branch = "cleartext-content-0.20.0", optional = true }
-# SQLite stores (sqlite, the inbound ledger): the version the SDK's sqlite store already links;
-# no bundled build here.
-rusqlite           = { version = "0.41", default-features = false }
-serde              = { version = "1", features = ["derive"] }
+# SQLite stores (sqlite, the inbound ledger) and the SDK's: the system's SQLite for the whole
+# fleet (libsqlite3-0 in every image), never `bundled`: telegram-mirror-bot also links libsql's
+# own SQLite (grammers' session store), and two static copies do not link together.
+rusqlite           = { version = "0.41", features = ["chrono", "serde_json"] }
+serde              = { version = "1", features = ["alloc", "derive"] }
 # Stable transaction IDs (send::txn_for); the SDK has it already.
 sha2               = "0.10"
 serde_json         = "1"
 # Names unknown config keys (config::load_toml), so a typo does not silently keep a default.
 serde_ignored      = "0.1"
-tokio              = { version = "1", features = ["fs", "io-util", "macros", "rt", "signal", "sync", "time"] }
+tokio              = { version = "1", features = ["full"] }
 toml               = "1"
-tracing            = "0.1"
+tracing            = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # The mock homeserver's own answers (testing); matrix-sdk's test helpers use it already.
 wiremock           = { version = "0.6", optional = true }
+
+# One build of the shared crates for the whole fleet. Every bot depends on this crate, so cargo's
+# feature unification gives each bot at least the features named here (and above: tokio, reqwest,
+# rusqlite, serde, tracing, futures-util, chrono): together the features any bot, or any of its
+# other dependencies, turns on for a crate that matrix-sdk or this crate builds on. A crate is
+# compiled once and reused (the shared target directory, sccache in the image builds) only when
+# its features are the same; one bot with one more tokio feature, or with axum (hyper's server),
+# compiled its own tokio → hyper → reqwest → matrix-sdk chain, and every crate depending on it.
+# Unused here; nothing but features. house-infra's tools/bots/fleet-config.py names a crate
+# whose features (or version) differ between the bots: add the feature here, not in the bot.
+bytemuck           = { version = "1", default-features = false, features = ["aarch64_simd", "extern_crate_alloc"] }
+bytes              = { version = "1", features = ["serde"] }
+crc32fast          = "1"
+digest             = { version = "0.10", features = ["mac"] }
+futures-channel    = { version = "0.3", features = ["sink"] }
+futures-io         = "0.3"
+hyper              = { version = "1", features = ["server"] }
+hyper-util         = { version = "0.1", features = ["client-proxy-system", "server", "service"] }
+idna               = "1"
+libc               = { version = "0.2", features = ["extra_traits"] }
+mime_guess         = "2"
+num-traits         = { version = "0.2", features = ["i128"] }
+pbkdf2             = "0.13"
+# rand 0.9's thread_rng (tuneguessr-bot): the SDK builds on rand_core 0.9 too.
+rand_core_09       = { package = "rand_core", version = "0.9", features = ["os_rng", "std"] }
+regex              = "1"
+# Its default TLS is rustls with aws-lc-rs, as the SDK's; system-proxy acts on Windows and macOS only.
+reqwest            = { version = "0.13", features = ["brotli", "cookies", "deflate", "gzip", "json", "multipart", "stream", "zstd"] }
+simd-adler32       = "0.3"
+stable_deref_trait = "1"
+tempfile           = "3"
+time               = { version = "0.3", features = ["macros", "parsing"] }
+tokio-stream       = { version = "0.1", features = ["time"] }
+tower              = { version = "0.5", default-features = false, features = ["log", "make", "tracing"] }
+uuid               = { version = "1", features = ["v4", "v5"] }
+
+# The same for the crates the build scripts and proc macros (ruma-macros) are built with: cargo
+# resolves their features apart from the bots' code.
+[build-dependencies]
+either             = "1"
+serde_core         = "1"
+
+# Those, and the fleet block above, are unused on purpose (cargo warns about the build ones).
+[lints.cargo]
+unused_dependencies = "allow"
 
 [dev-dependencies]
 # The mock homeserver in the unit tests, whatever the features (src/testing.rs).

@@ -4,7 +4,9 @@
 //! by tokio) while the sync keeps the heartbeat fresh: the container stays "healthy" and the
 //! bot is half dead. Spawned with [`supervise`] instead, its end, error or panic is logged and
 //! ends the process; the container's restart policy starts the bot again, and health-bot sees
-//! the restart. Bots build with `panic = "abort"` too, so a panic anywhere does the same.
+//! the restart. Elsewhere a panic ends only its own task (the bots build with
+//! `panic = "unwind"`; an event handler's is logged and counted by [`crate::dispatch`]), so a
+//! loop that must keep running belongs here.
 //!
 //! A loop that works in rounds (every minute, every few minutes) can also hang, waiting for an
 //! answer that never comes. [`supervise_ticking`] gives it an [`Alive`] to [`tick`](Alive::tick)
