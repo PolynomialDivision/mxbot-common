@@ -77,7 +77,7 @@ impl Ctx {
                 "note",
             ],
             Ctx::Edge => &["type", "confidence"],
-            Ctx::Opening => &["id", "type", "at", "width", "confidence", "note"],
+            Ctx::Opening => &["id", "type", "at", "width", "into", "confidence", "note"],
             Ctx::History => &["at", "op", "floors", "args", "note"],
             Ctx::Transform | Ctx::Edges | Ctx::Other => &[],
         }

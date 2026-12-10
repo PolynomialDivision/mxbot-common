@@ -36,8 +36,10 @@ const USAGE: &str = "usage:
         (left/right as seen from --from towards --to on the drawing, y downwards;
          --edge-type and --confidence go on the new wall, --source on both pieces)
   house-plan opening add MODEL.json --floor F --type door|window|passage --at X,Y --width W
+        [--into ROOM|outside] [--confidence C] [--note TEXT]
+  house-plan opening set MODEL.json --id ID [--type T] [--width W] [--into ROOM|outside|\"\"]
         [--confidence C] [--note TEXT]
-  house-plan opening set MODEL.json --id ID [--type T] [--width W] [--confidence C] [--note TEXT]
+        (--into: the room a door leaf swings into)
   house-plan opening remove MODEL.json --id ID
   house-plan add-floor MODEL.json --id ID --level N --name NAME --from FLOOR [--note TEXT]
         [--only-stacks STACK,…|--without-stacks STACK,…]
@@ -376,7 +378,7 @@ fn run(raw: Vec<String>) -> Result<bool> {
             let Some((action, rest)) = rest.split_first() else {
                 bail!("opening add|set|remove …\n{USAGE}");
             };
-            let fields = ["--type", "--width", "--confidence", "--note"];
+            let fields = ["--type", "--width", "--into", "--confidence", "--note"];
             match action.as_str() {
                 "add" => {
                     let values = [&["--floor", "--at"][..], &fields].concat();
@@ -388,6 +390,7 @@ fn run(raw: Vec<String>) -> Result<bool> {
                         kind: args.name("--type")?.context("--type is required")?,
                         at: args.point("--at")?,
                         width: args.number("--width")?.context("--width is required")?,
+                        into: args.get("--into"),
                         confidence: args.name("--confidence")?,
                         note: args.get("--note").unwrap_or_default(),
                     };
@@ -411,6 +414,7 @@ fn run(raw: Vec<String>) -> Result<bool> {
                     let props = OpeningProps {
                         kind: args.name("--type")?,
                         width: args.number("--width")?,
+                        into: args.get("--into"),
                         confidence: args.name("--confidence")?,
                         note: args.get("--note"),
                     };

@@ -18,6 +18,8 @@ pub struct OpeningOptions {
     /// Snapped onto the nearest wall, which must be at most 0.4 m away.
     pub at: Point,
     pub width: f64,
+    /// The room a door swings into, or `outside`.
+    pub into: Option<String>,
     /// Default `probable`, as in the editor.
     pub confidence: Option<Confidence>,
     pub note: String,
@@ -28,6 +30,8 @@ pub struct OpeningOptions {
 pub struct OpeningProps {
     pub kind: Option<OpeningType>,
     pub width: Option<f64>,
+    /// `Some("")` clears it.
+    pub into: Option<String>,
     pub confidence: Option<Confidence>,
     pub note: Option<String>,
 }
@@ -71,6 +75,7 @@ pub fn add_opening(model: &mut Model, opts: &OpeningOptions, at: &str) -> Result
         kind: opts.kind,
         at: snapped,
         width,
+        into: opts.into.clone().filter(|v| !v.is_empty()),
         confidence: opts.confidence.unwrap_or(Confidence::Probable),
         note: opts.note.clone(),
         extra: Default::default(),
@@ -97,6 +102,9 @@ pub fn set_opening(model: &mut Model, id: &str, props: &OpeningProps, at: &str) 
         ensure!(v.is_finite() && v > 0.0, "width {v} is not positive");
         args.insert("width".into(), json!(r3(v)));
     }
+    if let Some(v) = &props.into {
+        args.insert("into".into(), v.clone().into());
+    }
     if let Some(v) = props.confidence {
         args.insert("confidence".into(), name_of(&v).into());
     }
@@ -105,7 +113,7 @@ pub fn set_opening(model: &mut Model, id: &str, props: &OpeningProps, at: &str) 
     }
     ensure!(
         !args.is_empty(),
-        "nothing to set (type, width, confidence or note)"
+        "nothing to set (type, width, into, confidence or note)"
     );
     let (floor, o) = model
         .floors
@@ -120,6 +128,9 @@ pub fn set_opening(model: &mut Model, id: &str, props: &OpeningProps, at: &str) 
     }
     if let Some(v) = props.width {
         o.width = r3(v);
+    }
+    if let Some(v) = &props.into {
+        o.into = Some(v.clone()).filter(|v| !v.is_empty());
     }
     if let Some(v) = props.confidence {
         o.confidence = v;
@@ -172,11 +183,40 @@ mod tests {
             kind: OpeningType::Door,
             at,
             width: 0.9,
+            into: None,
             confidence: None,
             note: "n".into(),
         }
     }
 
+    #[test]
+    fn a_door_swings_into_a_room_of_its_floor() {
+        let mut m = small();
+        let room = m.floors[0].rooms[0].id.clone();
+        let opts = OpeningOptions {
+            into: Some(room.clone()),
+            ..door([4.1, 1.5])
+        };
+        let id = add_opening(&mut m, &opts, AT).unwrap();
+        assert_eq!(m.floors[0].openings.last().unwrap().into, Some(room));
+        assert!(crate::validate(&m)
+            .iter()
+            .all(|i| i.severity != crate::Severity::Error));
+        let props = OpeningProps {
+            into: Some("nowhere".into()),
+            ..Default::default()
+        };
+        set_opening(&mut m, &id, &props, AT).unwrap();
+        assert!(crate::validate(&m)
+            .iter()
+            .any(|i| i.severity == crate::Severity::Error));
+        let props = OpeningProps {
+            into: Some(String::new()),
+            ..Default::default()
+        };
+        set_opening(&mut m, &id, &props, AT).unwrap();
+        assert_eq!(m.floors[0].openings.last().unwrap().into, None);
+    }
     #[test]
     fn add_snaps_to_the_wall_and_never_reuses_a_retired_id() {
         let mut m = small();

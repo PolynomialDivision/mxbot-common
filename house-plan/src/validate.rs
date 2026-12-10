@@ -185,6 +185,15 @@ pub fn validate(model: &Model) -> Vec<Issue> {
                     format!("width {} is not positive", o.width),
                 );
             }
+            if let Some(into) = &o.into {
+                if into != "outside" && !f.rooms.iter().any(|r| &r.id == into) {
+                    out.error(
+                        fid,
+                        Some(&o.id),
+                        format!("swings into {into}, which is no room of this floor"),
+                    );
+                }
+            }
             let nearest = nearest_edge(f, o.at, false).map_or(f64::INFINITY, |(_, d)| d);
             if nearest > OPENING_MAX_DISTANCE {
                 out.error(

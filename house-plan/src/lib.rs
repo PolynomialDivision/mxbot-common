@@ -173,6 +173,9 @@ pub struct Opening {
     /// The centre of the opening.
     pub at: Point,
     pub width: f64,
+    /// The room a door leaf swings into (a room ID of the floor), or `outside`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
     #[serde(default)]
     pub confidence: Confidence,
     #[serde(default)]
