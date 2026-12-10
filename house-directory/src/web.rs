@@ -20,6 +20,8 @@
 //! from the directory's snapshot by [`WebPerson::uid`]. Their house account is
 //! [`house_account`] of their login (the username is the house account's localpart).
 //!
+//! [`site`]: the house bar's link home and the headers of pages and static assets.
+//!
 //! Framework-free: everything takes an `http::HeaderMap` (axum's is the same type).
 
 use std::fmt;
@@ -33,6 +35,7 @@ use tracing::warn;
 use crate::allow::AllowList;
 
 pub mod lang;
+pub mod site;
 
 pub const UID_HEADER: &str = "x-house-uid";
 pub const USER_HEADER: &str = "x-house-user";
