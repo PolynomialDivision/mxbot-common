@@ -17,7 +17,6 @@ use std::{
     collections::HashSet,
     fmt,
     future::Future,
-    sync::{LazyLock, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -466,21 +465,41 @@ impl CleartextMentions {
 
 /// The process's setting: set by [`crate::Bot::start`] from the `[matrix]` table, the default
 /// (on everywhere) until then.
-static CLEARTEXT_MENTIONS: LazyLock<RwLock<CleartextMentions>> = LazyLock::new(Default::default);
+#[cfg(not(test))]
+static CLEARTEXT_MENTIONS: std::sync::LazyLock<std::sync::RwLock<CleartextMentions>> =
+    std::sync::LazyLock::new(Default::default);
+
+// In this crate's own tests the setting is the test thread's: every test that starts a bot sets
+// it, and they run side by side, so one process-wide value changed under the test that had just
+// set its own.
+#[cfg(test)]
+thread_local! {
+    static CLEARTEXT_MENTIONS: std::cell::RefCell<CleartextMentions> = std::cell::RefCell::default();
+}
 
 /// Set whether and where a message's `m.mentions` go into the cleartext ([`CleartextMentions`]).
 pub fn set_cleartext_mentions(setting: CleartextMentions) {
-    *CLEARTEXT_MENTIONS
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = setting;
+    #[cfg(not(test))]
+    {
+        *CLEARTEXT_MENTIONS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = setting;
+    }
+    #[cfg(test)]
+    CLEARTEXT_MENTIONS.set(setting);
 }
 
 /// The setting now.
 pub fn cleartext_mentions() -> CleartextMentions {
-    CLEARTEXT_MENTIONS
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+    #[cfg(not(test))]
+    {
+        CLEARTEXT_MENTIONS
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+    #[cfg(test)]
+    CLEARTEXT_MENTIONS.with_borrow(Clone::clone)
 }
 
 /// Send `content` of `event_type` with `txn`: the SDK repeats the same request on transient

@@ -758,9 +758,6 @@ async fn a_scheduled_message_keeps_the_transaction_ids_of_scheduled_posts() {
 
 // ── Cleartext mentions ──────────────────────────────────────────────────────
 
-/// The setting is the process's: the tests that change it take turns.
-static SETTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 const BOB: &str = "@bob:example.org";
 const E2E: &str = "!e2e:example.org";
 const EXCEPT: &str = "!except:example.org";
@@ -853,7 +850,6 @@ fn to_bob() -> Message {
 
 #[tokio::test]
 async fn mentions_go_into_the_cleartext_of_encrypted_events_where_the_setting_says() {
-    let _turn = SETTING.lock().await;
     let server = MatrixMockServer::new().await;
     let (room, except) = encrypted_rooms(&server).await;
     let key = || SendKey::fresh();
@@ -967,7 +963,6 @@ async fn mentions_go_into_the_cleartext_of_encrypted_events_where_the_setting_sa
 
 #[tokio::test]
 async fn an_unencrypted_room_gets_the_message_as_it_is_whatever_the_setting() {
-    let _turn = SETTING.lock().await;
     let server = MatrixMockServer::new().await;
     let room = joined_room(&server, None).await;
     server.mock_room_send().ok(event_id!("$sent")).mount().await;
@@ -988,7 +983,6 @@ async fn an_unencrypted_room_gets_the_message_as_it_is_whatever_the_setting() {
 
 #[tokio::test]
 async fn the_bot_takes_the_setting_from_its_matrix_table() {
-    let _turn = SETTING.lock().await;
     let homeserver = crate::testing::Homeserver::new().await;
     let store = tempfile::tempdir().unwrap();
     let mut matrix = homeserver.matrix_config();
