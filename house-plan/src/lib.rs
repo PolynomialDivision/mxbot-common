@@ -9,7 +9,7 @@
 //!
 //! A known key that is missing reads as its default (empty text, `false`, kind `unknown`, state
 //! `existing`, confidence `unknown`, source `inferred`, status `draft`) and is written out from
-//! then on. Only `section`, a floor's `edges` and an underlay's `size` and `opacity` stay absent.
+//! then on. Only `section`, a room's `number`, a floor's `edges` and an underlay's `size` and `opacity` stay absent.
 
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
@@ -131,6 +131,10 @@ pub struct Room {
     pub stack: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
+    /// What the house calls the room ("2.03", "B12"), apart from its ID and name; absent
+    /// without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default)]

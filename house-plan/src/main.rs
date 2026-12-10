@@ -24,8 +24,8 @@ const USAGE: &str = "usage:
         [--upper-note TEXT] [--note TEXT] [--underlay-prefix PATH]
         [--carried-name-note \"…{name}…\"] [--source-note \"…{note}…\"]
   house-plan mark MODEL.json --stacks s01,s02 [--floors 0,1|all] [--state S] [--confidence C]
-        [--kind K] [--source S] [--name N] [--note TEXT] [--append-note]
-        ({floor} in --name and --note stands for each floor's ID)
+        [--kind K] [--source S] [--name N] [--number N] [--note TEXT] [--append-note]
+        ({floor} in --name, --number and --note stands for each floor's ID; --number \"\" clears it)
   house-plan promote MODEL.json --from C --to C [--floors 0,1|all] [--opening-note TEXT]
         (every room, wall and opening with confidence --from on those floors)
   house-plan edge MODEL.json --floor F --at X,Y [--type outer|bearing|partition|open] [--confidence C]
@@ -243,6 +243,7 @@ fn run(raw: Vec<String>) -> Result<bool> {
                 "--kind",
                 "--source",
                 "--name",
+                "--number",
                 "--note",
             ];
             let args = Args::parse(rest, &values, &["--append-note"], 1)?;
@@ -256,6 +257,7 @@ fn run(raw: Vec<String>) -> Result<bool> {
                 kind: args.name("--kind")?,
                 source: args.name("--source")?,
                 name: args.get("--name"),
+                number: args.get("--number"),
                 note: args.get("--note"),
                 append_note: args.has("--append-note"),
             };

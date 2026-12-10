@@ -151,6 +151,7 @@ fn copy_floor(src: &Floor, id: &str, name: String, level: i64, rules: &CopyRules
             Room {
                 id: format!("{id}-{}", r.stack),
                 name: String::new(),
+                number: None,
                 kind: if r.kind == Kind::Stairs {
                     Kind::Stairs
                 } else {
@@ -344,6 +345,8 @@ pub struct MarkOptions {
     pub source: Option<Source>,
     /// `{floor}` in `name` and `note` stands for the floor's ID.
     pub name: Option<String>,
+    /// The room number; `{floor}` stands for the floor's ID, empty clears it.
+    pub number: Option<String>,
     pub note: Option<String>,
     /// Add `note` after the existing one (separated by a space) instead of replacing it.
     pub append_note: bool,
@@ -370,6 +373,9 @@ pub fn mark(model: &mut Model, opts: &MarkOptions, at: &str) -> Result<usize> {
     if let Some(v) = &opts.name {
         args.insert("name".into(), v.clone().into());
     }
+    if let Some(v) = &opts.number {
+        args.insert("number".into(), v.clone().into());
+    }
     if let Some(v) = &opts.note {
         args.insert("note".into(), v.clone().into());
         if opts.append_note {
@@ -378,7 +384,7 @@ pub fn mark(model: &mut Model, opts: &MarkOptions, at: &str) -> Result<usize> {
     }
     ensure!(
         args.len() > 1,
-        "nothing to set (state, confidence, kind, source, name or note)"
+        "nothing to set (state, confidence, kind, source, name, number or note)"
     );
     if let Some(floors) = &opts.floors {
         for id in floors {
@@ -413,6 +419,10 @@ pub fn mark(model: &mut Model, opts: &MarkOptions, at: &str) -> Result<usize> {
             }
             if let Some(v) = &opts.name {
                 r.name = v.replace("{floor}", &f.id);
+            }
+            if let Some(v) = &opts.number {
+                let v = v.replace("{floor}", &f.id);
+                r.number = (!v.trim().is_empty()).then(|| v.trim().to_owned());
             }
             match opts.note.as_ref().map(|v| v.replace("{floor}", &f.id)) {
                 Some(v) if opts.append_note && !r.note.is_empty() => {
@@ -740,12 +750,17 @@ mod tests {
             state: Some(State::Disputed),
             kind: Some(Kind::Hall),
             name: Some("{floor}.2".into()),
+            number: Some(" {floor}.02 ".into()),
             note: Some("checked".into()),
             append_note: true,
             ..Default::default()
         };
         assert_eq!(mark(&mut m, &opts, AT).unwrap(), 1);
         let r = &m.floors[0].rooms[1];
+        assert_eq!(r.number.as_deref(), Some("0.02"));
+        assert!(crate::to_canonical(&m).contains(
+            "\"section\": \"a\",\n          \"number\": \"0.02\",\n          \"name\": \"0.2\""
+        ));
         assert_eq!(
             (r.state, r.kind, r.name.as_str(), r.note.as_str()),
             (State::Disputed, Kind::Hall, "0.2", "steep checked")

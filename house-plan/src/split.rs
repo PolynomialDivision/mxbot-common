@@ -307,6 +307,7 @@ fn split_floor(f: &mut Floor, opts: &SplitOptions, p: &str, q: &str, new_id: &st
         id: new_id.to_owned(),
         stack: opts.new_stack.clone(),
         name: String::new(),
+        number: None,
         outline: new,
         note: String::new(),
         extra: Default::default(),

@@ -66,6 +66,7 @@ impl Ctx {
                 "id",
                 "stack",
                 "section",
+                "number",
                 "name",
                 "kind",
                 "outline",

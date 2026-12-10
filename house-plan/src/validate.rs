@@ -216,6 +216,7 @@ fn check_rooms<'m>(
 ) {
     let fid = Some(f.id.as_str());
     let mut stacks = HashSet::new();
+    let mut numbers = HashSet::new();
     let mut shapes = Vec::new();
     for r in &f.rooms {
         let rid = Some(r.id.as_str());
@@ -229,6 +230,14 @@ fn check_rooms<'m>(
         }
         if r.state != State::Removed && !stacks.insert(r.stack.as_str()) {
             out.error(fid, rid, format!("stack {} used by two rooms", r.stack));
+        }
+        match r.number.as_deref().map(str::trim) {
+            Some("") => out.warning(fid, rid, "empty room number".into()),
+            // two rooms with one number: a mistake as a rule, but a house may count so
+            Some(number) if r.state != State::Removed && !numbers.insert(number) => {
+                out.warning(fid, rid, format!("room number {number} used by two rooms"))
+            }
+            _ => {}
         }
         if let Some(section) = &r.section {
             if !sections.contains(section.as_str()) {
@@ -396,6 +405,22 @@ mod tests {
         assert!(has(&m, "error: a: section ID used twice"));
         m.floors[0].id = "e-g".into();
         assert!(has(&m, "error: floor e-g: floor IDs are lower-case"));
+    }
+
+    #[test]
+    fn room_numbers_are_optional_and_a_number_twice_is_only_a_warning() {
+        let mut m = small();
+        m.floors[0].rooms[0].number = Some("1.01".into());
+        m.floors[0].rooms[1].number = Some("1.01".into());
+        assert!(has(
+            &m,
+            "warning: floor 0 0-a02: room number 1.01 used by two rooms"
+        ));
+        assert!(validate(&m).iter().all(|i| i.severity == Severity::Warning));
+        m.floors[0].rooms[1].state = State::Removed;
+        assert_eq!(messages(&m), Vec::<String>::new());
+        m.floors[0].rooms[1].number = Some(" ".into());
+        assert!(has(&m, "warning: floor 0 0-a02: empty room number"));
     }
 
     #[test]
