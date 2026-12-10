@@ -1,0 +1,19 @@
+[package]
+name = "house-plan"
+version = "0.1.0"
+edition = "2021"
+description = "The house-plan/1 building model: types, canonical JSON, validation, and a CLI to check, format, bundle and draft models"
+
+[dependencies]
+anyhow     = "1"
+# The underlays embedded by `bundle`; already in the fleet's tree through matrix-sdk.
+base64     = "0.22"
+# The time of a history entry.
+chrono     = "0.4"
+serde      = { version = "1", features = ["derive"] }
+# float_roundtrip: underlay transforms are written at full precision, so a number has to read
+# back as exactly the f64 JavaScript's JSON.parse gives, not one ULP off.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile = "3"

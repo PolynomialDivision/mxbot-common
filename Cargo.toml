@@ -4,11 +4,12 @@ version = "0.2.0"
 edition = "2021"
 description = "Shared Matrix infrastructure for the mxbot fleet"
 
-# One repository, three crates: this one (the Matrix runtime) at the root, so a git dependency
+# One repository, four crates: this one (the Matrix runtime) at the root, so a git dependency
 # on mxbot-common and a path to this directory keep working, and two without the Matrix runtime
-# that it re-exports under its old module paths. Cargo finds each by name in the repository.
+# that it re-exports under its old module paths, and house-plan (a building model and its command
+# line), which it does not use. Cargo finds each by name in the repository.
 [workspace]
-members = ["house-calendar", "house-directory"]
+members = ["house-calendar", "house-directory", "house-plan"]
 
 [features]
 default = []
