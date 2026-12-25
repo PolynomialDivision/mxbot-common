@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-06T12:00:00Z",
+  "provider": "rauthy",
+  "complete": true,
+  "groups": [
+    "admin",
+    "finance",
+    "former-residents",
+    "it-admins",
+    "kitchen-floor-1",
+    "nextcloud-admins",
+    "residents",
+    "subtenants",
+    "user"
+  ],
+  "people": []
+}

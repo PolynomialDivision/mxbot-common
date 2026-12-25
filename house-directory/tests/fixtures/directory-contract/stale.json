@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-05T12:00:00Z",
+  "provider": "rauthy",
+  "complete": true,
+  "groups": [
+    "admin",
+    "finance",
+    "former-residents",
+    "it-admins",
+    "kitchen-floor-1",
+    "nextcloud-admins",
+    "residents",
+    "subtenants",
+    "user"
+  ],
+  "people": [
+    {
+      "id": "pFh3kQ2vWm8nRt5xYz1aBc",
+      "username": "anna",
+      "active": true,
+      "groups": [
+        "finance",
+        "kitchen-floor-1",
+        "residents"
+      ]
+    },
+    {
+      "id": "Kd9sLq2mXv7pRw4tNb6cEf",
+      "username": "ben",
+      "active": true,
+      "groups": [
+        "finance",
+        "kitchen-floor-1",
+        "subtenants"
+      ]
+    },
+    {
+      "id": "Tz4wHn8bQc2kLm6vRs9pXa",
+      "username": "carla",
+      "active": true,
+      "groups": [
+        "it-admins",
+        "nextcloud-admins",
+        "residents"
+      ]
+    },
+    {
+      "id": "Mb7xVp3nKs8qWd2rTf5hLj",
+      "username": "dora",
+      "active": false,
+      "groups": [
+        "former-residents"
+      ]
+    }
+  ]
+}

@@ -4,9 +4,10 @@
 //!
 //! * [`Directory::snapshot`]: `GET /v1/snapshot` with the bot's bearer token. The consumer
 //!   rules are applied once, here ([`parse`]): a known `schema`, `complete`, a `generated_at`
-//!   younger than the bot's limit (`stale_after_minutes`, [`Stale`]), someone in it. No
-//!   redirect is followed; the token is never logged. A read that breaks a rule is an error
-//!   and the bot changes nothing.
+//!   younger than the bot's limit (`stale_after_minutes`, [`Stale`]) and at most
+//!   [`CLOCK_SKEW`] ahead of its clock, someone in it, no `id` twice. No redirect is followed;
+//!   the token is never logged. A read that breaks a rule is an error and the bot changes
+//!   nothing.
 //! * [`Directory::set_matrix`]: `PUT /v1/people/{id}/matrix`, the one write (plenum-bot's
 //!   token only): a person's linked Matrix accounts and their preferred one.
 //!
@@ -39,6 +40,9 @@ use serde::Deserialize;
 
 /// The snapshot schema this client reads.
 pub const SCHEMA: u64 = 1;
+
+/// How far a snapshot's `generated_at` may lie ahead of the bot's clock.
+pub const CLOCK_SKEW: Duration = Duration::from_secs(60);
 
 /// The `[directory]` table.
 #[derive(Deserialize, Clone, Debug)]
@@ -263,6 +267,7 @@ impl Snapshot {
         self.groups.contains(group)
     }
 
+    /// Zero for a time ahead of `now` ([`parse`] lets at most [`CLOCK_SKEW`] through).
     pub fn age(&self, now: SystemTime) -> Duration {
         now.duration_since(self.generated_at).unwrap_or_default()
     }
@@ -334,7 +339,7 @@ struct WireMatrix {
 }
 
 /// A snapshot body, by the consumer rules: schema [`SCHEMA`], `complete`, not older than
-/// `max_age` at `now` ([`Stale`]; a time ahead of ours counts as new), people in it and
+/// `max_age` at `now` ([`Stale`]) nor more than [`CLOCK_SKEW`] ahead of it, people in it and
 /// someone active, every id and username once, every person with their Matrix accounts (the
 /// full view), every date and Matrix ID well-formed. Anything else is an error, never a part.
 pub fn parse(body: &[u8], max_age: Duration, now: SystemTime) -> Result<Snapshot> {
@@ -352,6 +357,12 @@ pub fn parse(body: &[u8], max_age: Duration, now: SystemTime) -> Result<Snapshot
     let generated_at = DateTime::parse_from_rfc3339(&wire.generated_at)
         .with_context(|| format!("the snapshot's generated_at {:?}", wire.generated_at))?;
     let generated_at = SystemTime::from(generated_at);
+    if generated_at > now + CLOCK_SKEW {
+        bail!(
+            "the directory's snapshot is from the future (generated_at {}); is a clock wrong?",
+            wire.generated_at
+        );
+    }
     let age = now.duration_since(generated_at).unwrap_or_default();
     if age > max_age {
         return Err(Stale {
@@ -681,9 +692,71 @@ mod tests {
         assert!(e.to_string().contains("60 minutes old"), "{e}");
         b["generated_at"] = json!(rfc3339(3600));
         assert!(read(&b).is_ok());
-        // a clock ahead of ours: new, not refused
-        b["generated_at"] = json!(rfc3339(-120));
+        // a clock a little ahead of ours: new
+        b["generated_at"] = json!(rfc3339(-60));
         assert_eq!(read(&b).unwrap().age(now()), Duration::ZERO);
+        // further ahead: refused, and no outage (a clock is wrong)
+        b["generated_at"] = json!(rfc3339(-61));
+        let e = read(&b).unwrap_err();
+        assert!(e.to_string().contains("from the future"), "{e}");
+        assert!(!is_outage(&e), "{e:#}");
+    }
+
+    /// `tests/fixtures/directory-contract/`: what the contract says of each file, and why it is
+    /// refused here.
+    #[test]
+    fn the_contract_s_shared_vectors() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/directory-contract");
+        let clock = SystemTime::from(DateTime::parse_from_rfc3339("2026-12-06T12:01:00Z").unwrap());
+        let body =
+            |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let parse = |body: &[u8]| parse(body, Duration::from_secs(300), clock);
+        let refused = |name: &str| parse(&body(name)).expect_err(name);
+
+        let full = parse(&body("full.json")).unwrap();
+        assert_eq!(
+            full.people
+                .all()
+                .iter()
+                .map(|p| (p.username.as_str(), p.active))
+                .collect::<Vec<_>>(),
+            [
+                ("anna", true),
+                ("ben", true),
+                ("carla", true),
+                ("dora", false)
+            ]
+        );
+        // Accepted by the contract, but too little for a bot, which writes to people's Matrix
+        // accounts: its token needs a view with them.
+        let e = refused("minimal.json");
+        assert!(e.to_string().contains("minimal view"), "{e}");
+
+        assert!(refused("stale.json").is::<Stale>());
+        for (name, why) in [
+            ("unknown-schema.json", "schema 2"),
+            ("incomplete.json", "not complete"),
+            ("empty-people.json", "names nobody"),
+            ("from-the-future.json", "from the future"),
+        ] {
+            let e = refused(name);
+            assert!(e.to_string().contains(why), "{name}: {e}");
+        }
+        // The minimal view as well; with everyone's accounts, the id twice is what is wrong.
+        refused("duplicate-id.json");
+        let mut twice: Value = serde_json::from_slice(&body("duplicate-id.json")).unwrap();
+        for person in twice["people"].as_array_mut().unwrap() {
+            let house = format!("@{}:example.org", person["username"].as_str().unwrap());
+            person["matrix"] = json!({"house": house});
+        }
+        let e = parse(twice.to_string().as_bytes()).unwrap_err();
+        assert!(e.to_string().contains("twice"), "{e}");
+
+        // a file added to the copy needs its line above
+        let files = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path());
+        let json = files.filter(|f| f.extension().is_some_and(|x| x == "json"));
+        assert_eq!(json.count(), 8);
     }
 
     #[test]

@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-06T12:00:00Z",
+  "provider": "rauthy",
+  "complete": true,
+  "groups": ["admin", "finance", "former-residents", "it-admins", "kitchen-floor-1", "nextcloud-admins", "residents", "subtenants", "user"],
+  "people": [
+    {
+      "id": "pFh3kQ2vWm8nRt5xYz1aBc",
+      "username": "anna",
+      "name": "Anna Example",
+      "email": "anna@example.org",
+      "active": true,
+      "groups": ["finance", "kitchen-floor-1", "residents"],
+      "stay_until": null,
+      "matrix": {"house": "@anna:example.org", "linked": ["@anna:matrix.org"], "preferred": "@anna:matrix.org"},
+      "derived": {
+        "teams": ["finance", "kitchen-floor-1"],
+        "nextcloud_groups": ["finance", "kitchen-floor-1", "residents"],
+        "nextcloud_quota": "20 GB",
+        "immich_admin": false,
+        "immich_quota": 20,
+        "device_backup_quota_gib": 100,
+        "device_backup_devices": 5
+      }
+    },
+    {
+      "id": "Kd9sLq2mXv7pRw4tNb6cEf",
+      "username": "ben",
+      "name": "Ben Sample",
+      "email": "ben@example.org",
+      "active": true,
+      "groups": ["finance", "kitchen-floor-1", "subtenants"],
+      "stay_until": "2027-03-01",
+      "matrix": {"house": "@ben:example.org", "linked": [], "preferred": null},
+      "derived": {
+        "teams": ["kitchen-floor-1"],
+        "nextcloud_groups": ["kitchen-floor-1"],
+        "nextcloud_quota": "20 GB",
+        "immich_admin": false,
+        "immich_quota": 20,
+        "device_backup_quota_gib": 100,
+        "device_backup_devices": 5
+      }
+    },
+    {
+      "id": "Tz4wHn8bQc2kLm6vRs9pXa",
+      "username": "carla",
+      "name": "Carla",
+      "email": "carla@example.org",
+      "active": true,
+      "groups": ["it-admins", "nextcloud-admins", "residents"],
+      "stay_until": null,
+      "matrix": {"house": "@carla:example.org", "linked": [], "preferred": null},
+      "derived": {
+        "teams": [],
+        "nextcloud_groups": ["admin", "residents"],
+        "nextcloud_quota": "none",
+        "immich_admin": true,
+        "immich_quota": null,
+        "device_backup_quota_gib": 250,
+        "device_backup_devices": 8
+      }
+    },
+    {
+      "id": "Mb7xVp3nKs8qWd2rTf5hLj",
+      "username": "dora",
+      "name": "Dora Former",
+      "email": "dora@example.org",
+      "active": false,
+      "groups": ["former-residents"],
+      "stay_until": null,
+      "matrix": {"house": "@dora:example.org", "linked": [], "preferred": null},
+      "derived": {
+        "teams": [],
+        "nextcloud_groups": [],
+        "nextcloud_quota": "50 GB",
+        "immich_admin": false,
+        "immich_quota": 50
+      }
+    }
+  ]
+}
