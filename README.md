@@ -81,6 +81,14 @@ bot.initial_sync().await;                  // retried; also joins pending invite
 bot.run().await                            // sync until SIGTERM/SIGINT, then work off the queues
 ```
 
+`<bot> --check-config config.toml` loads the config and exits, before the bot opens its store or
+connects: 0 when it loads, 78 when it is refused (unreadable, no TOML, a wrong type, a missing
+key; with `MXBOT_STRICT_CONFIG` also an unknown one). `load_toml` does that for every bot that
+takes the path from `config_path_from_args`; what the bot itself checks afterwards is not covered.
+A bot that reads its arguments itself and has a `--check-config` of its own: a refused config
+exits 78 there too, one that loads is returned for the bot's own checks. The printed error can
+quote a line of the file.
+
 `start` checks the session before it sends anything with it: a token the homeserver rejects,
 a token of another account or device, and a new store under a device ID the server holds other
 keys for each end the start with an error naming why (also in the status file,

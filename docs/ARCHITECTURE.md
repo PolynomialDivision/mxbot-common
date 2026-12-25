@@ -21,7 +21,7 @@ New modules (features in brackets; everything else is always built):
 | `send` (extended) | `txn_for(key)` stable transaction IDs, `send_until(deadline)` (since 2026-12 only `Retry::until`) | ten-plus ad-hoc transaction-ID formats, 4 attempts and lost |
 | `media` | files/images encrypted in encrypted rooms, uploads retried, re-checked before the send | plaintext uploads in email, geoguessr, quiz |
 | `persist` (extended) | unique temp file, flush + fsync, `load_json_or_quarantine` (removed 2026-12: `JsonFile` with `IfDamaged::Quarantine`) | a race and silent truncation |
-| `config` (extended) | unknown keys named (warning; refused with `MXBOT_STRICT_CONFIG`) | silent typos |
+| `config` (extended) | unknown keys named (warning; refused with `MXBOT_STRICT_CONFIG`); `<bot> --check-config` loads the file and exits (0, or 78 when refused), for the house-infra deploy | silent typos, a wrong config found only when the new container starts |
 | `retry` (extended) | `Backoff::delay_for(attempt)` (removed 2026-12, no user) | hand-rolled formulas |
 | `clock` [schedule] | one zone (config, `$TZ`, Berlin) and one DST rule | naive local sleeps in calendar and radar |
 | `schedule` [schedule] | rules, per-period slots, a ledger (reads the old files), a runner (at-most-once / at-least-once explicit), `post` with stable IDs | seven scheduler designs |
@@ -317,8 +317,8 @@ stay in mxbot-common.
   builds.
 - Not done: `rust-toolchain.toml` pinned to the image's Rust (the local rustc 1.97.1 lints, the
   image builds with 1.99.1; a pin touches every repository), `--locked` on `cargo chef cook`,
-  `ARG MXBOT_BUILD`, kummerkasten's `.dockerignore`, the `--check-config` step (needs package 1's
-  strict config in the bots), checking mxbot-common before `push-bots.sh` in update-bots.
+  `ARG MXBOT_BUILD`, kummerkasten's `.dockerignore`, checking mxbot-common before
+  `push-bots.sh` in update-bots.
 
 ### Notes on package 6
 

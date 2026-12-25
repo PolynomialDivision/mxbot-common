@@ -9,6 +9,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{bail, Context, Result};
@@ -278,8 +279,24 @@ impl Default for AdminDmConfig {
     }
 }
 
-/// Config file path: the first `*.toml` argument, else `config.toml`.
+/// The argument that has a bot check its config file and exit, before it opened a store or a
+/// connection ([`load_toml`] answers it): 0 when the file loads, [`EXIT_CONFIG_REFUSED`] when
+/// not.
+pub const CHECK_CONFIG_FLAG: &str = "--check-config";
+
+/// The exit status of a refused config under [`CHECK_CONFIG_FLAG`] (`EX_CONFIG` of
+/// sysexits.h). Nothing else in a bot exits with it, so a deployment can tell it from an image
+/// that does not know the flag and starts, or fails, as a bot.
+pub const EXIT_CONFIG_REFUSED: i32 = 78;
+
+/// The bot took its path from [`config_path_from_args`], so it leaves [`CHECK_CONFIG_FLAG`] to
+/// [`load_toml`]. A bot that reads its arguments itself goes on to its own checks.
+static PATH_FROM_ARGS: AtomicBool = AtomicBool::new(false);
+
+/// Config file path: the first `*.toml` argument, else `config.toml`. With
+/// [`CHECK_CONFIG_FLAG`] among the arguments, [`load_toml`] then exits instead of returning.
 pub fn config_path_from_args() -> PathBuf {
+    PATH_FROM_ARGS.store(true, Ordering::Relaxed);
     std::env::args()
         .skip(1)
         .find(|arg| arg.ends_with(".toml"))
@@ -304,7 +321,42 @@ pub const STRICT_CONFIG_ENV: &str = "MXBOT_STRICT_CONFIG";
 /// keep the default) are logged as warnings, or refused with [`STRICT_CONFIG_ENV`] set.
 /// Sections that deny unknown fields still refuse them as before; a section with a
 /// `#[serde(flatten)]` field cannot tell its unknown keys apart and says nothing about them.
+///
+/// Under [`CHECK_CONFIG_FLAG`] a refused config is printed and exits with
+/// [`EXIT_CONFIG_REFUSED`]; one that loads exits 0 if the bot uses [`config_path_from_args`],
+/// and is returned otherwise. The printed error can quote a line of the file, a secret in it
+/// included.
 pub fn load_toml<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let loaded = read_toml(path);
+    let path_from_args = PATH_FROM_ARGS.load(Ordering::Relaxed);
+    let Some(status) = check_exit(std::env::args().skip(1), path_from_args, loaded.is_ok()) else {
+        return loaded;
+    };
+    match loaded {
+        Ok(_) => println!("config ok: {}", path.display()),
+        Err(error) => eprintln!("config refused: {error:#}"),
+    }
+    std::process::exit(status)
+}
+
+/// What [`CHECK_CONFIG_FLAG`] among `args` makes of a config that loaded or not: the status to
+/// exit with, `None` to go on.
+fn check_exit(
+    mut args: impl Iterator<Item = String>,
+    path_from_args: bool,
+    loaded: bool,
+) -> Option<i32> {
+    if !args.any(|arg| arg == CHECK_CONFIG_FLAG) {
+        return None;
+    }
+    match (loaded, path_from_args) {
+        (false, _) => Some(EXIT_CONFIG_REFUSED),
+        (true, true) => Some(0),
+        (true, false) => None,
+    }
+}
+
+fn read_toml<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("Reading config {}", path.display()))?;
     let (value, unknown) =
@@ -435,6 +487,28 @@ mod tests {
         assert_eq!(matrix.recovery_passphrase(), None);
         matrix.recovery_key = Some(" a passphrase\n".into());
         assert_eq!(matrix.recovery_passphrase(), Some("a passphrase"));
+    }
+
+    #[test]
+    fn check_config_exits_only_when_asked_and_leaves_a_bots_own_check_to_it() {
+        let exit = |args: &[&str], path_from_args, loaded| {
+            super::check_exit(args.iter().map(|a| a.to_string()), path_from_args, loaded)
+        };
+        let asked = ["--check-config", "/app/config/config.toml"];
+        assert_eq!(exit(&asked, true, true), Some(0));
+        assert_eq!(exit(&asked, true, false), Some(78));
+        // its own arguments: refused all the same, a config that loads goes on to its checks
+        assert_eq!(exit(&asked, false, false), Some(78));
+        assert_eq!(exit(&asked, false, true), None);
+        // the order does not matter, and without the flag nothing exits
+        assert_eq!(
+            exit(&["config.toml", "--check-config"], true, true),
+            Some(0)
+        );
+        for started in [&["/app/config/config.toml"][..], &["--test"], &[]] {
+            assert_eq!(exit(started, true, false), None);
+            assert_eq!(exit(started, true, true), None);
+        }
     }
 
     /// A section with `#[serde(flatten)]` hands its leftovers to the flattened part, so its
