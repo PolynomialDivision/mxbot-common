@@ -39,8 +39,9 @@ impl Lang {
 
 /// A page's language: `?lang=` in `query` (a page's own switcher; `None` for a website
 /// without one), the house-wide `house_lang` cookie the start page sets, the browser's
-/// Accept-Language (the highest q, the earlier one among equals; every header line), else
-/// `default`. What none of them names in a known language is passed over.
+/// Accept-Language (the highest q, the earlier one among equals; every header line; Russian
+/// counts as Ukrainian there, as on the start page), else `default`. What none of them names
+/// in a known language is passed over.
 pub fn pick(headers: &HeaderMap, query: Option<&str>, default: Lang) -> Lang {
     if let Some(lang) = query
         .into_iter()
@@ -68,7 +69,7 @@ pub fn pick(headers: &HeaderMap, query: Option<&str>, default: Lang) -> Lang {
         .enumerate()
         .filter_map(|(i, item)| {
             let mut parts = item.split(';');
-            let lang = Lang::from_tag(parts.next()?)?;
+            let lang = from_browser(parts.next()?)?;
             let q = parts
                 .filter_map(|p| p.trim().strip_prefix("q="))
                 .find_map(|q| q.trim().parse::<f32>().ok())
@@ -79,6 +80,15 @@ pub fn pick(headers: &HeaderMap, query: Option<&str>, default: Lang) -> Lang {
     // Highest q first; the earlier one among equals.
     wanted.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     wanted.first().map_or(default, |w| w.2)
+}
+
+/// A browser's language tag: as [`Lang::from_tag`], and Russian is Ukrainian, the nearest of
+/// the three. Only what the browser asks for, never a choice someone made.
+fn from_browser(tag: &str) -> Option<Lang> {
+    Lang::from_tag(tag).or_else(|| {
+        let primary = tag.trim().split(['-', '_']).next()?;
+        primary.eq_ignore_ascii_case("ru").then_some(Lang::Uk)
+    })
 }
 
 /// A website's texts: (key, German, English, Ukrainian).
@@ -187,6 +197,30 @@ mod tests {
             (header::ACCEPT_LANGUAGE, "uk"),
         ]);
         assert_eq!(pick(&two, None, Lang::En), Lang::Uk);
+    }
+
+    #[test]
+    fn a_russian_browser_gets_ukrainian_but_a_choice_is_never_remapped() {
+        let en = |value: &str| pick(&browser(value), None, Lang::En);
+        assert_eq!(en("ru-RU,ru;q=0.9"), Lang::Uk);
+        assert_eq!(en("RU"), Lang::Uk);
+        // In its place by weight and order, like every other language.
+        assert_eq!(en("ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"), Lang::Uk);
+        assert_eq!(en("de, ru;q=0.9"), Lang::De);
+        assert_eq!(en("ru;q=0.3, de;q=0.7"), Lang::De);
+        assert_eq!(en("ru;q=0, de;q=0.1"), Lang::De);
+        // The switcher and the cookie know no Russian: the next one decides.
+        let cookie = headers(&[
+            (header::COOKIE, "house_lang=ru"),
+            (header::ACCEPT_LANGUAGE, "de"),
+        ]);
+        assert_eq!(pick(&cookie, Some("lang=ru"), Lang::En), Lang::De);
+        let chosen = headers(&[
+            (header::COOKIE, "house_lang=de"),
+            (header::ACCEPT_LANGUAGE, "ru"),
+        ]);
+        assert_eq!(pick(&chosen, None, Lang::En), Lang::De);
+        assert_eq!(pick(&chosen, Some("lang=en"), Lang::De), Lang::En);
     }
 
     const TEXTS: &Texts = &[
