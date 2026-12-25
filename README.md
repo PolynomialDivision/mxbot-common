@@ -43,10 +43,7 @@ of its encrypted event (`with_cleartext_content`); the port asks for the message
 so the homeserver's mention push rules work in encrypted rooms. That is not standard Matrix
 (MSC3952 keeps mentions encrypted) and tells every server in the room who is mentioned; a
 room can be left out (`cleartext_mentions_except`). The commit is on the fork branch
-`cleartext-content-0.20.0`; until that branch is pushed, `Cargo.toml` still names the pushed
-`cleartext-mentions-0.20.0` (the earlier commit, which copied unconditionally) and this crate
-builds only against a local worktree of the new branch (`SDK_PATH`, see the comment there).
-The event cache is off (`session.rs`).
+`cleartext-content-0.20.0`. The event cache is off (`session.rs`).
 
 Bots do **not** depend on `matrix-sdk` themselves and need
 no `[patch.crates-io]` section; they use the re-export:
