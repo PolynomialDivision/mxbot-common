@@ -212,6 +212,21 @@ pub fn html_escape(value: &str) -> String {
     out
 }
 
+/// [`html_escape`] for the text of a web page that people wrote (names, notes), in content
+/// and in quoted attribute values: control characters other than a newline, which have no
+/// place in a page, become spaces.
+pub fn html_escape_page(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() && ch != '\n' {
+            out.push(' ');
+        } else {
+            push_escaped(&mut out, ch.encode_utf8(&mut [0; 4]));
+        }
+    }
+    out
+}
+
 fn push_escaped(out: &mut String, value: &str) {
     for ch in value.chars() {
         match ch {
@@ -1070,6 +1085,20 @@ mod tests {
             MessageType::Text(t) => (t.body.clone(), t.formatted.as_ref().map(|f| f.body.clone())),
             _ => panic!("unexpected msgtype"),
         }
+    }
+
+    #[test]
+    fn a_pages_text_is_escaped_and_loses_its_control_characters() {
+        assert_eq!(
+            html_escape_page("Tom & \"Jerry\" <b>'s</b>"),
+            html_escape("Tom & \"Jerry\" <b>'s</b>")
+        );
+        // a newline stays (a note of several lines), the others become spaces
+        assert_eq!(
+            html_escape_page("a\u{0}b\tc\r\nd\u{1b}[31m<"),
+            "a b c \nd [31m&lt;"
+        );
+        assert_eq!(html_escape_page("Привіт, 👋 é"), "Привіт, 👋 é");
     }
 
     #[test]
