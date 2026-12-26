@@ -1,7 +1,7 @@
 # mxbot-common
 
 Shared Matrix infrastructure for the mxbot fleet (calendar, cleaning, email,
-garbage, geoguessr, health, quiz, radar, telegram-mirror, transcribe,
+garbage, geoguessr, health, link, quiz, radar, telegram-mirror, transcribe,
 translate and tuneguessr bots).
 
 Bots depend on it via git:
@@ -656,6 +656,17 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   redirects) and `Directory::set_matrix` (`PUT /v1/people/{id}/matrix`, the
   link write, plenum-bot only). Config `[directory]`: `url`, `token_env`
   (default `DIRECTORY_TOKEN`), `refresh_minutes`, `stale_after_minutes`.
+* `frontends` (feature `frontends`): a link to a social platform as the same content on a
+  privacy frontend the operator runs (link-bot, radar-bot). Pure: `recognise(&url)` says what
+  the link points at (the platform's own hosts compared whole, every identifier checked, nothing
+  copied unread), `Instance::new(platform, frontend, url)` is a checked
+  `[links.services.<platform>]`, and `instance.address(&content)` the address there, `None` where
+  the frontend has no route for it.
+
+  ```rust
+  let instance = Instance::new(Platform::Reddit, Frontend::Redlib, "https://reddit.example.org")?;
+  let shown = frontends::recognise(&url).and_then(|content| instance.address(&content));
+  ```
 
 ## Websites behind the house login (feature `web`)
 

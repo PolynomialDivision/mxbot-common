@@ -40,6 +40,8 @@
 //!   posts with stable transaction IDs.
 //! * `sqlite` (feature `sqlite`): a bot's SQLite store, numbered migrations, a database from a
 //!   newer image refused.
+//! * `frontends` (feature `frontends`): a link to a social platform as the same content on a
+//!   privacy frontend the operator runs, for link-bot and radar-bot.
 //! * `testing` (feature `testing`): a mock homeserver a bot starts against, for tests.
 //! * `web` (feature `web`): who asks a bot's website through the house's forward auth
 //!   (proxy secret, person id, login, groups) and the language of its pages.
@@ -60,6 +62,8 @@ pub mod config;
 pub use house_directory::directory;
 pub mod dispatch;
 pub mod format;
+#[cfg(feature = "frontends")]
+pub mod frontends;
 pub mod health;
 pub mod heartbeat;
 pub mod ledger;
