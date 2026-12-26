@@ -545,6 +545,12 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
     unknown), `Unsure` (ask again later).
   * For tests that compare with what the earlier API sent (feature `testing`):
     `format::mentionify`, `format::mentionify_with_names`, `send::in_thread`.
+  * Text that goes into HTML: `format::html_escape` (a message), `format::html_escape_page`
+    (a bot's web page: control characters become spaces as well).
+  * A `formatted_body` a bot reads: ask `format::html_nests_too_deep(html)` before it goes to
+    an HTML parser, and read the plain body instead. A body nested ten thousand deep fits into
+    an event, and the parser's tree (dropped level by level) or a reader that recurses
+    overflows the stack with it.
 * `media`: files and images for a room, encrypted in an encrypted room
   (never `client.media().upload` and a plain `url` there). An `Attachment`
   (file name, MIME type, bytes; `caption`, an image's `dimensions`) uploads
