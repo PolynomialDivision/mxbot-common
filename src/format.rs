@@ -227,6 +227,175 @@ pub fn html_escape_page(value: &str) -> String {
     out
 }
 
+/// How deep the elements of a message's HTML may nest for [`html_nests_too_deep`] (the spec
+/// advises clients to show no more than 100 levels).
+pub const MAX_HTML_DEPTH: usize = 100;
+
+/// Whether the elements of `html` may nest deeper than a bot should read: more than
+/// [`MAX_HTML_DEPTH`] by [`html_depth_bound`]. Ask before a message's `formatted_body` goes to
+/// an HTML parser, and read the plain body instead.
+///
+/// A formatted body can nest some twenty thousand elements within an event's 64 KiB. A parsed
+/// tree that deep is dropped level by level, and a function that reads it by recursion goes
+/// as deep: one such message overflows the stack and ends the process.
+pub fn html_nests_too_deep(html: &str) -> bool {
+    html_depth_bound(html) > MAX_HTML_DEPTH
+}
+
+/// A bound on how deep the elements of `html` nest once an HTML parser has read it, counted
+/// in the text: the parser's tree is at most twice as deep (it adds a `<tbody>` and a `<tr>`
+/// around a table's cell), and never deeper than that, whatever the text is (translate-bot's
+/// tests hold this against the parser, with every short run of the pieces named below).
+///
+/// A start tag opens a level, and an end tag closes one only when it names the innermost open
+/// element; whatever else a parser does with an end tag closes more. That holds while the
+/// text is tags as clients write them. From the first thing that is not (a comment, a tag
+/// with stray quotes, an element whose content is no markup such as `<script>` or `<svg>`),
+/// a parser may read on differently than this does: an end tag there could be one it does
+/// not see. So from there on nothing closes any more, and every `<` before a letter counts
+/// as one more level.
+pub fn html_depth_bound(html: &str) -> usize {
+    let mut open: Vec<&str> = Vec::new();
+    // levels counted since the text stopped being plain tags; `None` while it is
+    let mut unsure: Option<usize> = None;
+    let mut deepest = 0;
+    let mut rest = html;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        let starts_tag = rest.starts_with(|c: char| c.is_ascii_alphabetic());
+        if let Some(more) = &mut unsure {
+            *more += usize::from(starts_tag);
+        } else {
+            match plain_tag(rest) {
+                Some(PlainTag::Start(name, after)) if !reads_on_differently(name) => {
+                    if !is_void_element(name) {
+                        open.push(name);
+                    }
+                    rest = after;
+                }
+                Some(PlainTag::End(name, after)) => {
+                    if open
+                        .last()
+                        .is_some_and(|top| top.eq_ignore_ascii_case(name))
+                    {
+                        open.pop();
+                    }
+                    rest = after;
+                }
+                Some(PlainTag::Text) => {}
+                Some(PlainTag::Start(..)) | None => unsure = Some(usize::from(starts_tag)),
+            }
+        }
+        deepest = deepest.max(open.len() + unsure.unwrap_or(0));
+    }
+    deepest
+}
+
+/// What follows a `<`, where it is as a client writes it.
+enum PlainTag<'a> {
+    /// A start tag: its name, and the text after its `>`.
+    Start(&'a str, &'a str),
+    /// An end tag, likewise.
+    End(&'a str, &'a str),
+    /// No tag: the `<` is text (`2 < 3`).
+    Text,
+}
+
+/// The tag after a `<` (`after_lt` starts behind it), read as the HTML tokenizer reads it;
+/// `None` for whatever is not a tag of plain names and attributes (`name`, `name=value`,
+/// `name="value"`), where the tokenizer may go on differently than this function would.
+fn plain_tag(after_lt: &str) -> Option<PlainTag<'_>> {
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+    let closing = after_lt.starts_with('/');
+    let named = &after_lt[usize::from(closing)..];
+    if !named.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        // `</3`, `<!--`, `<?` are comments to a parser; any other `<` is text
+        let comment = closing || after_lt.starts_with(['!', '?']);
+        return (!comment).then_some(PlainTag::Text);
+    }
+    let name_end = named
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .unwrap_or(named.len());
+    let (name, mut rest) = named.split_at(name_end);
+    loop {
+        let before = rest;
+        rest = rest.trim_start_matches(space);
+        if let Some(after) = rest.strip_prefix('>') {
+            return Some(match closing {
+                true => PlainTag::End(name, after),
+                false => PlainTag::Start(name, after),
+            });
+        }
+        if let Some(after) = rest.strip_prefix("/>") {
+            // on an HTML element the slash means nothing: it is open all the same
+            return (!closing).then_some(PlainTag::Start(name, after));
+        }
+        // an attribute: after a space, and none on an end tag
+        if closing || rest.len() == before.len() {
+            return None;
+        }
+        let attribute = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.');
+        let name_end = rest.find(|c: char| !attribute(c)).unwrap_or(rest.len());
+        if name_end == 0 {
+            return None;
+        }
+        rest = &rest[name_end..];
+        let Some(value) = rest.trim_start_matches(space).strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start_matches(space);
+        rest = match value.chars().next()? {
+            quote @ ('"' | '\'') => {
+                let after = &value[1..];
+                let after = &after[after.find(quote)? + 1..];
+                // nothing but a space, `/>` or `>` may follow a quoted value
+                if !after.starts_with(|c: char| space(c) || c == '/' || c == '>') {
+                    return None;
+                }
+                after
+            }
+            _ => {
+                let stray = |c: char| matches!(c, '"' | '\'' | '<' | '=' | '`');
+                let end = value.find(|c: char| space(c) || c == '>')?;
+                if end == 0 || value[..end].contains(stray) {
+                    return None;
+                }
+                &value[end..]
+            }
+        };
+    }
+}
+
+/// Elements that never have content.
+fn is_void_element(name: &str) -> bool {
+    const VOID: [&str; 14] = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    VOID.iter().any(|void| void.eq_ignore_ascii_case(name))
+}
+
+/// Elements after whose start tag a parser reads on by other rules than for plain markup:
+/// their content is text up to their end tag, or markup of another kind.
+fn reads_on_differently(name: &str) -> bool {
+    const OTHER: [&str; 13] = [
+        "script",
+        "style",
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+        "plaintext",
+        "svg",
+        "math",
+        "template",
+    ];
+    OTHER.iter().any(|other| other.eq_ignore_ascii_case(name))
+}
+
 fn push_escaped(out: &mut String, value: &str) {
     for ch in value.chars() {
         match ch {
@@ -1099,6 +1268,94 @@ mod tests {
             "a b c \nd [31m&lt;"
         );
         assert_eq!(html_escape_page("Привіт, 👋 é"), "Привіт, 👋 é");
+    }
+
+    #[test]
+    fn the_depth_of_html_is_counted_as_clients_write_it() {
+        assert_eq!(html_depth_bound("Hallo zusammen, 2 < 3 und <3 & a<=b"), 0);
+        assert_eq!(html_depth_bound("<p>Hallo <b>zusammen</b></p>"), 2);
+        // siblings do not add up, nor do elements without content
+        let list = format!(
+            "<ul>{}</ul>",
+            "<li><strong>a</strong> b<br/></li>".repeat(500)
+        );
+        assert_eq!(html_depth_bound(&list), 3);
+        assert_eq!(html_depth_bound(&"<br>".repeat(5_000)), 0);
+        assert_eq!(
+            html_depth_bound(&"<img src=\"mxc://a/b\" alt=\"<p>\" />".repeat(9)),
+            0
+        );
+        // the attributes clients write: quoted, bare, without a value; `>` and `<` in a value
+        let message = "<mx-reply><blockquote><a href=\"https://matrix.to/#/!r:a.example/$e\">In \
+                       reply to</a> <a href='https://matrix.to/#/@a:a.example'>@a:a.example</a>\
+                       <br>hi</blockquote></mx-reply><span data-mx-spoiler>x</span>\
+                       <font color=red data-mx-color=\"#f00\">y</font>\
+                       <div data-mx-maths=\"a > b < c\"><code class=language-rust >z</code></div>\
+                       <ol start=\"2\"><li>one</li></ol><H1>t</h1>";
+        assert_eq!(html_depth_bound(message), 3);
+        // an end tag that does not name the innermost element closes nothing here
+        assert_eq!(html_depth_bound("<b><i></b><u>"), 3);
+        assert_eq!(html_depth_bound("<p>a<p>b<p>c"), 3);
+
+        assert!(!html_nests_too_deep(&"<blockquote>".repeat(MAX_HTML_DEPTH)));
+        assert!(html_nests_too_deep(
+            &"<blockquote>".repeat(MAX_HTML_DEPTH + 1)
+        ));
+        assert!(html_nests_too_deep(&"<I>".repeat(21_000)));
+    }
+
+    /// Each of these hid an end tag from a count that took every `</div>` in the text for
+    /// one: a parser sees none of them, and the `<div>`s nest as deep as there are.
+    #[test]
+    fn an_end_tag_a_parser_does_not_see_closes_nothing() {
+        let hidden = [
+            "<div><!-- </div> -->",
+            "<div><!--></div>",
+            "<div><?</div>>",
+            "<div><!</div>>",
+            "<div></ </div>>",
+            "<div><br title=\"</div>\">",
+            "<div><br title='</div>'>",
+            "<div><br title=\"> </div>\">",
+            "<div></x title=\"</div>\">",
+            "<div><br title=></div>",
+            "<div><br =\"></div>",
+            "<div><br a\"b=\"></div>\">",
+            "<div><br a=b\"c></div>",
+            "<div><br a=\"b\"c=\"></div>\">",
+            "<div><br/ a=\"></div>\">",
+            "<div><a<b></div>",
+            "<div><textarea></div></textarea>",
+            "<div><title></div></title>",
+            "<div><style></div></style>",
+            "<div><xmp></div></xmp>",
+            "<div><script><!--<script></script></div>--></script>",
+            "<div><svg><![CDATA[</div>]]></svg>",
+            "<div><svg><title></div></title></svg>",
+            "<div><template></div></template>",
+        ];
+        for one in hidden {
+            let html = one.repeat(MAX_HTML_DEPTH + 1);
+            assert!(html_depth_bound(&html) > MAX_HTML_DEPTH, "{one}");
+        }
+        // a start tag a parser may see where this would not counts as well
+        let seen = [
+            "<!--><div>",
+            "<br =\"><div><br =\">",
+            "<script><!--</script><div>",
+            "<svg><title><div>",
+            "<textarea></textarea><div>",
+            "<a title=\"x\"y=\"<div>",
+        ];
+        for one in seen {
+            let html = one.repeat(MAX_HTML_DEPTH + 1);
+            assert!(html_depth_bound(&html) > MAX_HTML_DEPTH, "{one}");
+        }
+        // cut off in a tag, at any byte: read without a panic
+        let message = "<a href=\"x\" b='y' c=z d>é</a ><br/><!-- x --></ >";
+        for end in (0..=message.len()).filter(|end| message.is_char_boundary(*end)) {
+            let _ = html_depth_bound(&message[..end]);
+        }
     }
 
     #[test]
