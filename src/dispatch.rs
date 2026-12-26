@@ -62,6 +62,7 @@ use matrix_sdk::{
     deserialized_responses::TimelineEvent,
     room::{IncludeRelations, MessagesOptions, RelationsOptions},
     ruma::{
+        api::error::ErrorKind,
         events::{relation::RelationType, TimelineEventType},
         EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, UInt,
     },
@@ -1485,6 +1486,14 @@ impl Core {
                 .await
                 {
                     Ok(Ok(page)) => page,
+                    // a tracked message somebody deleted since: nothing to read back, and
+                    // nothing to warn about at every start
+                    Ok(Err(e))
+                        if matches!(e.client_api_error_kind(), Some(ErrorKind::NotFound)) =>
+                    {
+                        debug!(room_id = %room.room_id(), event_id = %target, "No reactions to read back: the message is gone");
+                        break;
+                    }
                     Ok(Err(e)) => {
                         warn!(room_id = %room.room_id(), event_id = %target, "Could not read the reactions back: {e}");
                         break;
