@@ -42,6 +42,9 @@
 //!   newer image refused.
 //! * `frontends` (feature `frontends`): a link to a social platform as the same content on a
 //!   privacy frontend the operator runs, for link-bot and radar-bot.
+//! * `share` (feature `share`): share links, a bot's link to a site behind the operator's login
+//!   that opens it for a short session (link-bot, radar-bot): made at the operator's share gate,
+//!   only in closed rooms named for it, ended with the message.
 //! * `testing` (feature `testing`): a mock homeserver a bot starts against, for tests.
 //! * `web` (feature `web`): who asks a bot's website through the house's forward auth
 //!   (proxy secret, person id, login, groups) and the language of its pages.
@@ -86,6 +89,8 @@ pub mod schedule;
 pub mod send;
 pub mod session;
 pub mod settings;
+#[cfg(feature = "share")]
+pub mod share;
 pub mod sqlite;
 pub mod status;
 pub mod supervise;

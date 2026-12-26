@@ -31,6 +31,8 @@ markdown = ["dep:pulldown-cmark"]
 # Time zone and DST rule (src/clock.rs), scheduled jobs (src/schedule.rs): calendar-bot, radar-bot,
 # geoguessr-bot, quiz-bot, garbage-bot.
 schedule = ["dep:chrono-tz"]
+# Share links (src/share.rs): link-bot, radar-bot.
+share = ["dep:url"]
 # The outbox's SQLite store (outbox::sqlite). The `sqlite` module itself is always built: the
 # inbound pipeline keeps its ledger in it (src/dispatch/ledger.rs).
 sqlite = []
@@ -79,7 +81,7 @@ tokio              = { version = "1", features = ["full"] }
 toml               = "1"
 tracing            = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-# URLs parsed as browsers parse them (frontends); already in the tree through matrix-sdk.
+# URLs parsed as browsers parse them (frontends, share); already in the tree through matrix-sdk.
 url                = { version = "2", optional = true }
 # The mock homeserver's own answers (testing); matrix-sdk's test helpers use it already.
 wiremock           = { version = "0.6", optional = true }

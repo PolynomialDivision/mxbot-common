@@ -667,6 +667,37 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   let instance = Instance::new(Platform::Reddit, Frontend::Redlib, "https://reddit.example.org")?;
   let shown = frontends::recognise(&url).and_then(|content| instance.address(&content));
   ```
+* `share` (feature `share`): share links, a bot's link to a site behind the operator's login
+  that opens it for a short session, made at the operator's share gate (`POST /v1/shares`,
+  `DELETE /v1/shares/<id>`). Only in a message all of whose rooms are named in
+  `[links.share] rooms` and closed right now (`private::closed_room`: no public join rule,
+  encrypted, no world-readable history); whatever fails, the message shows the plain address.
+  The shares are registered in the bot's database (`share::SCHEMA`, one more migration) under
+  the bot's key of the message before it is sent: IDs and end times, never a link or the token.
+  A share stays while a message that may have arrived shows it, and ends with the message.
+
+  ```toml
+  [links.share]
+  url = "http://share-gate:8080"
+  token = "…"
+  rooms = ["!room:example.org"]
+  ```
+
+  ```rust
+  let shares = Shares::new(config.as_ref().map(ShareConfig::checked).transpose()?, &db);
+  shares.keep_sweeping();                    // ends later what the gate was away for
+
+  // the same `key` for each try and edit, another `version` for another content
+  let shown = shares.addresses(&rooms, &key, &version, &plain).await;
+  let event = send::post(&room, &message_with(&shown), &send_key).await?;
+  shares.shown_at(&key, room.room_id(), &event).await?;
+  shares.replaced(&key, &version).await?;    // after an edit went out
+  shares.end(&key).await?;                   // the message was taken away
+  shares.deleted(room_id, &event).await?;    // somebody deleted an event
+  ```
+
+  Tests: `testing::ShareGate` is a gate, `Homeserver::room_state` with
+  `testing::closed_state()` a room that may have share links.
 
 ## Websites behind the house login (feature `web`)
 

@@ -310,23 +310,90 @@ async fn state_judged(
     let Some(bot) = client.user_id() else {
         return Privacy::Unknown;
     };
-    let response = match client
-        .send(get_state_events::v3::Request::new(room_id.to_owned()))
-        .await
-    {
-        Ok(response) => response,
+    let events = match state_now(client, room_id).await {
+        Ok(events) => events,
         Err(error) if no_answer(&error) => return Privacy::Unknown,
         Err(_) => return Privacy::NotPrivate(Why::Refused),
     };
-    let events: Vec<Value> = response
-        .room_state
-        .iter()
-        .filter_map(|e| e.deserialize_as::<Value>().ok())
-        .collect();
     match judge(&events, bot.as_str(), user.as_str()) {
         Ok(()) => Privacy::Private,
         Err(why) => Privacy::NotPrivate(why),
     }
+}
+
+/// The state of `room_id` as the server has it now.
+async fn state_now(client: &Client, room_id: &RoomId) -> matrix_sdk::HttpResult<Vec<Value>> {
+    let request = get_state_events::v3::Request::new(room_id.to_owned());
+    Ok(client
+        .send(request)
+        .await?
+        .room_state
+        .iter()
+        .filter_map(|e| e.deserialize_as::<Value>().ok())
+        .collect())
+}
+
+/// Why a room is not closed ([`closed_room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Open {
+    /// Anyone may join, or its join rule is none the bot knows.
+    JoinRule,
+    /// Not end-to-end encrypted.
+    Unencrypted,
+    /// Anyone may read its history, or the setting is none the bot knows.
+    History,
+    /// The server did not say.
+    Unknown,
+}
+
+impl std::fmt::Display for Open {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Open::JoinRule => "its join rule may let anyone in",
+            Open::Unencrypted => "it is not encrypted",
+            Open::History => "its history may be readable by anyone",
+            Open::Unknown => "the server did not say who may read it",
+        })
+    }
+}
+
+/// Whether what a bot says in a group room stays with the people let into it, for something
+/// only they may have (a share link: `mxbot_common::share`): the room is closed as
+/// [`judge_closed_state`] says, asked of the server now. Fails closed.
+pub async fn closed_room(client: &Client, room_id: &RoomId) -> Result<(), Open> {
+    match state_now(client, room_id).await {
+        Ok(events) => judge_closed_state(&events),
+        Err(_) => Err(Open::Unknown),
+    }
+}
+
+/// The one definition of a closed room, for the room state `events` (as served by `/state`):
+/// people come in by invitation, by asking or as members of a room that is named (`invite`,
+/// `knock`, `restricted`, `knock_restricted`), it is encrypted with Megolm, and its history is
+/// not `world_readable` (no `m.room.history_visibility` event means `shared`). Unlike in
+/// [`judge_state`], a state without a join rule is no closed room: a group room has one.
+pub fn judge_closed_state(events: &[Value]) -> Result<(), Open> {
+    let content = |kind: &str| {
+        events
+            .iter()
+            .find(|e| e["type"] == *kind && e["state_key"] == "")
+            .map(|e| &e["content"])
+    };
+    let rule = content("m.room.join_rules").and_then(|c| c["join_rule"].as_str());
+    if !matches!(
+        rule,
+        Some("invite" | "knock" | "restricted" | "knock_restricted")
+    ) {
+        return Err(Open::JoinRule);
+    }
+    if !content("m.room.encryption").is_some_and(|c| c["algorithm"] == MEGOLM) {
+        return Err(Open::Unencrypted);
+    }
+    let history = content("m.room.history_visibility").map(|c| c["history_visibility"].as_str());
+    if !matches!(history, None | Some(Some("shared" | "invited" | "joined"))) {
+        return Err(Open::History);
+    }
+    Ok(())
 }
 
 /// How long a bot waits before it asks again about a chat the server could not say anything
@@ -649,6 +716,48 @@ mod tests {
 
     fn member(id: &str, membership: &str) -> Value {
         json!({"type":"m.room.member", "state_key":id, "content":{"membership":membership}})
+    }
+
+    #[test]
+    fn a_closed_room_is_by_invitation_encrypted_and_its_history_for_members() {
+        let closed = crate::testing::closed_state();
+        assert_eq!(judge_closed_state(&closed), Ok(()));
+        // the event of `at` with another content, or none
+        let with = |at: usize, content: Option<Value>| {
+            let mut events = closed.clone();
+            match content {
+                Some(content) => events[at]["content"] = content,
+                None => drop(events.remove(at)),
+            }
+            judge_closed_state(&events)
+        };
+        for rule in ["invite", "knock", "restricted", "knock_restricted"] {
+            assert_eq!(with(0, Some(json!({"join_rule": rule}))), Ok(()), "{rule}");
+        }
+        for rule in [
+            Some(json!({"join_rule": "public"})),
+            Some(json!({"join_rule": "org.example.open"})),
+            Some(json!({})),
+            None,
+        ] {
+            assert_eq!(with(0, rule), Err(Open::JoinRule));
+        }
+        for encryption in [Some(json!({})), Some(json!({"algorithm": "none"})), None] {
+            assert_eq!(with(1, encryption), Err(Open::Unencrypted));
+        }
+        for history in ["shared", "invited", "joined"] {
+            let content = json!({"history_visibility": history});
+            assert_eq!(with(2, Some(content)), Ok(()), "{history}");
+        }
+        assert_eq!(with(2, None), Ok(()));
+        for history in ["world_readable", "org.example.all"] {
+            let content = json!({"history_visibility": history});
+            assert_eq!(with(2, Some(content)), Err(Open::History), "{history}");
+        }
+        // a state event with a key is not the room's
+        let mut events = closed.clone();
+        events[1]["state_key"] = json!("a");
+        assert_eq!(judge_closed_state(&events), Err(Open::Unencrypted));
     }
 
     #[test]

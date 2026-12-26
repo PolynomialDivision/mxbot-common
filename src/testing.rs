@@ -17,6 +17,9 @@
 //! after a gap; [`events`] makes the events (the SDK's `EventFactory`, sent now), and
 //! [`Homeserver::join`] / [`Homeserver::admin_dm`] put the bot into a room or an admin's direct
 //! chat.
+//!
+//! For share links (feature `share`): `ShareGate`, the operator's gate, and
+//! [`Homeserver::room_state`] / [`closed_state`] for the rooms they may go to.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -45,6 +48,11 @@ use crate::{
     config::{MatrixConfig, SecurityConfig},
     Bot,
 };
+
+#[cfg(feature = "share")]
+mod gate;
+#[cfg(feature = "share")]
+pub use gate::{ShareGate, GATE_TOKEN};
 
 /// The bot's account on the mock homeserver.
 pub const BOT_USER: &str = "@bot:example.org";
@@ -298,6 +306,43 @@ impl Homeserver {
             .await;
         away
     }
+
+    /// What the server says about `room` from now on, ahead of other answers: its whole
+    /// `/state` is `events` ([`closed_state`]). Asked for one kind of state
+    /// (`/state/m.room.encryption`) it still says what [`Homeserver::accept_sends`] made it
+    /// say, so the bot's messages stay in clear for the test to read.
+    pub async fn room_state(&self, room: &RoomId, events: &[Value]) {
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/_matrix/client/v3/rooms/{room}/state"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(events))
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+    }
+}
+
+/// The state of a closed group room ([`crate::private::judge_closed_state`]): by invitation,
+/// encrypted, its history for members. A test changes or drops one of the three to open it.
+pub fn closed_state() -> Vec<Value> {
+    [
+        ("m.room.join_rules", json!({"join_rule": "invite"})),
+        (
+            "m.room.encryption",
+            json!({"algorithm": "m.megolm.v1.aes-sha2"}),
+        ),
+        (
+            "m.room.history_visibility",
+            json!({"history_visibility": "shared"}),
+        ),
+    ]
+    .into_iter()
+    .map(|(kind, content)| {
+        json!({"type": kind, "state_key": "", "sender": BOT_USER, "content": content,
+               "event_id": format!("${kind}"), "origin_server_ts": 0})
+    })
+    .collect()
 }
 
 /// One sync of `client` answered with what `build` puts in, ahead of every other answer, under
