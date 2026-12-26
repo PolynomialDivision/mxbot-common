@@ -445,8 +445,202 @@ const LURK: Cases = &[
     ("https://clips.twitch.tv/FunnyClipSlug-AbCd_123", None),
 ];
 
+const BLUESKY: Cases = &[
+    (
+        "https://bsky.app/profile/someone.bsky.social/post/3labcdefgh2k",
+        Some("/profile/someone.bsky.social/post/3labcdefgh2k"),
+    ),
+    (
+        "https://bsky.app/profile/did:plc:abcdefghijklmnopqrstuvwx/post/3labcdefgh2k?ref_src=embed",
+        Some("/profile/did:plc:abcdefghijklmnopqrstuvwx/post/3labcdefgh2k"),
+    ),
+    (
+        "https://bsky.app/profile/example.org/",
+        Some("/profile/example.org"),
+    ),
+    (
+        "https://bsky.app/profile/did:web:example.org",
+        Some("/profile/did:web:example.org"),
+    ),
+    (
+        "https://bsky.app/search?q=%23frogs+from%3Asomeone.bsky.social",
+        Some("/search?q=%23frogs+from%3Asomeone.bsky.social"),
+    ),
+    (
+        "https://bsky.app/search?q=%D0%B6%D0%B0%D0%B1%D0%B0",
+        Some("/search?q=%D0%B6%D0%B0%D0%B1%D0%B0"),
+    ),
+    ("https://bsky.app/", None),
+    ("https://bsky.app/search", None),
+    ("https://bsky.app/search?q=+", None),
+    ("https://bsky.app/search?q=%3Cscript%3E", None),
+    ("https://bsky.app/search?q=a&q=b", None),
+    // a feed needs its author's did:, lists and starter packs have no page
+    (
+        "https://bsky.app/profile/someone.bsky.social/feed/whats-hot",
+        None,
+    ),
+    (
+        "https://bsky.app/profile/someone.bsky.social/lists/3labc",
+        None,
+    ),
+    ("https://bsky.app/starter-pack/someone.example/3labc", None),
+    (
+        "https://bsky.app/profile/someone.bsky.social/post/3labc/liked-by",
+        None,
+    ),
+    ("https://bsky.app/profile/someone", None),
+    ("https://bsky.app/profile/-a.example", None),
+    ("https://bsky.app/profile/did:plc:short", None),
+    ("https://bsky.app/profile/did:key:abcdefghijkl", None),
+    (
+        "https://bsky.app/profile/did%3Aplc%3Aabcdefghijklmnopqrstuvwx",
+        None,
+    ),
+    ("https://bsky.app/settings", None),
+    ("https://bsky.social/profile/someone.bsky.social", None),
+];
+
+const THREADS: Cases = &[
+    (
+        "https://www.threads.net/@some.user_1/post/DAbc-1_xYz?xmt=AQGz",
+        Some("/t/DAbc-1_xYz"),
+    ),
+    (
+        "https://www.threads.com/@some.user_1/post/DAbc-1_xYz/",
+        Some("/t/DAbc-1_xYz"),
+    ),
+    ("https://threads.net/t/DAbc-1_xYz/", Some("/t/DAbc-1_xYz")),
+    // Shoelace answers a profile with a slash at the end with 404
+    (
+        "https://www.threads.net/@some.user_1/",
+        Some("/@some.user_1"),
+    ),
+    (
+        "https://threads.com/@some.user_1?igshid=a",
+        Some("/@some.user_1"),
+    ),
+    ("https://www.threads.net/", None),
+    ("https://www.threads.net/some.user_1", None),
+    ("https://www.threads.net/@some.user_1/replies", None),
+    ("https://www.threads.net/some.user_1/post/DAbc", None),
+    ("https://www.threads.net/@some.user_1/post/", None),
+    ("https://www.threads.net/@some.user_1/post/D%2FAbc", None),
+    ("https://www.threads.net/search?q=frogs", None),
+    ("https://threads.example/@some.user_1", None),
+];
+
+const PINTEREST: Cases = &[
+    (
+        "https://www.pinterest.com/pin/1234567890123456/",
+        Some("/pin/1234567890123456"),
+    ),
+    // the app's share link: pinless has nothing behind the pin
+    (
+        "https://de.pinterest.com/pin/1234567890/sent/?invite_code=abc&sender=1&sfo=1",
+        Some("/pin/1234567890"),
+    ),
+    (
+        "https://www.pinterest.co.uk/pin/a-frog-on_a-log--1234567890/",
+        Some("/pin/1234567890"),
+    ),
+    ("https://www.pinterest.de/some_user/", Some("/some_user/")),
+    ("https://pinterest.com/some_user", Some("/some_user/")),
+    (
+        "https://www.pinterest.com/some_user/_saved/",
+        Some("/some_user/_saved/"),
+    ),
+    (
+        "https://www.pinterest.com/some_user/_created",
+        Some("/some_user/_created/"),
+    ),
+    (
+        "https://www.pinterest.com/some_user/frogs-and-toads/",
+        Some("/some_user/frogs-and-toads"),
+    ),
+    (
+        "https://www.pinterest.com/search/pins/?q=tree%20frogs&rs=typed",
+        Some("/search/pins/?q=tree+frogs"),
+    ),
+    ("https://www.pinterest.com/", None),
+    ("https://www.pinterest.com/pin/", None),
+    ("https://www.pinterest.com/pin/abc/", None),
+    ("https://www.pinterest.com/pin/a%2Fb--123/", None),
+    ("https://www.pinterest.com/pin/1234567890/edit/", None),
+    ("https://www.pinterest.com/search/pins/", None),
+    ("https://www.pinterest.com/search/boards/?q=frogs", None),
+    ("https://www.pinterest.com/ideas/frogs/123/", None),
+    ("https://www.pinterest.com/today", None),
+    ("https://www.pinterest.com/image", None),
+    ("https://www.pinterest.com/some_user/_shop/", None),
+    ("https://www.pinterest.com/some_user/board/section/", None),
+    ("https://www.pinterest.com/some_user/fr%C3%B6sche/", None),
+    // only Pinterest knows the pin
+    ("https://pin.it/AbCd123", None),
+    ("https://i.pinimg.com/originals/aa/bb/cc/a.jpg", None),
+];
+
+const SOUNDCLOUD: Cases = &[
+    (
+        "https://soundcloud.com/some-user/some-track_1?si=abc&utm_source=clipboard",
+        Some("/some-user/some-track_1"),
+    ),
+    (
+        "https://m.soundcloud.com/some-user/some-track?in=other/sets/mix#t=1:23",
+        Some("/some-user/some-track"),
+    ),
+    ("https://soundcloud.com/some-user", Some("/some-user")),
+    ("https://www.soundcloud.com/some-user/", Some("/some-user")),
+    (
+        "https://soundcloud.com/some-user/tracks",
+        Some("/some-user"),
+    ),
+    (
+        "https://soundcloud.com/some-user/sets",
+        Some("/some-user/sets"),
+    ),
+    (
+        "https://soundcloud.com/some-user/popular-tracks",
+        Some("/some-user/popular-tracks"),
+    ),
+    (
+        "https://soundcloud.com/some-user/sets/some-list?si=a",
+        Some("/some-user/sets/some-list"),
+    ),
+    // soundcloak asks SoundCloud where the code leads
+    (
+        "https://on.soundcloud.com/AbCd123xYz",
+        Some("/on/AbCd123xYz"),
+    ),
+    ("https://soundcloud.com/", None),
+    ("https://soundcloud.com/discover", None),
+    ("https://soundcloud.com/discover/sets/weekly", None),
+    ("https://soundcloud.com/you/likes", None),
+    ("https://soundcloud.com/search?q=frogs", None),
+    ("https://soundcloud.com/tags/frogs", None),
+    // a private track: its secret goes nowhere
+    (
+        "https://soundcloud.com/some-user/some-track/s-AbCd123",
+        None,
+    ),
+    (
+        "https://soundcloud.com/some-user/sets/some-list/s-AbCd1",
+        None,
+    ),
+    (
+        "https://soundcloud.com/some-user/some-track/recommended",
+        None,
+    ),
+    ("https://soundcloud.com/some-user/comments", None),
+    ("https://soundcloud.com/some%20user/a", None),
+    ("https://on.soundcloud.com/", None),
+    ("https://on.soundcloud.com/a/b", None),
+    ("https://w.soundcloud.com/player/?url=a", None),
+    ("https://api.soundcloud.com/tracks/1", None),
+];
+
 /// Every frontend with its table.
-const TABLES: [(Frontend, Cases); 12] = [
+const TABLES: [(Frontend, Cases); 16] = [
     (Frontend::Kittygram, INSTAGRAM),
     (Frontend::Nitter, TWITTER),
     (Frontend::Teapawt, TWITTER),
@@ -459,6 +653,10 @@ const TABLES: [(Frontend, Cases); 12] = [
     (Frontend::Rimgo, IMGUR),
     (Frontend::Safetwitch, SAFETWITCH),
     (Frontend::Lurk, LURK),
+    (Frontend::Skylib, BLUESKY),
+    (Frontend::Shoelace, THREADS),
+    (Frontend::Pinless, PINTEREST),
+    (Frontend::Soundcloak, SOUNDCLOUD),
 ];
 
 #[test]
@@ -575,6 +773,10 @@ fn every_host_is_known_and_no_lookalike() {
         "vm.tiktok.com",
         "i.imgur.com",
         "clips.twitch.tv",
+        "bsky.app",
+        "www.threads.com",
+        "de.pinterest.com",
+        "on.soundcloud.com",
     ] {
         assert!(knows_host(host), "{host}");
     }
@@ -584,6 +786,8 @@ fn every_host_is_known_and_no_lookalike() {
         "xx.com",
         "t.co",
         "be",
+        "pin.it",
+        "someone.bsky.social",
     ] {
         assert!(!knows_host(host), "{host}");
     }
@@ -624,7 +828,8 @@ impl Dice {
 }
 
 /// Whatever the link, an alternative is on the configured instance and made of plain
-/// identifiers only: nothing of a hostile link is carried into it.
+/// identifiers only (and a search's words, encoded): nothing of a hostile link is carried into
+/// it.
 #[test]
 fn mangled_links_never_leave_the_instance() {
     const PIECES: [&str; 28] = [
@@ -694,19 +899,19 @@ fn mangled_links_never_leave_the_instance() {
             );
             let plain = |text: &str| {
                 text.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-@".contains(c))
+                    .all(|c| c.is_ascii_alphanumeric() || "._-@:".contains(c))
             };
+            // Pinless has routes with a slash at the end
+            let path = target.path().strip_suffix('/').unwrap_or(target.path());
             assert!(
-                target
-                    .path_segments()
-                    .unwrap()
-                    .all(|s| !s.is_empty() && plain(s)),
+                path.split('/').skip(1).all(|s| !s.is_empty() && plain(s)),
                 "{link} → {target}"
             );
             assert!(
-                target
-                    .query_pairs()
-                    .all(|(key, value)| plain(&key) && plain(&value)),
+                target.query_pairs().all(|(key, value)| match &*key {
+                    "q" => words(&value).as_deref() == Some(&*value),
+                    _ => plain(&key) && plain(&value),
+                }),
                 "{link} → {target}"
             );
         }

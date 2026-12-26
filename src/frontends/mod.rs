@@ -14,9 +14,13 @@
 //! A platform is a module with its `Content`, `recognise` and `route`; adding one means that
 //! module (its hosts in `HOSTS`) and its arms in the enums here.
 
+mod bluesky;
 mod imgur;
 mod instagram;
+mod pinterest;
 mod reddit;
+mod soundcloud;
+mod threads;
 mod tiktok;
 mod twitch;
 mod twitter;
@@ -41,10 +45,14 @@ pub enum Platform {
     Tiktok,
     Imgur,
     Twitch,
+    Bluesky,
+    Threads,
+    Pinterest,
+    Soundcloud,
 }
 
 impl Platform {
-    pub const ALL: [Platform; 7] = [
+    pub const ALL: [Platform; 11] = [
         Platform::Instagram,
         Platform::Twitter,
         Platform::Youtube,
@@ -52,6 +60,10 @@ impl Platform {
         Platform::Tiktok,
         Platform::Imgur,
         Platform::Twitch,
+        Platform::Bluesky,
+        Platform::Threads,
+        Platform::Pinterest,
+        Platform::Soundcloud,
     ];
 
     /// Its name in the configuration.
@@ -64,6 +76,10 @@ impl Platform {
             Platform::Tiktok => "tiktok",
             Platform::Imgur => "imgur",
             Platform::Twitch => "twitch",
+            Platform::Bluesky => "bluesky",
+            Platform::Threads => "threads",
+            Platform::Pinterest => "pinterest",
+            Platform::Soundcloud => "soundcloud",
         }
     }
 
@@ -77,6 +93,10 @@ impl Platform {
             Platform::Tiktok => "TikTok",
             Platform::Imgur => "Imgur",
             Platform::Twitch => "Twitch",
+            Platform::Bluesky => "Bluesky",
+            Platform::Threads => "Threads",
+            Platform::Pinterest => "Pinterest",
+            Platform::Soundcloud => "SoundCloud",
         }
     }
 }
@@ -97,10 +117,14 @@ pub enum Frontend {
     Rimgo,
     Safetwitch,
     Lurk,
+    Skylib,
+    Shoelace,
+    Pinless,
+    Soundcloak,
 }
 
 impl Frontend {
-    pub const ALL: [Frontend; 12] = [
+    pub const ALL: [Frontend; 16] = [
         Frontend::Kittygram,
         Frontend::Nitter,
         Frontend::Teapawt,
@@ -113,6 +137,10 @@ impl Frontend {
         Frontend::Rimgo,
         Frontend::Safetwitch,
         Frontend::Lurk,
+        Frontend::Skylib,
+        Frontend::Shoelace,
+        Frontend::Pinless,
+        Frontend::Soundcloak,
     ];
 
     /// The platform it is a frontend of.
@@ -125,6 +153,10 @@ impl Frontend {
             Frontend::Proxitok | Frontend::Tokai => Platform::Tiktok,
             Frontend::Rimgo => Platform::Imgur,
             Frontend::Safetwitch | Frontend::Lurk => Platform::Twitch,
+            Frontend::Skylib => Platform::Bluesky,
+            Frontend::Shoelace => Platform::Threads,
+            Frontend::Pinless => Platform::Pinterest,
+            Frontend::Soundcloak => Platform::Soundcloud,
         }
     }
 
@@ -143,6 +175,10 @@ impl Frontend {
             Frontend::Rimgo => "rimgo",
             Frontend::Safetwitch => "safetwitch",
             Frontend::Lurk => "lurk",
+            Frontend::Skylib => "skylib",
+            Frontend::Shoelace => "shoelace",
+            Frontend::Pinless => "pinless",
+            Frontend::Soundcloak => "soundcloak",
         }
     }
 }
@@ -157,6 +193,10 @@ pub enum Content {
     Tiktok(tiktok::Content),
     Imgur(imgur::Content),
     Twitch(twitch::Content),
+    Bluesky(bluesky::Content),
+    Threads(threads::Content),
+    Pinterest(pinterest::Content),
+    Soundcloud(soundcloud::Content),
 }
 
 impl Content {
@@ -169,6 +209,10 @@ impl Content {
             Content::Tiktok(_) => Platform::Tiktok,
             Content::Imgur(_) => Platform::Imgur,
             Content::Twitch(_) => Platform::Twitch,
+            Content::Bluesky(_) => Platform::Bluesky,
+            Content::Threads(_) => Platform::Threads,
+            Content::Pinterest(_) => Platform::Pinterest,
+            Content::Soundcloud(_) => Platform::Soundcloud,
         }
     }
 }
@@ -193,6 +237,10 @@ pub fn knows_host(host: &str) -> bool {
         || tiktok::HOSTS.iter().any(|(h, _)| *h == host)
         || imgur::HOSTS.iter().any(|(h, _)| *h == host)
         || twitch::HOSTS.iter().any(|(h, _)| *h == host)
+        || bluesky::HOSTS.iter().any(|(h, _)| *h == host)
+        || threads::HOSTS.iter().any(|(h, _)| *h == host)
+        || pinterest::HOSTS.iter().any(|(h, _)| *h == host)
+        || soundcloud::HOSTS.iter().any(|(h, _)| *h == host)
 }
 
 /// What `url` points at, if it is a link to content of a known platform. A URL with
@@ -231,6 +279,18 @@ pub fn recognise(url: &Url) -> Option<Content> {
     if let Some(kind) = kind_of(twitch::HOSTS, host) {
         return twitch::recognise(kind, &link).map(Content::Twitch);
     }
+    if kind_of(bluesky::HOSTS, host).is_some() {
+        return bluesky::recognise(&link).map(Content::Bluesky);
+    }
+    if kind_of(threads::HOSTS, host).is_some() {
+        return threads::recognise(&link).map(Content::Threads);
+    }
+    if kind_of(pinterest::HOSTS, host).is_some() {
+        return pinterest::recognise(&link).map(Content::Pinterest);
+    }
+    if let Some(kind) = kind_of(soundcloud::HOSTS, host) {
+        return soundcloud::recognise(kind, &link).map(Content::Soundcloud);
+    }
     None
 }
 
@@ -245,6 +305,10 @@ pub fn route(content: &Content, frontend: Frontend) -> Option<Route> {
         Content::Tiktok(content) => tiktok::route(content, frontend),
         Content::Imgur(content) => imgur::route(content, frontend),
         Content::Twitch(content) => twitch::route(content, frontend),
+        Content::Bluesky(content) => bluesky::route(content, frontend),
+        Content::Threads(content) => threads::route(content, frontend),
+        Content::Pinterest(content) => pinterest::route(content, frontend),
+        Content::Soundcloud(content) => soundcloud::route(content, frontend),
     }
 }
 
@@ -300,6 +364,18 @@ pub(crate) fn is_number(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && value.chars().all(|c| c.is_ascii_digit())
 }
 
+/// The words of a search, without spaces around them: 1 to 100 characters, letters and digits of
+/// any script, spaces and the punctuation of names, tags and quoted phrases. The one text of a
+/// link that is no identifier; [`Route::on`] encodes it into the query.
+pub(crate) fn words(value: &str) -> Option<String> {
+    let words = value.trim();
+    let known = |c: char| c.is_alphanumeric() || " #@._-:'\"&+".contains(c);
+    (words.chars().count() <= 100
+        && words.chars().any(char::is_alphanumeric)
+        && words.chars().all(known))
+    .then(|| words.to_owned())
+}
+
 /// A point in a video in seconds, from `90`, `90s`, `1m30s`, `1h2m3s`.
 pub(crate) fn seconds(value: &str) -> Option<u32> {
     if value.is_empty() || value.len() > 12 {
@@ -332,7 +408,7 @@ pub(crate) fn seconds(value: &str) -> Option<u32> {
     digits.is_empty().then_some(total)
 }
 
-/// A path and query on a frontend, made of checked identifiers only.
+/// A path and query on a frontend, made of checked identifiers (and a search's [`words`]) only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
     path: String,
@@ -349,6 +425,12 @@ impl Route {
             path: format!("/{}", segments.join("/")),
             query: Vec::new(),
         }
+    }
+
+    /// With a slash at the end of the path, for a frontend whose route has one.
+    pub(crate) fn with_slash(mut self) -> Self {
+        self.path.push('/');
+        self
     }
 
     pub(crate) fn with(mut self, key: &'static str, value: impl Into<String>) -> Self {
