@@ -611,6 +611,12 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
       Privacy::Unknown => return Outcome::RetryIn(private::ASK_AGAIN),
   }
   ```
+  For what only members may do, and only in their private chat (link-bot's links without a
+  login): `bot.standing(&room, &user)`, asked at each message. `Standing::Member` is the bot's own
+  direct chat with them (its `m.direct`: a group of two is none), private as above, and they are in
+  one of `[security] dm_rooms` now (a space counts as a room; one the bot is not in vouches for
+  nobody). `Stranger`: private, not a member. `NotPrivate`, and `Unknown` (`ASK_AGAIN`), as above.
+  Admins are no exception. `bot.is_member(&user)` is the membership alone.
 * `persist`: a bot's JSON state and the one atomic write (temporary file, fsync, rename)
   every file goes through (`write_blocking`; the outbox's JSON store, `JsonLedger`,
   settings, the status file and the heartbeat too).
@@ -702,8 +708,14 @@ supervise_ticking("weekly report", job.stall_after(Duration::from_secs(20 * 60))
   shares.deleted(room_id, &event).await?;    // somebody deleted an event
   ```
 
+  A link somebody asked for, to pass on: `shares.pages(&key, &version, &addresses)`. Each opens
+  one page and what it loads, whatever `rooms` says (who may ask is the bot's to decide first,
+  with `bot.standing`). `Pages.links` has `None` where there is no such link, never the plain address
+  and never a share of the whole site; `Pages.ends` is when the first of them runs out.
+
   Tests: `testing::ShareGate` is a gate, `Homeserver::room_state` with
-  `testing::closed_state()` a room that may have share links.
+  `testing::closed_state()` a room that may have share links, `Homeserver::members` a room whose
+  members the test sets.
 
 ## Websites behind the house login (feature `web`)
 

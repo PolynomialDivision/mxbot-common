@@ -219,6 +219,66 @@ async fn a_share_that_cannot_be_registered_is_not_shown() {
 }
 
 #[tokio::test]
+async fn a_link_to_one_page_is_a_share_of_its_own_whatever_the_rooms() {
+    let bench = Bench::new().await;
+    let shares = bench.shares(&[]);
+    assert!(shares.configured());
+    let plain = urls(&[REDDIT, VIDEO, "https://reddit.example.org/r/frogs/?q=a%20b"]);
+    bench.gate.does_not_know("video.example.org");
+    let pages = shares.pages("m", "v1", &plain).await.unwrap();
+    assert_eq!(bench.gate.made(), ["reddit.example.org"; 2]);
+    let made = bench.gate.pages();
+    for page in ["/comments/1abcde?context=3", "/r/frogs/?q=a%20b"] {
+        assert!(made.contains(&Some(page.to_owned())), "{made:?}");
+    }
+    let link = |n: usize| pages.links[n].as_ref().unwrap().as_str().to_owned();
+    assert!(
+        link(0).ends_with("/comments/1abcde?context=3") && link(2).ends_with("/r/frogs/?q=a%20b")
+    );
+    assert!(link(0).starts_with("https://reddit.example.org/~share/secret-of-share-"));
+    assert_ne!(link(0)[..60], link(2)[..60], "each its own share");
+    assert_eq!(pages.links[1], None);
+    assert!(pages.ends > unix_now() as i64 + 6 * 24 * 3600);
+    assert_eq!(
+        bench.rows(),
+        [row(1, "m", "v1", false), row(2, "m", "v1", false)]
+    );
+    shares.end("m").await.unwrap();
+    assert_eq!(bench.gate.ended().len(), 2);
+}
+
+#[tokio::test]
+async fn without_a_share_of_one_page_there_is_no_link() {
+    let bench = Bench::new().await;
+    let shares = bench.shares(&[room()]);
+    let plain = urls(&[REDDIT]);
+    let none = Pages {
+        links: vec![None],
+        ends: 0,
+    };
+    bench.gate.fails(Some(429));
+    assert_eq!(shares.pages("m", "", &plain).await.unwrap(), none);
+    bench.gate.fails(None);
+    // a gate that knows no pages made a share of the whole site: ended, never shown
+    bench.gate.knows_no_pages();
+    assert_eq!(shares.pages("m", "", &plain).await.unwrap(), none);
+    assert_eq!((bench.gate.made().len(), bench.gate.ended()), (1, vec![1]));
+    assert!(bench.rows().is_empty());
+    let off = Shares::new(None, &bench.db);
+    assert!(!off.configured());
+    assert_eq!(off.pages("m", "", &plain).await.unwrap(), none);
+    // not registered, not shown
+    let bench = Bench::new().await;
+    let shares = bench.shares(&[]);
+    bench
+        .db
+        .with(|conn| Ok(conn.execute_batch("DROP TABLE mxbot_shares")?))
+        .unwrap();
+    assert!(shares.pages("m", "", &plain).await.is_err());
+    assert_eq!(bench.gate.ended(), [1]);
+}
+
+#[tokio::test]
 async fn every_try_of_one_content_stays_until_the_message_is_gone() {
     let bench = Bench::closed().await;
     let shares = bench.shares(&[room()]);
@@ -385,7 +445,12 @@ async fn an_answer_that_is_no_share_of_the_site_is_not_used() {
             .await;
         let config = format!("url = \"{}\"\ntoken = \"t\"\nrooms = []", server.uri());
         let config: ShareConfig = toml::from_str(&config).unwrap();
-        let made = config.checked().unwrap().gate.make("a.example.org").await;
+        let made = config
+            .checked()
+            .unwrap()
+            .gate
+            .make("a.example.org", None)
+            .await;
         let Err(error) = made else {
             panic!("accepted: {body}");
         };

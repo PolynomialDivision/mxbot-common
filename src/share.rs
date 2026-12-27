@@ -21,6 +21,10 @@
 //! under it, so after a send that failed nobody knows which try the room shows. Shares of every
 //! try of one content (`version`) stay registered side by side, and end together.
 //!
+//! A message to one person in their private chat with the bot can carry links to share further
+//! instead ([`Shares::pages`]): each opens one page, not its site. The bot answers for the chat then,
+//! not the list of rooms.
+//!
 //! Kept are the gate's IDs of the shares and when they end: never a link, never the token.
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -43,7 +47,7 @@ mod register;
 #[cfg(test)]
 mod tests;
 
-use gate::Gate;
+use gate::{Gate, Share};
 use register::Register;
 pub use register::SCHEMA;
 
@@ -107,6 +111,15 @@ impl ShareConfig {
     }
 }
 
+/// Links that open one page each ([`Shares::pages`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pages {
+    /// For every page asked for its link; `None` where the gate gave none.
+    pub links: Vec<Option<Url>>,
+    /// When the first of them ends (Unix seconds); 0 without any.
+    pub ends: i64,
+}
+
 /// The share links of a bot's messages: made, registered and ended. Cheap to clone. Without a
 /// configuration every address stays plain; shares registered before run out by themselves.
 #[derive(Clone)]
@@ -167,7 +180,7 @@ impl Shares {
         if sites.is_empty() || !sharing.may_carry(rooms).await {
             return Ok(None);
         }
-        let made = join_all(sites.iter().map(|site| sharing.gate.make(site))).await;
+        let made = join_all(sites.iter().map(|site| sharing.gate.make(site, None))).await;
         let mut shares = Vec::new();
         for (site, made) in sites.into_iter().zip(made) {
             match made {
@@ -178,15 +191,8 @@ impl Shares {
         if shares.is_empty() {
             return Ok(None);
         }
-        let rows: Vec<(String, i64)> = shares
-            .iter()
-            .map(|(_, share)| (share.id.clone(), share.ends))
-            .collect();
-        if let Err(error) = self.register.add(message, version, rows).await {
-            // not registered, so not shown either; what the gate does not hear now runs out
-            join_all(shares.iter().map(|(_, share)| sharing.gate.end(&share.id))).await;
-            return Err(error.context("registering the shares"));
-        }
+        let made: Vec<&Share> = shares.iter().map(|(_, share)| share).collect();
+        self.registered(sharing, message, version, &made).await?;
         Ok(Some(
             plain
                 .iter()
@@ -198,6 +204,65 @@ impl Shares {
                 })
                 .collect(),
         ))
+    }
+
+    /// Register the shares made for `message`, before anything shows them.
+    async fn registered(
+        &self,
+        sharing: &Sharing,
+        message: &str,
+        version: &str,
+        shares: &[&Share],
+    ) -> Result<()> {
+        let rows = shares.iter().map(|s| (s.id.clone(), s.ends)).collect();
+        if let Err(error) = self.register.add(message, version, rows).await {
+            // not registered, so not shown either; what the gate does not hear now runs out
+            join_all(shares.iter().map(|share| sharing.gate.end(&share.id))).await;
+            return Err(error.context("registering the shares"));
+        }
+        Ok(())
+    }
+
+    /// A link for each of `pages` (frontend addresses) that opens this page and what it needs, and
+    /// nothing else of its site, for whoever has it: for a message to share further. `[links.share]
+    /// rooms` does not matter here: the caller made sure who gets the message (a private chat with
+    /// someone who may share, [`crate::Bot::standing`]).
+    ///
+    /// `message` and `version` as for [`Self::addresses`]. An error is the database's.
+    pub async fn pages(&self, message: &str, version: &str, pages: &[Url]) -> Result<Pages> {
+        let Some(sharing) = &self.sharing else {
+            return Ok(Pages {
+                links: vec![None; pages.len()],
+                ends: 0,
+            });
+        };
+        let made = join_all(pages.iter().map(|page| async move {
+            let site = page.host_str()?;
+            let path = &page[url::Position::BeforePath..url::Position::AfterQuery];
+            match sharing.gate.make(site, Some(path)).await {
+                Ok(share) => Some(share),
+                Err(error) => {
+                    warn!(site, "The share gate made no share of a page: {error:#}");
+                    None
+                }
+            }
+        }))
+        .await;
+        let shares: Vec<&Share> = made.iter().flatten().collect();
+        self.registered(sharing, message, version, &shares).await?;
+        Ok(Pages {
+            ends: shares.iter().map(|share| share.ends).min().unwrap_or(0),
+            links: pages
+                .iter()
+                .zip(&made)
+                .map(|(page, share)| Some(share.as_ref()?.link(page)))
+                .collect(),
+        })
+    }
+
+    /// Whether the bot has a gate to make shares at.
+    pub fn configured(&self) -> bool {
+        self.sharing.is_some()
     }
 
     /// `message` is the event `event` in `room` (one of several, for a message that goes to

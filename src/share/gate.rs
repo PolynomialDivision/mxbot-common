@@ -57,23 +57,32 @@ impl Gate {
         Ok(Self { url, token, http })
     }
 
-    /// A new share for `site`, the host of a frontend.
-    pub async fn make(&self, site: &str) -> Result<Share> {
+    /// A new share for `site`, the host of a frontend: of the whole site, or of its one page
+    /// `path` (path and query) and what that page needs.
+    pub async fn make(&self, site: &str, path: Option<&str>) -> Result<Share> {
         #[derive(Deserialize)]
         struct Made {
             id: String,
             base: String,
             expires_at: i64,
+            #[serde(default)]
+            opens: String,
         }
-        let request = self
-            .request(Method::POST, &[])
-            .json(&serde_json::json!({ "site": site }));
+        let request = self.request(Method::POST, &[]).json(&match path {
+            Some(path) => serde_json::json!({ "site": site, "path": path }),
+            None => serde_json::json!({ "site": site }),
+        });
         let answer = self.answer(request, StatusCode::CREATED).await?;
         // a parser's error quotes what it read: said without it
         let Ok(made) = answer.json::<Made>().await else {
             bail!("its answer is no share");
         };
         ensure!(is_share_id(&made.id), "its answer has no share ID");
+        if path.is_some() && made.opens != "page" {
+            // a gate of before shares of one page, which made one of the whole site
+            self.end(&made.id).await?;
+            bail!("it makes no shares of one page");
+        }
         match opens_at(&made.base, site) {
             Some(base) => Ok(Share {
                 id: made.id,

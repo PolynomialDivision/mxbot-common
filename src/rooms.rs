@@ -355,13 +355,18 @@ pub async fn join_room(client: &Client, room_id: &RoomId, inviter: Option<&UserI
     JoinOutcome::Failed
 }
 
-/// Whether `user` is joined to one of `rooms` right now (asked of the server):
+/// Whether `user` is joined to one of `rooms` (rooms or spaces) right now, asked of the server:
 /// [`Membership::Unknown`] when the server could not say for one of them and they are in none
-/// it could say for.
+/// it could say for. A room the bot itself is not in does not count: to someone who left, a server
+/// may show the members as they were then.
 pub async fn member_of_any(client: &Client, rooms: &[OwnedRoomId], user: &UserId) -> Membership {
     let mut unknown = false;
     for room in rooms {
-        match crate::private::membership_now(client, room, user).await {
+        let membership = match crate::private::membership_now(client, room, user).await {
+            Membership::Joined => sees_members(client, room).await,
+            other => other,
+        };
+        match membership {
             Membership::Joined => return Membership::Joined,
             Membership::Unknown => unknown = true,
             Membership::NotJoined => {}
@@ -372,6 +377,21 @@ pub async fn member_of_any(client: &Client, rooms: &[OwnedRoomId], user: &UserId
     } else {
         Membership::NotJoined
     }
+}
+
+/// Whether the bot is in `room` itself, so that what the server says of its members holds.
+async fn sees_members(client: &Client, room: &RoomId) -> Membership {
+    if client.get_room(room).map(|room| room.state()) == Some(RoomState::Joined) {
+        return Membership::Joined;
+    }
+    let Some(bot) = client.user_id() else {
+        return Membership::Unknown;
+    };
+    let own = crate::private::membership_now(client, room, bot).await;
+    if own == Membership::NotJoined {
+        warn!(room_id = %room, "The bot is not in a room whose members it lets in: that room counts for nobody");
+    }
+    own
 }
 
 /// Join a direct chat from `user`, then make sure it is really just the two of them,
@@ -1177,6 +1197,39 @@ mod tests {
         let (server, _client) = direct_chat_from_a_member(&house).await;
         wait_for(&server, "POST", "/leave", 1).await;
         assert_eq!(requests(&server, "POST", "/join/").await, 0);
+    }
+
+    /// Someone who left may be shown a room as it was: a house the bot is not in lets nobody in.
+    #[tokio::test]
+    async fn a_room_the_bot_is_not_in_itself_vouches_for_nobody() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let member = |who: &str, membership: &str| {
+            Mock::given(method("GET"))
+                .and(path_regex(format!(r"/state/m\.room\.member/{who}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"membership": membership})),
+                )
+        };
+        member("@alice:", "join").mount(server.server()).await;
+        let house = [OwnedRoomId::try_from(HOUSE).unwrap()];
+        let alice = user_id!("@alice:example.org");
+        {
+            let _gone = member("@example:", "leave")
+                .mount_as_scoped(server.server())
+                .await;
+            assert_eq!(
+                member_of_any(&client, &house, alice).await,
+                Membership::NotJoined
+            );
+        }
+        server
+            .sync_joined_room(&client, room_id!("!house:example.org"))
+            .await;
+        assert_eq!(
+            member_of_any(&client, &house, alice).await,
+            Membership::Joined
+        );
     }
 
     /// The server cannot say whether the inviter is in the house: the invite stays open (before:

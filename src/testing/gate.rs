@@ -22,6 +22,10 @@ pub struct ShareGate {
 struct Seen {
     /// The sites of the shares made, in order.
     made: Vec<String>,
+    /// The page each of them is for, if it is for one.
+    pages: Vec<Option<String>>,
+    /// Knows no shares of one page ([`ShareGate::knows_no_pages`]).
+    old: bool,
     ended: Vec<String>,
     /// Answered to everything instead ([`ShareGate::fails`]).
     fails: Option<u16>,
@@ -77,6 +81,17 @@ impl ShareGate {
         self.seen.lock().expect("share gate").made.clone()
     }
 
+    /// The pages (path and query) of the shares made, in order as [`Self::made`]; `None`: a share of
+    /// the whole site.
+    pub fn pages(&self) -> Vec<Option<String>> {
+        self.seen.lock().expect("share gate").pages.clone()
+    }
+
+    /// A gate of before shares of one page: it makes one of the whole site and does not say so.
+    pub fn knows_no_pages(&self) {
+        self.seen.lock().expect("share gate").old = true;
+    }
+
     /// The number of the newest share made for `site`.
     pub fn newest(&self, site: &str) -> usize {
         let made = self.made();
@@ -122,21 +137,26 @@ impl Respond for Answers {
             seen.ended.push(id.to_owned());
             return ResponseTemplate::new(204);
         }
-        let site = serde_json::from_slice::<Value>(&request.body)
-            .ok()
-            .and_then(|body| body["site"].as_str().map(str::to_owned));
-        let Some(site) = site else {
+        let body = serde_json::from_slice::<Value>(&request.body).unwrap_or_default();
+        let page = body["path"].as_str().map(str::to_owned);
+        let Some(site) = body["site"].as_str().map(str::to_owned) else {
             return ResponseTemplate::new(400).set_body_string("no site\n");
         };
         if seen.unknown.contains(&site) {
             return ResponseTemplate::new(404).set_body_string("no such site\n");
         }
         seen.made.push(site.clone());
+        let opens = if page.is_some() { "page" } else { "site" };
+        seen.pages.push(page);
         let number = seen.made.len();
-        ResponseTemplate::new(201).set_body_json(json!({
+        let mut share = json!({
             "id": ShareGate::id(number),
             "base": ShareGate::base(number, &site),
             "expires_at": crate::outbox::unix_now() + 7 * 24 * 60 * 60,
-        }))
+        });
+        if !seen.old {
+            share["opens"] = json!(opens);
+        }
+        ResponseTemplate::new(201).set_body_json(share)
     }
 }

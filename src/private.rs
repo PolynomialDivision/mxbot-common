@@ -29,6 +29,7 @@ use matrix_sdk::{
         },
         assign,
         events::{
+            direct::DirectEventContent,
             room::{
                 encryption::RoomEncryptionEventContent, join_rules::JoinRule,
                 member::MembershipState,
@@ -657,6 +658,54 @@ pub async fn is_private_dm(client: &Client, room_id: &RoomId, user: &UserId) -> 
     private_dm_state(client, room_id, user).await == Privacy::Private
 }
 
+/// Who writes to a bot in a room, for what only members of the operator's rooms may do and only in
+/// a private chat ([`crate::Bot::standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Someone of `[security] dm_rooms`, in their private chat with the bot.
+    Member,
+    /// A private chat with someone who is in none of these rooms (any more).
+    Stranger,
+    /// No private chat: a group, however few are in it.
+    NotPrivate,
+    /// The server did not say: ask again later, allow nothing until then.
+    Unknown,
+}
+
+/// Whether `room` is the bot's direct chat with `user` and nobody else, by the bot's own
+/// `m.direct`: what tells a private chat from a group of two. It says nothing about who is in the
+/// room ([`Verdicts`]) and nothing about what they may do. `None`: the server did not say.
+pub(crate) async fn is_direct_with(room: &Room, user: &UserId) -> Option<bool> {
+    let targets = room.direct_targets();
+    if !targets.is_empty() {
+        return Some(targets.len() == 1 && targets.iter().all(|t| t.as_user_id() == Some(user)));
+    }
+    if room.active_members_count() > 2 {
+        return Some(false);
+    }
+    // the first message can come before the sync that brings what the join wrote there
+    let direct = room
+        .client()
+        .account()
+        .fetch_account_data_static::<DirectEventContent>()
+        .await;
+    match direct {
+        Ok(None) => Some(false),
+        Ok(Some(direct)) => {
+            let direct = direct.deserialize().ok()?;
+            let mut with = direct
+                .iter()
+                .filter(|(_, rooms)| rooms.iter().any(|r| r == room.room_id()))
+                .map(|(with, _)| with.as_user_id());
+            Some(with.next() == Some(Some(user)) && with.next().is_none())
+        }
+        Err(error) => {
+            tracing::warn!(room_id = %room.room_id(), %error, "Could not read the bot's m.direct");
+            None
+        }
+    }
+}
+
 /// What the server says about someone's membership in a room right now ([`membership_now`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Membership {
@@ -707,6 +756,8 @@ pub async fn is_joined_now(client: &Client, room_id: &RoomId, user: &UserId) -> 
     }
 }
 
+#[cfg(test)]
+mod standing_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

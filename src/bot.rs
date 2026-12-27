@@ -12,6 +12,7 @@ use tracing::{error, info, warn};
 use crate::{
     admin::AdminConsole,
     config::{MatrixConfig, SecurityConfig},
+    private::{is_direct_with, Membership, Privacy, Standing},
     rooms::{self, DmAccounts, DynamicRooms, InvitePolicy},
     session,
     settings::SettingsStore,
@@ -282,6 +283,34 @@ impl Bot {
     /// handler).
     pub fn dm_accounts(&self) -> &DmAccounts {
         &self.invites.dm_accounts
+    }
+
+    /// Whether `user` is in one of `[security] dm_rooms` right now, asked of the server.
+    pub async fn is_member(&self, user: &UserId) -> Membership {
+        rooms::member_of_any(&self.client, &self.invites.dm_rooms, user).await
+    }
+
+    /// Who `user` is in `room`, for what a bot does only for the members of `[security] dm_rooms`
+    /// and only in their private chat with it: the room is the bot's own direct chat with them
+    /// (its `m.direct`: a group of two is none), just the two are in it, nobody else is invited or
+    /// can come in, it is encrypted ([`Verdicts`]), and they are in one of these rooms now. Admins are no
+    /// exception. Asked each time: someone who left is a stranger at their next message.
+    pub async fn standing(&self, room: &Room, user: &UserId) -> Standing {
+        match is_direct_with(room, user).await {
+            Some(true) => {}
+            Some(false) => return Standing::NotPrivate,
+            None => return Standing::Unknown,
+        }
+        match self.privacy().of(room, user).await {
+            Privacy::Private => {}
+            Privacy::NotPrivate(_) => return Standing::NotPrivate,
+            Privacy::Unknown => return Standing::Unknown,
+        }
+        match self.is_member(user).await {
+            Membership::Joined => Standing::Member,
+            Membership::NotJoined => Standing::Stranger,
+            Membership::Unknown => Standing::Unknown,
+        }
     }
 
     /// The inbound pipeline once it runs ([`crate::dispatch::InboundBuilder::start`]): for a

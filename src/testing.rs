@@ -307,6 +307,21 @@ impl Homeserver {
         away
     }
 
+    /// Who is in `room`, a room the bot asks about one member at a time (`[security] dm_rooms`):
+    /// nobody but the bot until the test says so.
+    pub async fn members(&self, room: &RoomId) -> Members {
+        let members = Members::default();
+        Mock::given(method("GET"))
+            .and(path_regex(format!(
+                "/rooms/{room}/state/m.room.member/[^/]+$"
+            )))
+            .respond_with(members.clone())
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+        members
+    }
+
     /// What the server says about `room` from now on, ahead of other answers: its whole
     /// `/state` is `events` ([`closed_state`]). Asked for one kind of state
     /// (`/state/m.room.encryption`) it still says what [`Homeserver::accept_sends`] made it
@@ -733,6 +748,43 @@ impl wiremock::Respond for Delivered {
             Some(event) => ResponseTemplate::new(200).set_body_json(event),
             None => matrix_error(404, "M_NOT_FOUND"),
         }
+    }
+}
+
+/// Who is in a room, as the server says when asked for one member ([`Homeserver::members`]); the
+/// bot always is.
+#[derive(Clone, Default)]
+pub struct Members(std::sync::Arc<Mutex<(HashSet<String>, bool)>>);
+
+impl Members {
+    /// `user` is in the room from now on, or not any more.
+    pub fn set(&self, user: &UserId, joined: bool) {
+        let mut state = self.0.lock().expect("members");
+        if joined {
+            state.0.insert(user.to_string());
+        } else {
+            state.0.remove(user.as_str());
+        }
+    }
+
+    /// The server cannot say (502), or can again.
+    pub fn away(&self, away: bool) {
+        self.0.lock().expect("members").1 = away;
+    }
+}
+
+impl wiremock::Respond for Members {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let user = request.url.path().rsplit('/').next().unwrap_or_default();
+        let user = urlencoding_decode(user);
+        let state = self.0.lock().expect("members");
+        if state.1 {
+            return ResponseTemplate::new(502);
+        }
+        if user == BOT_USER || state.0.contains(&user) {
+            return ResponseTemplate::new(200).set_body_json(json!({"membership": "join"}));
+        }
+        matrix_error(404, "M_NOT_FOUND")
     }
 }
 
